@@ -28,6 +28,18 @@ let local_bin = $"($env.HOME)/.local/bin"
 # Writable agent installs must take precedence over system packages.
 $env.PATH = [$local_bin] ++ ($env.PATH | where {|path| $path != $local_bin })
 
+# Drop missing inherited terminfo paths; empty entries request the system database.
+if ($env.TERMINFO_DIRS? | is-not-empty) {
+  let terminfo_dirs = ($env.TERMINFO_DIRS
+    | split row (char esep)
+    | where {|dir| $dir == '' or ($dir | path exists) })
+  if ($terminfo_dirs | is-empty) {
+    hide-env TERMINFO_DIRS
+  } else {
+    $env.TERMINFO_DIRS = ($terminfo_dirs | str join (char esep))
+  }
+}
+
 let cargo_bin = $"($cargo_home)/bin"
 if not ($cargo_bin in $env.PATH) {
   $env.PATH = [$cargo_bin] ++ $env.PATH

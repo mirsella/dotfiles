@@ -96,8 +96,11 @@ enabled = true
 [plugins."presentations@openai-primary-runtime"]
 enabled = true
 
+{{- if glob (joinPath .chezmoi.homeDir ".codex/plugins/cache/openai-primary-runtime/template-creator/*/.codex-plugin/plugin.json") }}
+
 [plugins."template-creator@openai-primary-runtime"]
 enabled = true
+{{- end }}
 
 [plugins."browser@browser-mcp"]
 enabled = true
