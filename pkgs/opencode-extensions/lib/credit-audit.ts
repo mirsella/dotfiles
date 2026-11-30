@@ -5,6 +5,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 type ObjectData = Record<string, unknown>;
+export const providerID = "claude-agent";
 const object = (value: unknown): ObjectData =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as ObjectData : {};
 const number = (value: unknown) =>
@@ -12,7 +13,7 @@ const number = (value: unknown) =>
 const id = (value: unknown) =>
   typeof value === "string" && value.length > 0 && value.length <= 200 &&
   !value.startsWith("sk-") && /^[\w.:/\-]+$/.test(value) ? value : undefined;
-const priceCache = new Map<string, { at: number; value: Promise<{ models: ObjectData; at: string }> }>();
+let priceCache: { at: number; value: Promise<{ models: ObjectData; at: string }> } | undefined;
 const tokens = (value: unknown) => {
   const usage = object(value);
   const cache = object(usage.cache);
@@ -21,7 +22,7 @@ const tokens = (value: unknown) => {
 };
 
 /** Explicit metadata allowlist. Never spread native events or provider payloads. */
-export function usageRecord(value: unknown, providerID: string, known: ObjectData = {}) {
+export function usageRecord(value: unknown, known: ObjectData = {}) {
   const event = object(value);
   const data = object(event.data);
   const model = object(data.model);
@@ -49,8 +50,8 @@ export function usageRecord(value: unknown, providerID: string, known: ObjectDat
   };
 }
 
-export async function creditAudit(ctx: Plugin.Context, providerID: string, vendor: "openai" | "claude", endpoint: string, signal: AbortSignal, warn: (message: string) => void) {
-  const directory = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"), "credit-router", `${vendor}-credit-router`, "audit-spool");
+export async function creditAudit(ctx: Plugin.Context, endpoint: string, signal: AbortSignal, warn: (message: string) => void) {
+  const directory = join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local/state"), "credit-router", "claude-credit-router", "audit-spool");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const parent = openSync(dirname(directory), constants.O_RDONLY | constants.O_DIRECTORY);
   try { fsyncSync(parent); } finally { closeSync(parent); }
@@ -108,24 +109,22 @@ export async function creditAudit(ctx: Plugin.Context, providerID: string, vendo
   const refreshPrices = () => {
     if (Date.now() < refreshAt) return;
     refreshAt = Date.now() + 24 * 60 * 60 * 1000;
-    let cache = priceCache.get(vendor);
-    if (!cache || Date.now() - cache.at > 24 * 60 * 60 * 1000) {
-      cache = { at: Date.now(), value: fetch("https://models.dev/api.json", { signal: AbortSignal.timeout(5_000) }).then(async response => {
+    if (!priceCache || Date.now() - priceCache.at > 24 * 60 * 60 * 1000) {
+      priceCache = { at: Date.now(), value: fetch("https://models.dev/api.json", { signal: AbortSignal.timeout(5_000) }).then(async response => {
         if (!response.ok) throw new Error(`pricing HTTP ${response.status}`);
-        return { models: object(object(object(await response.json())[vendor === "claude" ? "anthropic" : "openai"]).models), at: new Date().toISOString() };
+        return { models: object(object(object(await response.json()).anthropic).models), at: new Date().toISOString() };
       }) };
-      priceCache.set(vendor, cache);
     }
-    const requested = cache;
+    const requested = priceCache;
     void requested.value.then(value => {
       prices = value.models;
       fetchedAt = value.at;
       for (const model of Object.keys(prices)) {
         const rate = rates(model);
-        if (rate && id(model)) write({ id: `pricing:${vendor}:${fetchedAt}:${model}`, at: fetchedAt, event: "pricing", source: "opencode", machine: hostname(), context: { model }, rates: rate });
+        if (rate && id(model)) write({ id: `pricing:claude:${fetchedAt}:${model}`, at: fetchedAt, event: "pricing", source: "opencode", machine: hostname(), context: { model }, rates: rate });
       }
     }).catch(error => {
-      if (priceCache.get(vendor) === requested) priceCache.delete(vendor);
+      if (priceCache === requested) priceCache = undefined;
       refreshAt = Date.now() + 60 * 60 * 1000;
       if (!signal.aborted) warn(`API price estimates unavailable: ${String(error)}`);
     });
@@ -145,14 +144,6 @@ export async function creditAudit(ctx: Plugin.Context, providerID: string, vendo
       if (sessions.size > 1024) sessions.delete(sessions.keys().next().value!);
     }
     const context = { ...parent, request_id: randomUUID(), session_id: id(event.sessionID), model: id(event.model.id), agent: id(event.agent), kind: id(event.kind) };
-    // Only direct HTTP to our OpenAI router transports correlation headers.
-    // Claude Agent owns its HTTP and ignores arbitrary request headers.
-    if (vendor === "openai" && event.baseURL?.replace(/\/$/, "") === endpoint) {
-      event.headers["x-credit-request-id"] = context.request_id;
-      if (context.session_id) event.headers["x-credit-session-id"] = context.session_id;
-      if (context.agent) event.headers["x-credit-agent"] = context.agent;
-      if (context.kind) event.headers["x-credit-kind"] = context.kind;
-    }
     write({ id: `request:${context.request_id}`, at: new Date().toISOString(), event: "opencode_request", source: "opencode", machine: hostname(), context,
       route: null, reason: event.baseURL?.replace(/\/$/, "") === endpoint ? "prepared_router_endpoint_not_transport_confirmation" : "prepared_native_endpoint_not_transport_confirmation", rates: rates(context.model) });
   });
@@ -168,7 +159,7 @@ export async function creditAudit(ctx: Plugin.Context, providerID: string, vendo
     }
     const known = message ? steps.get(message) : event.type === "session.compaction.ended" && model.providerID === providerID ? { ...sessions.get(session ?? ""), kind: "compaction" } : undefined;
     if (!known) return;
-    const record = usageRecord(value, providerID, known);
+    const record = usageRecord(value, known);
     if (record) {
       write({ ...record, rates: rates(record.context.model) });
       if (message && record.event === "opencode_usage") steps.delete(message);

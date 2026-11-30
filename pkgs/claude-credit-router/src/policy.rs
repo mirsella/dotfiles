@@ -34,8 +34,9 @@ pub struct Event {
 #[serde(deny_unknown_fields)]
 pub struct State {
     version: u32,
-    #[serde(default)]
-    pub spending: Option<crate::spending::Snapshot>,
+    // Older Claude states wrote `"spending": null` for the unused OpenAI budget.
+    #[serde(default, skip_serializing, rename = "spending")]
+    _legacy_spending: Option<()>,
     pub mode: Mode,
     pub active: Route,
     pub next_probe_at: Option<DateTime<Utc>>,
@@ -51,7 +52,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             version: 1,
-            spending: None,
+            _legacy_spending: None,
             mode: Mode::Auto,
             active: Route::Promotional,
             next_probe_at: None,
@@ -121,16 +122,6 @@ impl State {
         changed
     }
 
-    pub fn defer(&mut self, now: DateTime<Utc>, until: DateTime<Utc>, reason: &str) -> bool {
-        let changed = self.active != Route::Subscription;
-        if changed || self.next_probe_at != Some(until) {
-            self.active = Route::Subscription;
-            self.next_probe_at = Some(until);
-            self.event(now, reason);
-        }
-        changed
-    }
-
     pub fn set_mode(&mut self, mode: Mode, now: DateTime<Utc>) {
         self.mode = mode;
         self.event(
@@ -140,16 +131,6 @@ impl State {
                 Mode::Subscription => "manual_subscription",
             },
         );
-    }
-
-    pub fn note(&mut self, now: DateTime<Utc>, reason: &str) {
-        if self
-            .history
-            .last()
-            .is_none_or(|event| event.reason != reason)
-        {
-            self.event(now, reason);
-        }
     }
 
     pub fn recheck(&mut self, now: DateTime<Utc>) {
@@ -302,14 +283,14 @@ impl Store {
     }
 }
 
-pub fn private_key(path: &Path, validate: fn(&str) -> Result<String>) -> Result<String> {
+pub fn private_key(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path).context("read API key metadata")?;
     ensure!(
         metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
         "API key must be a private regular file (0600 or 0400)"
     );
     let key = fs::read_to_string(path).context("read API key file")?;
-    validate(&key)
+    validate_key(&key)
 }
 
 pub fn validate_key(key: &str) -> Result<String> {

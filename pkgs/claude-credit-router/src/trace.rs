@@ -3,35 +3,10 @@
 use crate::audit::{Audit, ContextIds, Record, Tokens};
 use crate::policy::Route;
 use axum::body::{Body, Bytes};
-use axum::http::{HeaderMap, Response};
+use axum::http::Response;
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::time::Instant;
-
-pub const HEADERS: [&str; 5] = [
-    "x-credit-request-id",
-    "x-credit-session-id",
-    "x-credit-message-id",
-    "x-credit-agent",
-    "x-credit-kind",
-];
-
-pub fn context(headers: &HeaderMap) -> ContextIds {
-    let value = |name| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(identifier)
-    };
-    ContextIds {
-        request_id: value(HEADERS[0]),
-        session_id: value(HEADERS[1]),
-        message_id: value(HEADERS[2]),
-        agent: value(HEADERS[3]),
-        kind: value(HEADERS[4]),
-        ..ContextIds::default()
-    }
-}
 
 fn identifier(value: &str) -> Option<String> {
     (!value.is_empty()
@@ -242,26 +217,11 @@ impl Metadata {
         let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
             return;
         };
-        if matches!(
-            value["type"].as_str(),
-            Some("error" | "response.failed" | "response.incomplete")
-        ) {
+        if value["type"] == "error" {
             self.error = true;
             self.credit_cut |= crate::exhausted_error(&value);
         }
-        let (object, openai) = if value.get("response").is_some() {
-            (&value["response"], true)
-        } else if value.get("message").is_some() {
-            (&value["message"], false)
-        } else {
-            (
-                &value,
-                value.get("object").is_some()
-                    || value["type"]
-                        .as_str()
-                        .is_some_and(|kind| kind.starts_with("response.")),
-            )
-        };
+        let object = value.get("message").unwrap_or(&value);
         if let Some(model) = object["model"].as_str().and_then(identifier) {
             record.context.model = Some(model);
         }
@@ -286,44 +246,25 @@ impl Metadata {
                 Some("nonstandard_service_tier_price_not_captured".into());
         }
         let tokens = &mut self.tokens;
-        if openai {
-            if let Some(input) = usage["input_tokens"].as_u64() {
-                self.input_seen = true;
-                tokens.cache_read = usage["input_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .unwrap_or_default();
-                tokens.input = input.saturating_sub(tokens.cache_read);
-            }
-            if let Some(output) = usage["output_tokens"].as_u64() {
-                tokens.reasoning = usage["output_tokens_details"]["reasoning_tokens"]
-                    .as_u64()
-                    .unwrap_or_default();
-                tokens.output = output.saturating_sub(tokens.reasoning);
-                self.final_usage = self.input_seen;
-            }
-        } else {
-            if usage["cache_creation"]["ephemeral_1h_input_tokens"]
-                .as_u64()
-                .is_some_and(|tokens| tokens > 0)
-            {
-                record.cost_unavailable_reason =
-                    Some("one_hour_cache_write_price_not_captured".into());
-            }
-            if let Some(input) = usage["input_tokens"].as_u64() {
-                tokens.input = input;
-                self.input_seen = true;
-            }
-            if let Some(output) = usage["output_tokens"].as_u64() {
-                tokens.output = output;
-                self.final_usage =
-                    self.input_seen && (value["type"] == "message_delta" || !self.sse);
-            }
-            if let Some(read) = usage["cache_read_input_tokens"].as_u64() {
-                tokens.cache_read = read;
-            }
-            if let Some(write) = usage["cache_creation_input_tokens"].as_u64() {
-                tokens.cache_write = write;
-            }
+        if usage["cache_creation"]["ephemeral_1h_input_tokens"]
+            .as_u64()
+            .is_some_and(|tokens| tokens > 0)
+        {
+            record.cost_unavailable_reason = Some("one_hour_cache_write_price_not_captured".into());
+        }
+        if let Some(input) = usage["input_tokens"].as_u64() {
+            tokens.input = input;
+            self.input_seen = true;
+        }
+        if let Some(output) = usage["output_tokens"].as_u64() {
+            tokens.output = output;
+            self.final_usage = self.input_seen && (value["type"] == "message_delta" || !self.sse);
+        }
+        if let Some(read) = usage["cache_read_input_tokens"].as_u64() {
+            tokens.cache_read = read;
+        }
+        if let Some(write) = usage["cache_creation_input_tokens"].as_u64() {
+            tokens.cache_write = write;
         }
         if self.final_usage {
             record.tokens = Some(tokens.clone());

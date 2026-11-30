@@ -28,7 +28,6 @@
   "model": "openai/gpt-6.2-sol",
   "plugins": [
 {{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
-    { "package": "{file:~/.config/opencode/credit-routing/openai.path}" },
     { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
 {{ end }}    "opencode-queue@2.0.2",
     "{{ $mcp.browser.package }}@{{ $mcp.browser.version }}",

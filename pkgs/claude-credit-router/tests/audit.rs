@@ -120,29 +120,24 @@ fn partial_spools_recover_and_unknown_payloads_are_rejected_without_advancing() 
 }
 
 #[test]
-fn fragmented_sse_collects_only_usage_and_never_confuses_reasoning_or_cache() {
-    let mut record = Record::new("request_finished", "router");
-    let mut metadata = Metadata::sse();
-    let payload=b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"model\":\"gpt-test\",\"output\":\"PRIVATE_OUTPUT\",\"usage\":{\"input_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":5},\"output_tokens\":12,\"output_tokens_details\":{\"reasoning_tokens\":4}}}}\r\n\n";
-    for byte in payload {
-        metadata.push(&[*byte], &mut record);
-    }
-    metadata.end(&mut record);
-    assert_eq!(record.tokens.as_ref().unwrap().input, 15);
-    assert_eq!(record.tokens.as_ref().unwrap().cache_read, 5);
-    assert_eq!(record.tokens.as_ref().unwrap().output, 8);
-    assert_eq!(record.tokens.as_ref().unwrap().reasoning, 4);
-    assert!(
-        !serde_json::to_string(&record)
-            .unwrap()
-            .contains("PRIVATE_OUTPUT")
-    );
+fn fragmented_sse_collects_only_usage_and_keeps_cache_tokens_separate() {
     let mut claude = Record::new("request_finished", "router");
     let mut metadata = Metadata::sse();
-    metadata.push(b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":11}}}\n",&mut claude);
+    let start = br#"data: {"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":3,"output_tokens":0,"cache_read_input_tokens":7,"cache_creation_input_tokens":11}}}"#;
+    for byte in start {
+        metadata.push(&[*byte], &mut claude);
+    }
+    metadata.push(b"\r\n\n", &mut claude);
     metadata.push(
-        b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n",
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"PRIVATE_OUTPUT\"}}\n\
+          data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n",
         &mut claude,
+    );
+    metadata.end(&mut claude);
+    assert!(
+        !serde_json::to_string(&claude)
+            .unwrap()
+            .contains("PRIVATE_OUTPUT")
     );
     let tokens = claude.tokens.unwrap();
     assert_eq!(

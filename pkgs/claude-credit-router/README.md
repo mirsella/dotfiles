@@ -1,19 +1,19 @@
-# Claude and OpenAI API credit routing
+# Claude API credit routing
 
 ## Private audit history
 
 Each machine keeps a durable, metadata-only trail beside its router state:
-`~/.local/state/credit-router/<vendor>-credit-router/audit-spool/` and
+`~/.local/state/credit-router/claude-credit-router/audit-spool/` and
 `audit.sqlite3`. Directories are private (0700); spools/database are 0600.
 The CLI imports append-only spools transactionally with checkpoint/event-ID
 deduplication. There is no 32-event retention limit on the audit: the smaller
 state history is still only a status convenience. No automatic deletion occurs.
 
 ```sh
-openai-credit-router history --limit 100
+claude-credit-router history --limit 100
 claude-credit-router history --summary --grant-cycle
-openai-credit-router history --summary --since 2026-11-10T00:00:00Z
-openai-credit-router history --summary --session ses_EXAMPLE
+claude-credit-router history --summary --since 2026-11-10T00:00:00Z
+claude-credit-router history --summary --session ses_EXAMPLE
 ```
 
 Records distinguish **actual router attempts** from **passive OpenCode usage**:
@@ -54,77 +54,10 @@ No new credentials or browser logins are required.
 The OpenCode extension re-registers its provider transform after plugin activation:
 OpenCode 2.2 applies explicit provider configuration after ordinary plugin setup.
 This keeps the original configured subscription endpoint as the transform's input,
-so configuration cannot silently override promotional routing. No session, auth or
-subscription-retry hooks are installed.
+so configuration cannot silently override promotional routing.
 
-Uses a personal, promotional-only Anthropic API organization before the existing
-Claude Agent subscription connection. A separate OpenAI instance routes direct
-Responses API requests through the dedicated project before native Codex usage.
-Neither instance controls subscription limits, retries or gifted credits.
-
-## OpenAI shared-organization safeguard
-
-The first grant is **$199**, expiring December 9, 2026; later grants follow the
-ChatGPT subscription cycle. The dedicated `voxride-opencode` project has a
-**$100 enforced dashboard limit** and a separate **$100 local admission limit**.
-Neither limit allocates a funding source: organization credits remain shared.
-
-Before every promotional Responses or compaction request, the router checks a
-60-second cache of the project's calendar-month USD costs from OpenAI's Costs API.
-All OpenCode instances on one machine share its router's cache, including status
-polls; each machine refreshes independently, but reports include both machines and
-other users of that project. Expired snapshots require a successful refresh before
-API admission; they are never used while refreshing. It uses the existing private
-CodexBar `openai` reporting credential (Usage Read); CodexBar need not be running.
-It never sends that credential to inference or Sleev. `check-budget` bypasses the
-cache for an explicit refresh. Daily UTC buckets include the entire current
-day because an intraday end time can omit today's spend.
-
-At or above the local limit, the router records `local_spend_limit`, notifies the
-user, and forwards the unchanged request using native subscription authentication.
-Cached reports are bound to their organization and project; older unbound reports
-require a fresh check. It stores a monthly spending high-water mark, so restarts, stale lower reports,
-and manual rechecks cannot forget known exhaustion. Missing credentials, HTTP
-errors, malformed data, incomplete coverage or unexpected projects/currencies
-record `spend_check_unavailable` and use subscription with a one-minute retry.
-Subscription requests do not read cost reports or change native retry behavior.
-
-The API window remains the renewal day (9th UTC) through month-end. Days 1–8 use
-native Codex: a calendar reset must not allow a second allowance within the same
-grant cycle. At renewal, a fresh report is required before any API inference.
-Manual subscription mode overrides renewal until explicitly changed.
-
-**This is a reported-spend cutoff, not an exact token ledger or a $0-charge
-guarantee.** The 60-second cache, reporting lag and accepted concurrent requests can exceed
-$100. There is no shared in-flight reservation across machines. Passing mocked
-cutoff tests does not establish a bound on OpenAI's reporting delay, and does not
-justify raising this to $190. Token-based audit estimates have incomplete usage
-and pricing and are not safe substitutes. Keep the $100 margin against a full $200 grant; stronger guarantees
-need coordinated conservative reservations or a separate org without paid funds.
-The router does not modify organization-wide billing or company project settings.
-
-The router uses `OPENAI_CREDIT_ROUTER_API_KEY` from the same SOPS environment file,
-never `OPENAI_API_KEY`. Its free Models request verifies project access and loads
-the API model inventory. API-only HTTP routing preserves model IDs, reasoning,
-encrypted history and tool bytes; Codex-only models remain native and record a
-reason instead of being silently mapped. Responses and Responses compaction use
-the direct API (not the Codex product's API-key billing route).
-
-In addition to the local admission check, exact pre-output billing codes (`project_spend_limit_exceeded`,
-`organization_spend_limit_exceeded`, `organization_usage_limit_exceeded`,
-`credit_balance_exhausted`) switch to native authentication. Temporary 429s,
-ambiguous `insufficient_quota`, authentication failures, partial streams, native
-subscription errors and gifted-credit behavior are not rerouted.
-
-Use `openai-credit-router status|subscription|auto|recheck`; `recheck` cannot bypass
-the calendar guard or a known exhausted budget. `openai-credit-router check-budget`
-refreshes costs and applies the local limit without making any inference request
-or clearing manual subscription mode. Status exposes the latest reported USD,
-check timestamp, local limit and reason history. Inspect `journalctl --user -u openai-credit-router` or the
-loopback `http://127.0.0.1:17323/_credit/status` for route and reason history.
-The native provider endpoint and transport are restored within five seconds of a
-route change; the already-prepared rejected request is forwarded once natively.
-Renewal uses the next real model request, never a test inference.
+The router uses a personal, promotional-only Anthropic API organization before the
+existing Claude Agent subscription connection.
 
 ## Claude setup
 
@@ -205,8 +138,7 @@ running process can continue through the transparent subscription path. Native
 Claude/OpenCode subscription retries and errors remain theirs to handle.
 
 Routing state is atomically persisted under
-`~/.local/state/credit-router/claude-credit-router/state.json` (or the equivalent
-`openai-credit-router` subdirectory), with file locking, current mode,
+`~/.local/state/credit-router/claude-credit-router/state.json`, with file locking, current mode,
 renewal timestamp and the last 32 reasons. Invalid state is an explicit error, not
 an implicit reset to the API route. Monthly renewal uses the verified subscription
 billing anchor, not the first of the calendar month. The next real request probes

@@ -8,9 +8,6 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(about = "API credits before native subscriptions; never manages subscription limits")]
 struct Arguments {
-    /// Use the separately configured OpenAI project and native Codex route.
-    #[arg(long)]
-    openai: bool,
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -23,9 +20,7 @@ struct Arguments {
 enum Command {
     Serve,
     Status,
-    /// Refresh project costs without making an inference request.
-    CheckBudget,
-    /// Leave this vendor's requests on native subscription authentication.
+    /// Leave requests on native Claude subscription authentication.
     Subscription,
     /// Resume automatic promotional/subscription selection.
     Auto,
@@ -61,11 +56,7 @@ fn home_path(variable: &str, fallback: &str) -> Result<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
-    let directory = if arguments.openai {
-        "openai-credit-router"
-    } else {
-        "claude-credit-router"
-    };
+    let directory = "claude-credit-router";
     let config_path = arguments.config.unwrap_or(
         home_path("XDG_CONFIG_HOME", ".config")?
             .join(directory)
@@ -75,10 +66,6 @@ async fn main() -> Result<()> {
         serde_json::from_slice(&std::fs::read(&config_path).context("read router configuration")?)
             .context("parse router configuration")?;
     config.validate()?;
-    anyhow::ensure!(
-        arguments.openai == config.openai.is_some(),
-        "CLI vendor must match configuration"
-    );
     let store = Store(
         arguments.state.unwrap_or(
             home_path("XDG_STATE_HOME", ".local/state")?
@@ -135,34 +122,15 @@ async fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
-        Command::CheckBudget => {
-            let allowed = claude_credit_router::spending::Guard::new()?
-                .check(&config, &store, &Utc::now, true)
-                .await?;
-            println!(
-                "{}",
-                serde_json::json!({"budget_allows_api":allowed,"state":store.read()?})
-            );
-        }
         Command::Serve => {
-            let variable = if arguments.openai {
-                "OPENAI_CREDIT_ROUTER_API_KEY"
-            } else {
-                "CLAUDE_CREDIT_ROUTER_API_KEY"
-            };
-            let validate = if arguments.openai {
-                claude_credit_router::openai::validate_key
-            } else {
-                validate_key
-            };
+            let variable = "CLAUDE_CREDIT_ROUTER_API_KEY";
             let key = match std::env::var(variable) {
-                Ok(value) => validate(&value)?,
+                Ok(value) => validate_key(&value)?,
                 Err(std::env::VarError::NotPresent) => private_key(
                     config
                         .api_key_file
                         .as_deref()
                         .with_context(|| format!("{variable} or api_key_file is required"))?,
-                    validate,
                 )?,
                 Err(_) => anyhow::bail!("{variable} must contain UTF-8 text"),
             };
@@ -198,18 +166,11 @@ async fn main() -> Result<()> {
                     Command::Auto => state.set_mode(Mode::Auto, Utc::now()),
                     Command::Recheck => state.recheck(Utc::now()),
                     Command::Status => {}
-                    Command::CheckBudget => unreachable!("budget check handled above"),
                     Command::Serve => unreachable!("serve was handled above"),
                     Command::History { .. } => unreachable!("history was handled above"),
                 }
                 let mut status = serde_json::to_value(&*state)?;
                 status["route"] = serde_json::to_value(state.route(Utc::now()))?;
-                if arguments.openai
-                    && !claude_credit_router::openai::window_open(config.renewal_anchor, Utc::now())
-                {
-                    status["route"] = serde_json::json!("subscription");
-                    status["calendar_guard"] = serde_json::json!(true);
-                }
                 println!("{}", serde_json::to_string_pretty(&status)?);
                 Ok(())
             })?;

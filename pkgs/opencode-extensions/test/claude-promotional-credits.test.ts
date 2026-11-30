@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { creditCutRetries, creditEndpoint, parseCreditStatus, parseInterruptions } from "../lib/claude-promotional-credits";
 import plugin from "../plugins/claude-promotional-credits";
-import openaiPlugin from "../plugins/openai-promotional-credits";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,12 +25,10 @@ test("only the existing Claude subscription endpoint can be wrapped", () => {
   }
 });
 
-for (const vendor of ["claude", "openai"]) test(`${vendor}: subscription restores the exact provider; only a credit cut is resent`, async () => {
-  const openai = vendor === "openai";
-  const upstream = openai ? "http://127.0.0.1:17321/sleev/opencode/codex" : "http://127.0.0.1:17321/sleev/opencode/anthropic";
+test("subscription restores the exact Claude provider; only a credit cut is resent", async () => {
   const directory = mkdtempSync(join(tmpdir(), "claude-credit-plugin-"));
-  mkdirSync(join(directory, `${vendor}-credit-router`));
-  writeFileSync(join(directory, `${vendor}-credit-router/config.json`), JSON.stringify({ listen: "127.0.0.1:17322", upstream, organization_id: "personal" }));
+  mkdirSync(join(directory, "claude-credit-router"));
+  writeFileSync(join(directory, "claude-credit-router/config.json"), JSON.stringify({ listen: "127.0.0.1:17322", upstream, organization_id: "personal" }));
   const originalHome = process.env.XDG_CONFIG_HOME;
   const originalState = process.env.XDG_STATE_HOME;
   const originalFetch = globalThis.fetch;
@@ -46,8 +43,8 @@ for (const vendor of ["claude", "openai"]) test(`${vendor}: subscription restore
   let onReload = () => {};
   let retry: ((event: any) => Promise<void>) | undefined;
   const source = {
-    "claude-agent": { settings: { baseURL: openai ? "native-claude" : upstream, chunkTimeout: 180_000 }, nativeAuth: "untouched", models: ["opus#high"] },
-    openai: { settings: { baseURL: openai ? upstream : "native-codex", transport: "websocket" }, giftedCredits: "untouched" },
+    "claude-agent": { settings: { baseURL: upstream, chunkTimeout: 180_000 }, nativeAuth: "untouched", models: ["opus#high"] },
+    openai: { settings: { baseURL: "http://127.0.0.1:17321/sleev/opencode/codex", transport: "websocket" }, giftedCredits: "untouched" },
   };
   let current = structuredClone(source);
   let cleanup: (() => void) | void;
@@ -68,12 +65,12 @@ for (const vendor of ["claude", "openai"]) test(`${vendor}: subscription restore
         });
         onReload();
     };
-    cleanup = await (openai ? openaiPlugin : plugin).setup({
+    cleanup = await plugin.setup({
       location: { directory },
       session: { hook: async (name: string, callback: (event: any) => Promise<void>, options?: unknown) => {
         if (name === "model.request") return { dispose: async () => {} };
         // Only Claude resends a turn, and only for its own provider.
-        expect([name, openai, options]).toEqual(["retry", false, { providerID: "claude-agent" }]);
+        expect([name, options]).toEqual(["retry", { providerID: "claude-agent" }]);
         retry = callback;
         return { dispose: async () => {} };
       } },
@@ -98,47 +95,40 @@ for (const vendor of ["claude", "openai"]) test(`${vendor}: subscription restore
       },
     } as any);
     const expectPromotional = () => {
-      if (openai) {
-        expect(current.openai.settings).toEqual({ baseURL: router, transport: "http" });
-        expect(current.openai.giftedCredits).toBe("untouched");
-        expect(current["claude-agent"]).toEqual(source["claude-agent"]);
-      } else {
-        expect(current["claude-agent"].settings.baseURL).toBe(router);
-        expect(current.openai).toEqual(source.openai);
-      }
+      expect(current["claude-agent"]).toEqual({
+        ...source["claude-agent"], settings: { ...source["claude-agent"].settings, baseURL: router },
+      });
+      expect(current.openai).toEqual(source.openai);
     };
     expectPromotional();
-    if (!openai) {
-      const failed = (message: string) => ({ sessionID: "ses_cut", error: { type: "provider.unknown", message }, decision: { retry: false } });
-      const billing = "Credit balance is too low Check your Claude plan and extra-usage settings.";
-      const steady = status;
-      // Without a cut reported by the router, a billing failure stays a failure.
-      status = { ...(steady as object), interrupted: [] };
-      const subscription = failed(billing);
-      await retry!(subscription);
-      expect(subscription.decision).toEqual({ retry: false });
-      status = { ...(steady as object), interrupted: [{ at: new Date().toISOString(), native_session_id: "native" }] };
-      const unrelated = failed("Overloaded");
-      await retry!(unrelated);
-      expect(unrelated.decision).toEqual({ retry: false });
-      const cut = failed(billing);
-      await retry!(cut);
-      expect(cut.decision).toEqual({ retry: true, delay: 1_000 } as any);
-      const again = failed(billing);
-      await retry!(again);
-      expect(again.decision).toEqual({ retry: false });
-      // A router that cannot be read never turns a failure into a retry.
-      status = { route: "promotional", organization_id: "company", interrupted: [{ at: new Date().toISOString(), native_session_id: null }] };
-      const foreign = { ...failed(billing), sessionID: "ses_other" };
-      await retry!(foreign);
-      expect(foreign.decision).toEqual({ retry: false });
-      status = steady;
-    } else expect(retry).toBeUndefined();
+    const failed = (message: string) => ({ sessionID: "ses_cut", error: { type: "provider.unknown", message }, decision: { retry: false } });
+    const billing = "Credit balance is too low Check your Claude plan and extra-usage settings.";
+    const steady = status;
+    // Without a cut reported by the router, a billing failure stays a failure.
+    status = { ...(steady as object), interrupted: [] };
+    const subscription = failed(billing);
+    await retry!(subscription);
+    expect(subscription.decision).toEqual({ retry: false });
+    status = { ...(steady as object), interrupted: [{ at: new Date().toISOString(), native_session_id: "native" }] };
+    const unrelated = failed("Overloaded");
+    await retry!(unrelated);
+    expect(unrelated.decision).toEqual({ retry: false });
+    const cut = failed(billing);
+    await retry!(cut);
+    expect(cut.decision).toEqual({ retry: true, delay: 1_000 } as any);
+    const again = failed(billing);
+    await retry!(again);
+    expect(again.decision).toEqual({ retry: false });
+    // A router that cannot be read never turns a failure into a retry.
+    status = { route: "promotional", organization_id: "company", interrupted: [{ at: new Date().toISOString(), native_session_id: null }] };
+    const foreign = { ...failed(billing), sessionID: "ses_other" };
+    await retry!(foreign);
+    expect(foreign.decision).toEqual({ retry: false });
+    status = steady;
     // The real config plugin registers after external plugins. Its overlay
     // must not silently undo routing after activation, or on later reloads.
-    transforms.add((editor) => editor.update(openai ? "openai" : "claude-agent", (provider: any) => {
+    transforms.add((editor) => editor.update("claude-agent", (provider: any) => {
       provider.settings.baseURL = upstream;
-      if (openai) provider.settings.transport = "websocket";
     }));
     render();
     expect(current).toEqual(source);

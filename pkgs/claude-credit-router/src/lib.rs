@@ -1,7 +1,5 @@
 pub mod audit;
-pub mod openai;
 pub mod policy;
-pub mod spending;
 pub mod trace;
 
 use anyhow::{Context, Result, ensure};
@@ -30,8 +28,7 @@ pub struct Config {
     pub api_key_file: Option<PathBuf>,
     pub organization_id: String,
     pub renewal_anchor: DateTime<Utc>,
-    pub billing: Option<Billing>,
-    pub openai: Option<openai::Settings>,
+    pub billing: Billing,
     pub notify_send: Option<PathBuf>,
 }
 
@@ -72,29 +69,18 @@ impl Config {
             "expected promotional organization is required"
         );
         HeaderValue::from_str(&self.organization_id).context("invalid organization header")?;
-        if let Some(openai) = &self.openai {
-            ensure!(
-                self.billing.is_none(),
-                "OpenAI shared billing cannot be labelled promotional-only"
-            );
-            openai.validate()?;
-        } else {
-            let billing = self
-                .billing
-                .as_ref()
-                .context("Claude billing verification is required")?;
-            ensure!(
-                billing.no_payment_method
-                    && billing.purchased_balance_usd == 0
-                    && !billing.auto_reload
-                    && !billing.sales_invoicing,
-                "API routing requires a verified promotional-only organization: no card, purchased credits, auto-reload or invoicing"
-            );
-            ensure!(
-                billing.verified_at <= Utc::now(),
-                "billing verification cannot be in the future"
-            );
-        }
+        let billing = &self.billing;
+        ensure!(
+            billing.no_payment_method
+                && billing.purchased_balance_usd == 0
+                && !billing.auto_reload
+                && !billing.sales_invoicing,
+            "API routing requires a verified promotional-only organization: no card, purchased credits, auto-reload or invoicing"
+        );
+        ensure!(
+            billing.verified_at <= Utc::now(),
+            "billing verification cannot be in the future"
+        );
         Ok(())
     }
 }
@@ -104,12 +90,10 @@ pub struct Router {
     pub config: Config,
     pub store: Store,
     client: reqwest::Client,
-    pub spending: spending::Guard,
     key: HeaderValue,
     // Serializes only promotional attempts until their response headers/error
     // arrive. Streaming output and all subscription traffic remain concurrent.
     promotional: Arc<Mutex<()>>,
-    models: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     interrupted: Arc<std::sync::Mutex<Vec<Interruption>>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
@@ -133,10 +117,7 @@ pub struct Status {
     pub organization_id: String,
     pub next_probe_at: Option<DateTime<Utc>>,
     pub history: Vec<policy::Event>,
-    pub api_model_count: Option<usize>,
     pub last_promotional_success_at: Option<DateTime<Utc>>,
-    pub spending: Option<spending::Snapshot>,
-    pub local_spend_limit_usd: Option<u32>,
     pub interrupted: Vec<Interruption>,
 }
 
@@ -147,7 +128,6 @@ impl Router {
         let mut key = HeaderValue::from_str(key).context("invalid API key header")?;
         key.set_sensitive(true);
         Ok(Self {
-            spending: spending::Guard::new()?,
             config,
             store,
             key,
@@ -156,7 +136,6 @@ impl Router {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             promotional: Arc::new(Mutex::new(())),
-            models: Arc::default(),
             interrupted: Arc::default(),
             clock: Arc::new(Utc::now),
         })
@@ -168,34 +147,14 @@ impl Router {
     }
 
     pub fn status(&self, now: DateTime<Utc>) -> Result<Status> {
-        if self.config.openai.is_some() && !openai::window_open(self.config.renewal_anchor, now) {
-            let changed = self.store.update(|state| {
-                Ok(state.defer(
-                    now,
-                    policy::next_renewal(self.config.renewal_anchor, now)?,
-                    "calendar_reset_guard",
-                ))
-            })?;
-            if changed {
-                self.notify("Using native Codex until the grant-cycle window opens; the project calendar reset does not renew promotional credits.");
-            }
-        }
         let state = self.store.read()?;
         Ok(Status {
             route: state.route(now),
-            spending: state.spending,
-            local_spend_limit_usd: self.config.openai.as_ref().map(|s| s.spending.limit_usd),
             active: state.active,
             mode: state.mode,
             organization_id: self.config.organization_id.clone(),
             next_probe_at: state.next_probe_at,
             history: state.history,
-            api_model_count: self.config.openai.as_ref().map(|_| {
-                self.models
-                    .read()
-                    .expect("model inventory lock poisoned")
-                    .len()
-            }),
             last_promotional_success_at: state.last_promotional_success_at,
             interrupted: self.interruptions(now),
         })
@@ -224,31 +183,9 @@ impl Router {
         }
     }
 
-    pub async fn check_spending(&self, fresh: bool) -> Result<bool> {
-        if self.config.openai.is_none() {
-            return Ok(true);
-        }
-        let was_promotional = self.store.read()?.active == Route::Promotional;
-        let allowed = self
-            .spending
-            .check(&self.config, &self.store, self.clock.as_ref(), fresh)
-            .await?;
-        if !allowed && was_promotional {
-            self.notify("Local API spend check stopped promotional usage; using your normal subscription. See openai-credit-router status for the reason.");
-        }
-        Ok(allowed)
-    }
-
     // Free metadata request: validate the key's organization before it is ever
     // allowed to send inference. There is no inference/billing probe at startup.
     pub async fn verify_organization(&self) -> Result<()> {
-        if let Some(settings) = &self.config.openai {
-            let models = settings
-                .verify(&self.client, self.key.clone(), &self.config.organization_id)
-                .await?;
-            *self.models.write().expect("model inventory lock poisoned") = models;
-            return Ok(());
-        }
         let response = self
             .client
             .get(format!(
@@ -292,34 +229,10 @@ impl Router {
     ) -> reqwest::RequestBuilder {
         strip_hop_headers(&mut headers);
         headers.remove("host");
-        for name in trace::HEADERS {
-            headers.remove(name);
-        }
         if route == Route::Promotional {
             headers.remove("authorization");
             headers.remove("cookie");
-            if let Some(settings) = &self.config.openai {
-                headers.remove("chatgpt-account-id");
-                headers.remove("x-api-key");
-                let mut bearer = HeaderValue::from_str(&format!(
-                    "Bearer {}",
-                    self.key.to_str().expect("validated key")
-                ))
-                .expect("validated key");
-                bearer.set_sensitive(true);
-                headers.insert("authorization", bearer);
-                headers.insert(
-                    "openai-organization",
-                    HeaderValue::from_str(&self.config.organization_id)
-                        .expect("validated organization"),
-                );
-                headers.insert(
-                    "openai-project",
-                    HeaderValue::from_str(&settings.project_id).expect("validated project"),
-                );
-            } else {
-                headers.insert("x-api-key", self.key.clone());
-            }
+            headers.insert("x-api-key", self.key.clone());
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
             // This beta opts into OAuth authentication, not a model capability.
             if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
@@ -340,16 +253,10 @@ impl Router {
             }
         }
         let suffix = uri.path_and_query().map_or("/", |value| value.as_str());
-        let (upstream, suffix) = match (&self.config.openai, route) {
-            (Some(settings), Route::Promotional) => {
-                (settings.api_upstream.as_str(), openai::api_path(suffix))
-            }
-            _ => (self.config.upstream.as_str(), suffix.to_owned()),
-        };
         self.client
             .request(
                 method,
-                format!("{}{suffix}", upstream.trim_end_matches('/')),
+                format!("{}{suffix}", self.config.upstream.trim_end_matches('/')),
             )
             .headers(headers)
             .body(body)
@@ -359,14 +266,7 @@ impl Router {
         eprintln!("credit-router: {message}");
         if let Some(command) = &self.config.notify_send {
             match std::process::Command::new(command)
-                .args([
-                    if self.config.openai.is_some() {
-                        "OpenAI API credits"
-                    } else {
-                        "Claude promotional credits"
-                    },
-                    message,
-                ])
+                .args(["Claude promotional credits", message])
                 .status()
             {
                 Ok(status) if status.success() => {}
@@ -405,20 +305,11 @@ impl Router {
 
     async fn forward(&self, request: Request<Body>) -> Result<Response<Body>> {
         let (parts, body) = request.into_parts();
-        let mut context = trace::context(&parts.headers);
+        let mut context = audit::ContextIds::default();
         // Token counting is free and cannot prove a grant renewed. Other CLI
         // endpoints (including OAuth account/usage calls) remain native.
-        let eligible = parts.method == Method::POST
-            && if self.config.openai.is_some() {
-                matches!(
-                    parts.uri.path(),
-                    "/responses" | "/v1/responses" | "/responses/compact" | "/v1/responses/compact"
-                )
-            } else {
-                parts.uri.path() == "/v1/messages"
-            };
-        let now = (self.clock)();
-        if !eligible || self.status(now)?.route == Route::Subscription {
+        let eligible = parts.method == Method::POST && parts.uri.path() == "/v1/messages";
+        if !eligible || self.store.read()?.route((self.clock)()) == Route::Subscription {
             return self
                 .subscription(
                     parts,
@@ -444,7 +335,7 @@ impl Router {
         }
         let guard = self.promotional.lock().await;
         // A concurrent request or manual override may already have switched.
-        if self.status((self.clock)())?.route == Route::Subscription {
+        if self.store.read()?.route((self.clock)()) == Route::Subscription {
             drop(guard);
             return self
                 .subscription(
@@ -459,49 +350,11 @@ impl Router {
         // not parsed/re-serialized history, so signed thinking/tool blocks survive.
         let bytes = to_bytes(body, 128 * 1024 * 1024).await?;
         trace::request_context(&mut context, &bytes);
-        // An upload can cross the calendar boundary or a manual route change.
-        // Decide again after the last await before sending billable API traffic.
-        if self.status((self.clock)())?.route == Route::Subscription {
+        // A manual override can arrive while the request body is uploading.
+        if self.store.read()?.route((self.clock)()) == Route::Subscription {
             drop(guard);
             return self
                 .subscription(parts, bytes, context, "route_changed_during_upload")
-                .await;
-        }
-        if self.config.openai.is_some() {
-            let model = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|value| value["model"].as_str().map(str::to_owned));
-            if !model.as_ref().is_some_and(|model| {
-                self.models
-                    .read()
-                    .expect("model inventory lock poisoned")
-                    .contains(model)
-            }) {
-                // Codex-only models cannot be silently remapped to API models.
-                self.store.update(|state| {
-                    state.note(
-                        (self.clock)(),
-                        &format!(
-                            "native_model_not_available_on_api:{}",
-                            model.as_deref().unwrap_or("missing")
-                        ),
-                    );
-                    Ok(())
-                })?;
-                drop(guard);
-                return self
-                    .subscription(parts, bytes, context, "model_unavailable_on_api")
-                    .await;
-            }
-        }
-        // All promotional admissions share the router's 60-second cost snapshot,
-        // including automatic operations. A failed refresh never sends API work.
-        if !self.check_spending(false).await?
-            || self.status((self.clock)())?.route == Route::Subscription
-        {
-            drop(guard);
-            return self
-                .subscription(parts, bytes, context, "local_spend_guard")
                 .await;
         }
         let mut trace = trace::Trace::start(
@@ -550,12 +403,10 @@ impl Router {
             });
             return Ok(trace.stream(response, true));
         }
-        if !(matches!(
+        if !matches!(
             response.status(),
             StatusCode::BAD_REQUEST | StatusCode::PAYMENT_REQUIRED
-        ) || self.config.openai.is_some()
-            && response.status() == StatusCode::TOO_MANY_REQUESTS)
-        {
+        ) {
             return Ok(trace.stream(response, false));
         }
         let code = response.status();
@@ -574,28 +425,13 @@ impl Router {
                 return Ok(reply(code, headers, body));
             }
         }
-        let billing_limit = if self.config.openai.is_some() {
-            openai::exhausted(code, &error)
-        } else {
-            exhausted(code, &error)
-        };
-        if !billing_limit {
+        if !exhausted(code, &error) {
             trace.finish("rejected_without_route_change");
             return Ok(reply(code, headers, Body::from(error)));
         }
         trace.finish("billing_rejected_native_fallback");
         let now = (self.clock)();
-        let changed = self.store.update(|state| {
-            if self.config.openai.is_some() {
-                Ok(state.defer(
-                    now,
-                    policy::next_renewal(self.config.renewal_anchor, now)?,
-                    "api_billing_limit",
-                ))
-            } else {
-                state.exhausted(now, self.config.renewal_anchor)
-            }
-        }).unwrap_or_else(|error| {
+        let changed = self.store.update(|state| state.exhausted(now, self.config.renewal_anchor)).unwrap_or_else(|error| {
             eprintln!("credit-router: cannot persist exhausted API route; forwarding the rejected request natively: {error}");
             false
         });
@@ -663,14 +499,6 @@ fn reply(status: StatusCode, mut headers: HeaderMap, body: Body) -> Response<Bod
 }
 
 async fn status(State(router): State<Arc<Router>>) -> Response<Body> {
-    if router
-        .status((router.clock)())
-        .is_ok_and(|s| s.route == Route::Promotional)
-    {
-        if let Err(error) = router.check_spending(false).await {
-            return failure(error);
-        }
-    }
     match router
         .status((router.clock)())
         .and_then(|value| Ok(serde_json::to_vec(&value)?))

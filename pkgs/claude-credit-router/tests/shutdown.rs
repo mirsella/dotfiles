@@ -27,12 +27,10 @@ async fn sigterm_drains_an_accepted_subscription_response() {
     let upstream = Router::new()
         .route(
             "/v1/models",
-            get(|| async {
-                axum::Json(serde_json::json!({"object":"list","data":[{"id":"gpt-test"}]}))
-            }),
+            get(|| async { ([("anthropic-organization-id", "test-org")], "{}") }),
         )
         .route(
-            "/responses",
+            "/v1/messages",
             post(move || {
                 let pending = pending.lock().unwrap().take().unwrap();
                 async move {
@@ -60,10 +58,9 @@ async fn sigterm_drains_an_accepted_subscription_response() {
         serde_json::to_vec(&serde_json::json!({
             "listen":"127.0.0.1:0", "upstream":upstream_url,
             "organization_id":"test-org", "renewal_anchor":"2026-11-09T00:00:00Z",
-            "openai":{
-                "api_upstream":upstream_url,"project_id":"proj_test",
-                "enforced_project_limit_usd":150,"grant_usd":199,
-                "spending":{"limit_usd":150,"codexbar_config":directory.path().join("unused.json")}
+            "billing":{
+                "verified_at":"2026-01-01T00:00:00Z","no_payment_method":true,
+                "purchased_balance_usd":0,"auto_reload":false,"sales_invoicing":false
             }
         }))
         .unwrap(),
@@ -71,12 +68,12 @@ async fn sigterm_drains_an_accepted_subscription_response() {
     .unwrap();
     let mut child = Worker(
         Command::new(env!("CARGO_BIN_EXE_claude-credit-router"))
-            .args(["--openai", "--config"])
+            .arg("--config")
             .arg(config)
             .arg("--state")
             .arg(state)
             .arg("serve")
-            .env("OPENAI_CREDIT_ROUTER_API_KEY", "sk-proj-test")
+            .env("CLAUDE_CREDIT_ROUTER_API_KEY", "sk-ant-api-test")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -97,9 +94,9 @@ async fn sigterm_drains_an_accepted_subscription_response() {
             .next()
             .unwrap();
         let response = reqwest::Client::new()
-            .post(format!("http://{address}/responses"))
+            .post(format!("http://{address}/v1/messages"))
             .bearer_auth("native-test")
-            .body(r#"{"model":"gpt-test"}"#)
+            .body(r#"{"model":"claude-test"}"#)
             .send()
             .await
             .unwrap();
