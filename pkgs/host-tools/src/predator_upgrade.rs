@@ -48,7 +48,7 @@ pub fn check_t3() -> Result<()> {
     let Some(session) = t3_settings::Session::open_for_cleanup(&base)? else {
         return Ok(());
     };
-    let shell = session.shell()?;
+    let shell = session.shell(Duration::from_secs(15))?;
     ensure!(shell["schemaVersion"] == 2, "unknown T3 shell schema");
     let now = Utc::now();
     for key in ["threads", "archivedThreads"] {

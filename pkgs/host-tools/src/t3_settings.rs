@@ -741,10 +741,13 @@ impl Session {
         })
     }
 
-    pub(crate) fn shell(&self) -> Result<Value> {
+    pub(crate) fn shell(&self, timeout: Duration) -> Result<Value> {
         let mut response = self
             .agent
             .get(format!("{}/api/orchestration/shell", self.origin))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("authorization", &self.authorization)
             .header("x-t3-orchestration-protocol", "2")
             .call()

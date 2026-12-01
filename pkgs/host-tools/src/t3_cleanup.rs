@@ -19,7 +19,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 /// Thread timestamps that count as activity. A thread resumed or touched
@@ -125,7 +125,7 @@ impl State {
         let catalog = read_catalog(&base.join("userdata/statev2.sqlite"))?;
         let (shell, revoking) = match Session::open_for_cleanup(base)? {
             Some(session) => {
-                let shell = session.shell();
+                let shell = session.shell(Duration::from_secs(60));
                 // Revoking the short-lived session is another CLI round trip;
                 // it finishes alongside the checks, and dropping the state waits.
                 (
