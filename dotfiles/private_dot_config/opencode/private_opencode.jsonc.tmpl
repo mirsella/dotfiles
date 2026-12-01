@@ -29,6 +29,7 @@
   "plugins": [
 {{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
     { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
+    { "package": "{file:~/.config/opencode/limit-retry.path}" },
 {{ end }}    "opencode-queue@2.0.2",
     "{{ $mcp.browser.package }}@{{ $mcp.browser.version }}",
     {

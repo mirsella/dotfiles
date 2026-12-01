@@ -59,6 +59,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     }
     installPlugin claude-promotional-credits credit-routing-claude
     installPlugin inkling-compaction inkling-compaction
+    installPlugin opencode-limit-retry limit-retry
     runHook postInstall
   '';
   doInstallCheck = true;

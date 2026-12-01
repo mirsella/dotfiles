@@ -3,6 +3,7 @@ for (const name of [
   "claude-promotional-credits",
   "composio-auth",
   "git-no-ext-diff",
+  "opencode-limit-retry",
   "subagent-model-policy",
 ]) {
   test(`${name} has a native v2 definition`, async () => {
