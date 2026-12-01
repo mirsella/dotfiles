@@ -385,6 +385,10 @@ in
       };
 
       configFile = {
+        # Ark prefers libzip, which cannot extract Deflate64 ZIPs. Disabling it
+        # lets Ark and Dolphin's Extract actions use the installed 7z backend.
+        arkrc.Plugins.disabledPlugins = "kerfuffle_libzip";
+
         kcminputrc = {
           "Libinput/1133/16505/Logitech G Pro ".PointerAccelerationProfile = 1;
           "Libinput/9610/51/Glorious Model D" = {
