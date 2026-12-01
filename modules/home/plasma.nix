@@ -10,6 +10,42 @@ let
   host = config.desktop.plasma;
   inherit (host.screen) width height;
 
+  colorThemeId = scheme: "org.mirsella.${lib.toLower scheme}";
+  # Plasma's scheduler applies the appearance settings from a global theme.
+  # Install each palette as a whole package: KPackage rejects files linked
+  # outside the package directory.
+  colorThemes = lib.mapAttrs' (scheme: name:
+    let
+      id = colorThemeId scheme;
+      metadata = builtins.toJSON {
+        KPackageStructure = "Plasma/LookAndFeel";
+        KPlugin = {
+          Id = id;
+          Name = name;
+        };
+      };
+    in
+    lib.nameValuePair "plasma/look-and-feel/${id}" {
+      source = pkgs.runCommand id { } ''
+        mkdir -p "$out/contents"
+        cat > "$out/metadata.json" <<'EOF'
+        ${metadata}
+        EOF
+        cat > "$out/contents/defaults" <<'EOF'
+        [kdeglobals][General]
+        ColorScheme=${scheme}
+
+        # KPackage inherits Breeze's splash screen; keep its original theme ID.
+        [ksplashrc][KSplash]
+        Theme=org.kde.breeze.desktop
+        EOF
+      '';
+    }
+  ) {
+    BreezeLight = "Breeze Light (Colors Only)";
+    BreezeDark = "Breeze Dark (Colors Only)";
+  };
+
   peerLoad = pkgs.writeShellScript "peer-load" ''
     case "$#:''${1-}" in
       0:) set -- ${lib.escapeShellArg host.peerLoadHost} ;;
@@ -200,7 +236,7 @@ in
         source = monitorApplet name;
         force = true;
       }
-    ) [ "computer-load" "keyboard-battery" ]);
+    ) [ "computer-load" "keyboard-battery" ]) // colorThemes;
 
     programs.plasma = {
       enable = true;
@@ -385,6 +421,12 @@ in
       };
 
       configFile = {
+        kdeglobals.KDE = {
+          AutomaticLookAndFeel = true;
+          DefaultLightLookAndFeel = colorThemeId "BreezeLight";
+          DefaultDarkLookAndFeel = colorThemeId "BreezeDark";
+        };
+
         # Ark prefers libzip, which cannot extract Deflate64 ZIPs. Disabling it
         # lets Ark and Dolphin's Extract actions use the installed 7z backend.
         arkrc.Plugins.disabledPlugins = "kerfuffle_libzip";
