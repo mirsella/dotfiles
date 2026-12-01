@@ -1,8 +1,7 @@
 { config, lib, pkgs, utils, ... }:
 let
-  photosOrigin = "https://ente.mirsella.mooo.com";
-  apiOrigin = "https://ente-api.mirsella.mooo.com";
-  storageOrigin = "https://ente-s3.mirsella.mooo.com";
+  hostname = "ente.mirsella.mooo.com";
+  origin = "https://${hostname}";
   dataPath = "/srv/data/fast/Ente";
   bucket = "ente-photos";
   region = "us-east-1";
@@ -23,7 +22,7 @@ let
       "b2-eu-cen" = {
         key = "ente";
         secret = secret "s3_password";
-        endpoint = storageOrigin;
+        endpoint = origin;
         inherit bucket region;
       };
     };
@@ -71,11 +70,39 @@ in
     };
   };
 
-  services.caddy.virtualHosts = {
-    "ente.mirsella.mooo.com".extraConfig = "reverse_proxy 127.0.0.1:8300";
-    "ente-api.mirsella.mooo.com".extraConfig = "reverse_proxy 127.0.0.1:8180";
-    "ente-s3.mirsella.mooo.com".extraConfig = "reverse_proxy 127.0.0.1:8320";
-  };
+  services.caddy.virtualHosts.${hostname}.extraConfig = ''
+    route {
+      handle_path /api/* {
+        reverse_proxy 127.0.0.1:8180
+      }
+
+      # Preserve the host, bucket path, and query of S3 presigned URLs.
+      @objects path /${bucket} /${bucket}/*
+      handle @objects {
+        # Bucket objects are encrypted bytes, not documents on the gallery origin.
+        @objectRead {
+          method GET HEAD
+          path /${bucket}/*
+        }
+        header @objectRead {
+          >Content-Type application/octet-stream
+          >X-Content-Type-Options nosniff
+          >Content-Security-Policy sandbox
+        }
+        reverse_proxy 127.0.0.1:8320
+      }
+
+      # Native clients use the root API; desktop preflights only send Origin.
+      @museum expression `path('/ping') || header({'X-Client-Package': 'io.ente.photos*'}) || header({'Origin': 'ente://app'})`
+      handle @museum {
+        reverse_proxy 127.0.0.1:8180
+      }
+
+      handle {
+        reverse_proxy 127.0.0.1:8300
+      }
+    }
+  '';
 
   systemd.services = {
     podman-ente_postgres = {
@@ -167,7 +194,7 @@ in
           MINIO_ROOT_PASSWORD_FILE = "/run/secrets/s3_password";
           MINIO_BROWSER = "off";
           # The official desktop client uses a registered Chromium scheme.
-          MINIO_API_CORS_ALLOW_ORIGIN = "${photosOrigin},ente://app";
+          MINIO_API_CORS_ALLOW_ORIGIN = "${origin},ente://app";
         };
         volumes = [
           "${dataPath}/objects:/data"
@@ -186,7 +213,7 @@ in
       };
       ente_web = {
         image = "ghcr.io/ente/web:latest@sha256:f135d345510d9f85545960543961a7b6cd0b78d20e004704a2a0165b7692f3ef";
-        environment.ENTE_API_ORIGIN = apiOrigin;
+        environment.ENTE_API_ORIGIN = "${origin}/api";
         ports = [ "127.0.0.1:8300:3000" ];
         networks = [ "podman" ];
       };

@@ -1109,6 +1109,13 @@ migration snapshot manifest are saved under
 `/var/lib/storage-baselines/post-cable-20261003/` on Predator. Compare future
 readings with these values to distinguish new errors from the drive's history.
 
+## Predator Ente Photos
+
+Use `https://ente.mirsella.mooo.com` both for the web gallery and as the custom
+server endpoint in the Ente Photos app. On Android, tap the welcome screen seven
+times to open Developer settings. Enter the bare URL without `/api`; clients
+configured with the retired `ente-api` hostname must switch to this address.
+
 ## Predator power policy
 
 Predator stays awake overnight and when idle. Closing the lid turns off its
