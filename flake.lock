@@ -28,17 +28,17 @@
     "context7-account-broker": {
       "flake": false,
       "locked": {
-        "lastModified": 1796136976,
-        "narHash": "sha256-bYVD7j2M6CAPcxsCU3Ti8U0jo5KFlE/Qe94GofhLJS0=",
+        "lastModified": 1796140267,
+        "narHash": "sha256-v/EeYf5fkz5xx/dSEQ7O3NqfZk4GiReLF64k1YK6xW4=",
         "owner": "mirsella",
         "repo": "context7-account-broker",
-        "rev": "9d5725ced02afff200260226ee5ac4d38cb63cc5",
+        "rev": "a42b4b7ba9e8a9d0cf59a3dd57be99d8da3022e5",
         "type": "github"
       },
       "original": {
         "owner": "mirsella",
         "repo": "context7-account-broker",
-        "rev": "9d5725ced02afff200260226ee5ac4d38cb63cc5",
+        "rev": "a42b4b7ba9e8a9d0cf59a3dd57be99d8da3022e5",
         "type": "github"
       }
     },

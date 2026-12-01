@@ -3,7 +3,7 @@
 
   inputs = {
     context7-account-broker = {
-      url = "github:mirsella/context7-account-broker/9d5725ced02afff200260226ee5ac4d38cb63cc5";
+      url = "github:mirsella/context7-account-broker/a42b4b7ba9e8a9d0cf59a3dd57be99d8da3022e5";
       flake = false;
     };
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
