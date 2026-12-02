@@ -36,6 +36,10 @@ in
     devNodes = "/dev/mapper";
   });
 
+  # Every dataset has a legacy mount unit. The generic ZFS mount service
+  # would make local-fs.target (and SSH) wait for every pool import.
+  systemd.services.zfs-mount.enable = false;
+
   systemd.services.zfs-import-fast = poolLifecycle "fast" // {
     after = [ (unlockUnit "fast") ];
     requires = [ (unlockUnit "fast") ];

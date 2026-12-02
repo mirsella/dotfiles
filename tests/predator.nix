@@ -98,6 +98,17 @@ assert lib.assertMsg (
       ) (builtins.attrValues layout.disko.devices.zpool.${pool}.datasets)
   ) [ "backups" "fast" "tank" ]
 ) "Every data pool must export after its mounts stop and before LUKS detach, without exporting during live switches";
+assert lib.assertMsg (!server.systemd.services.zfs-mount.enable)
+  "The global ZFS mount service must not make local-fs.target wait for data pool imports";
+assert lib.assertMsg (
+  let setup = server.systemd.services.nextcloud-setup;
+  in lib.all (path:
+    let unit = "${utils.escapeSystemdPath path}.mount";
+    in builtins.elem unit setup.wants
+      && builtins.elem unit setup.after
+      && !(builtins.elem unit setup.requires)
+  ) [ "/srv/data/fast" "/srv/data/archive" "/srv/backup" ]
+) "Nextcloud setup must wait for optional external mount attempts without requiring them to succeed";
 assert lib.assertMsg (
   builtins.attrNames server.boot.initrd.luks.devices == [ "crypt-root" ]
   && lib.hasInfix "fast-crypt ${disks.ssd.device}-part1 - tpm2-device=auto,tpm2-pcrs=7,tpm2-signature="
