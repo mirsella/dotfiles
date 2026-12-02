@@ -48,22 +48,41 @@ enum CatalogEntry {
     Thread { id: String, path: PathBuf },
     Schedule { id: String },
     Project { path: PathBuf },
-    Session { path: PathBuf },
+    Session { id: String, path: PathBuf },
 }
 
 /// The HTTP shell omits some threads, such as archived ones in some T3
 /// versions, so the database catalog lists every binding the shell must vouch for.
+/// A ready shared Codex instance can remember the last checkout it served even
+/// after all its thread runtimes have closed. The thread and process checks
+/// still protect that path; the shared instance's last CWD is not another owner.
 const CATALOG: &str = "
     SELECT 'thread' AS kind, thread_id AS id, json_extract(payload_json, '$.worktreePath') AS path
     FROM orchestration_v2_projection_threads
     WHERE deleted_at IS NULL AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
     UNION ALL SELECT 'schedule', thread_id, NULL
-    FROM scheduled_tasks WHERE enabled = 1 AND thread_id IS NOT NULL
+    FROM scheduled_tasks
+    WHERE enabled = 1 AND thread_id IS NOT NULL
+      AND NOT (json_extract(schedule_json, '$.type') IS 'once'
+               AND next_run_at IS NULL AND last_run_status IS 'succeeded')
     UNION ALL SELECT 'project', NULL, workspace_root
     FROM projection_projects WHERE deleted_at IS NULL
-    UNION ALL SELECT 'session', NULL, json_extract(payload_json, '$.cwd')
-    FROM orchestration_v2_projection_provider_sessions
-    WHERE status != 'stopped' AND json_extract(payload_json, '$.cwd') IS NOT NULL";
+    UNION ALL SELECT 'session', s.provider_session_id, json_extract(s.payload_json, '$.cwd')
+    FROM orchestration_v2_projection_provider_sessions s
+    WHERE s.status != 'stopped' AND json_extract(s.payload_json, '$.cwd') IS NOT NULL
+      AND NOT (
+        s.driver IS 'codex' AND s.status IS 'ready'
+        AND (s.provider_session_id = 'provider-session:provider-instance:'
+             || s.provider_instance_id || ':shared') IS TRUE
+        AND NOT EXISTS (
+          SELECT 1 FROM provider_session_runtime r
+          WHERE r.provider_instance_id = s.provider_instance_id OR r.thread_id = s.thread_id
+             OR EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_provider_session_bindings b
+               WHERE b.provider_session_id = s.provider_session_id AND b.thread_id = r.thread_id
+             )
+        )
+      )";
 
 /// The catalog, or None when T3 has no state database yet.
 fn read_catalog(database: &Path) -> Result<Option<Vec<CatalogEntry>>> {
@@ -101,7 +120,7 @@ pub struct State {
     bindings: Vec<Binding>,
     scheduled: BTreeSet<String>,
     projects: Vec<PathBuf>,
-    sessions: Vec<PathBuf>,
+    sessions: Vec<(String, PathBuf)>,
     /// Thread shells by ID, or None while no T3 server runs.
     threads: Option<BTreeMap<String, Value>>,
     /// Without its database T3's bindings are unknown, so nothing is removable.
@@ -196,9 +215,12 @@ impl State {
                         state.projects.extend([path, resolved]);
                     }
                 }
-                CatalogEntry::Session { path } => {
+                CatalogEntry::Session { id, path } => {
                     let resolved = resolve(&path)?;
-                    state.sessions.extend([path, resolved]);
+                    if path != resolved {
+                        state.sessions.push((id.clone(), resolved));
+                    }
+                    state.sessions.push((id, path));
                 }
             }
         }
@@ -229,10 +251,13 @@ impl State {
             !self.projects.iter().any(|path| overlaps(path)),
             "overlaps a registered T3 project"
         );
-        keep_unless!(
-            !self.sessions.iter().any(|path| path.starts_with(folder)),
-            "an open T3 provider session runs in it"
-        );
+        if let Some((id, _)) = self
+            .sessions
+            .iter()
+            .find(|(_, path)| path.starts_with(folder))
+        {
+            return Err(keep(format!("T3 provider session {id} uses it")));
+        }
         let bindings: Vec<_> = self
             .bindings
             .iter()
@@ -245,16 +270,20 @@ impl State {
             return Err(keep("T3 is not running, so its threads cannot be checked"));
         };
         let mut orphaned = false;
+        let mut owners = Vec::new();
         for Binding { id, raw, resolved } in bindings {
             keep_unless!(
-                raw == folder && resolved == folder,
-                "thread {id} uses a path inside or above it"
+                raw == resolved && raw.starts_with(folder),
+                "thread {id} uses an alias or a path above it"
             );
             keep_unless!(
                 !self.scheduled.contains(id),
                 "an enabled T3 schedule uses thread {id}"
             );
             let Some(thread) = threads.get(id) else {
+                // T3's multi-repo workspaces bind to a checkout inside the
+                // folder. Require the shell to confirm that nested binding.
+                keep_unless!(raw == folder, "thread {id} has an unverifiable nested path");
                 orphaned = true;
                 continue;
             };
@@ -262,13 +291,16 @@ impl State {
                 thread["worktreePath"].as_str().map(Path::new) == Some(raw.as_path()),
                 "thread {id} moved while T3 state was read"
             );
-            if scratch {
+            owners.push((id.as_str(), thread));
+        }
+        check_threads(threads, &owners, cutoff)?;
+        if scratch {
+            for (id, thread) in owners {
                 keep_unless!(
                     field(thread, "branch")?.is_null(),
                     "thread {id} has a branch"
                 );
             }
-            check_thread(threads, thread, cutoff).with_context(|| format!("thread {id}"))?;
         }
         Ok(orphaned)
     }
@@ -371,12 +403,30 @@ fn settled_at(
     }
 }
 
-fn check_thread(
+fn check_threads(
+    threads: &BTreeMap<String, Value>,
+    owners: &[(&str, &Value)],
+    cutoff: DateTime<Utc>,
+) -> Result<()> {
+    // A previous owner may be unsettled while a different thread is currently
+    // running in the same workspace. Report the live owner first.
+    for (id, thread) in owners {
+        keep_unless!(
+            !busy(thread, cutoff).with_context(|| format!("thread {id}"))?,
+            "thread {id}: is running or has pending work"
+        );
+    }
+    for (id, thread) in owners {
+        check_idle_thread(threads, thread, cutoff).with_context(|| format!("thread {id}"))?;
+    }
+    Ok(())
+}
+
+fn check_idle_thread(
     threads: &BTreeMap<String, Value>,
     thread: &Value,
     cutoff: DateTime<Utc>,
 ) -> Result<()> {
-    keep_unless!(!busy(thread, cutoff)?, "is running or has pending work");
     keep_unless!(field(thread, "pinnedAt")?.is_null(), "is pinned");
     match field(thread, "settledOverride")? {
         Value::Null => {}
@@ -560,6 +610,14 @@ mod tests {
         "2026-01-05T00:00:00Z".parse().unwrap()
     }
 
+    fn check_thread(
+        threads: &BTreeMap<String, Value>,
+        thread: &Value,
+        cutoff: DateTime<Utc>,
+    ) -> Result<()> {
+        check_threads(threads, &[(thread["id"].as_str().unwrap(), thread)], cutoff)
+    }
+
     /// Whether a check kept the folder; any other failure fails the test.
     fn kept<T>(result: Result<T>) -> bool {
         match result {
@@ -628,6 +686,45 @@ mod tests {
     }
 
     #[test]
+    fn multi_repo_workspace_waits_for_each_nested_owner() -> Result<()> {
+        let (base, folder) = fixture()?;
+        let one = folder.join("mightyminions/main");
+        let two = folder.join("voxride-dashboard");
+        fs::create_dir_all(&one)?;
+        fs::create_dir_all(&two)?;
+        let mut a = thread(&one, "a");
+        a["branch"] = json!("t3/experiment");
+        let mut b = thread(&two, "b");
+        let catalog = vec![bound("a", &one), bound("b", &two)];
+        let state = State::new(
+            base.path(),
+            Some(catalog.clone()),
+            Some(shell(vec![a.clone(), b.clone()])),
+        )?;
+        assert!(!state.check(&folder, cutoff(), false)?);
+        a["settledAt"] = Value::Null;
+        b["status"] = json!("running");
+        let state = State::new(base.path(), Some(catalog), Some(shell(vec![a.clone(), b])))?;
+        let result = state.check(&folder, cutoff(), false);
+        assert_eq!(
+            format!("{:#}", result.as_ref().unwrap_err()),
+            "thread b: is running or has pending work"
+        );
+        assert!(kept(result));
+
+        // A catalog path disagrees with a live binding. Keep both possible
+        // workspaces until the next consistent read.
+        a["settledAt"] = json!("2026-01-02T00:00:00Z");
+        let state = State::new(
+            base.path(),
+            Some(vec![bound("a", &two)]),
+            Some(shell(vec![a])),
+        )?;
+        assert!(kept(state.check(&folder, cutoff(), false)));
+        Ok(())
+    }
+
+    #[test]
     fn keeps_unknown_aliased_and_unverifiable_workspaces() -> Result<()> {
         let (base, folder) = fixture()?;
         let alias = folder.with_file_name("alias");
@@ -671,6 +768,7 @@ mod tests {
                 path: future.clone(),
             },
             CatalogEntry::Session {
+                id: "session".into(),
                 path: future.clone(),
             },
         ] {
@@ -688,6 +786,44 @@ mod tests {
             Some(live),
         )?;
         assert!(!kept(state.check(&folder, cutoff(), true)));
+        Ok(())
+    }
+
+    #[test]
+    fn ready_shared_codex_cwd_only_counts_when_a_runtime_can_use_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("state.sqlite");
+        let sql = |statement: &str| {
+            util::command_output(Command::new("sqlite3").arg(&database).arg(statement)).map(drop)
+        };
+        sql(
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
+            CREATE TABLE scheduled_tasks (thread_id, enabled, schedule_json, next_run_at, last_run_status);
+            CREATE TABLE projection_projects (workspace_root, deleted_at);
+            CREATE TABLE orchestration_v2_projection_provider_sessions
+              (provider_session_id, thread_id, driver, provider_instance_id, status, payload_json);
+            CREATE TABLE orchestration_v2_projection_provider_session_bindings (provider_session_id, thread_id);
+            CREATE TABLE provider_session_runtime (thread_id, provider_instance_id);
+            INSERT INTO orchestration_v2_projection_provider_sessions VALUES
+              ('provider-session:provider-instance:codex:shared', 'last', 'codex', 'codex', 'ready', '{\"cwd\":\"/old\"}'),
+              ('single', 'other', 'codex', 'codex', 'ready', '{\"cwd\":\"/specific\"}'),
+              ('provider-session:provider-instance:codex-2:shared', 'active', 'codex', 'codex-2', 'running', '{\"cwd\":\"/running\"}');
+            INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES
+              ('provider-session:provider-instance:codex:shared', 'bound');",
+        )?;
+        let paths = || -> Result<Vec<PathBuf>> {
+            Ok(read_catalog(&database)?
+                .unwrap()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    CatalogEntry::Session { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect())
+        };
+        assert_eq!(paths()?, [Path::new("/specific"), Path::new("/running")]);
+        sql("INSERT INTO provider_session_runtime VALUES ('bound', NULL);")?;
+        assert!(paths()?.contains(&PathBuf::from("/old")));
         Ok(())
     }
 

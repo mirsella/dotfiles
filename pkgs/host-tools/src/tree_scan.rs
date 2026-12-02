@@ -430,7 +430,7 @@ pub(crate) fn scan(
 #[derive(Default)]
 struct Memory {
     scans: Mutex<HashMap<PathBuf, Arc<Scan>>>,
-    processes: Mutex<Option<Arc<Vec<PathBuf>>>>,
+    processes: Mutex<Option<Arc<Vec<ProcessPath>>>>,
 }
 
 thread_local! {
@@ -494,8 +494,18 @@ pub(crate) fn complete(
     Ok(scan)
 }
 
+/// A process's current working directory or one of its open files.
+pub(crate) struct ProcessPath {
+    pub pid: u32,
+    pub name: Arc<str>,
+    pub path: PathBuf,
+    pub open_file: bool,
+}
+
 /// Paths running processes use, read once per run while remembering.
-pub(crate) fn processes(load: impl FnOnce() -> Result<Vec<PathBuf>>) -> Result<Arc<Vec<PathBuf>>> {
+pub(crate) fn processes(
+    load: impl FnOnce() -> Result<Vec<ProcessPath>>,
+) -> Result<Arc<Vec<ProcessPath>>> {
     let Some(memory) = memory() else {
         return Ok(Arc::new(load()?));
     };

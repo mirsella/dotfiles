@@ -913,7 +913,8 @@ pub enum Command {
     Status {
         /// Emit a JSON array instead of the human-readable table.
         ///
-        /// Paths are relative to HOME. Sizes are bytes and due times are
+        /// Paths are relative to HOME. Sizes sum allocated file blocks in
+        /// bytes; shared extents can be counted more than once. Due times are
         /// estimated RFC 3339 timestamps. Unavailable values are null.
         /// Check stderr for discovery warnings; a listing can be incomplete.
         #[arg(long)]
@@ -1306,6 +1307,7 @@ fn status(home: &Path, json: bool) -> Result<()> {
         total(Some(Duration::from_secs(3 * 86_400))),
         total(Some(Duration::from_secs(7 * 86_400))),
     );
+    println!("Sizes sum file blocks; shared extents can make actual disk recovery smaller.");
     println!(
         "Needs attention: {}. Waiting on an owner, a lock or `sweep keep`: {}.",
         count(|when| matches!(when, When::Blocked(_) | When::Later { blocker: Some(_) })),
@@ -1340,7 +1342,7 @@ fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()>
     print_rows(&due, home, now);
     let bytes: u64 = due.iter().filter_map(|row| row.size).sum();
     let question = format!(
-        "Remove these {} workspaces ({})?",
+        "Remove these {} workspaces ({} in file blocks, including shared blocks)?",
         due.len(),
         human_size(bytes)
     );

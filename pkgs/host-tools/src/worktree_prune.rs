@@ -315,10 +315,21 @@ fn local_mounts() -> Result<Vec<PathBuf>> {
 
 fn check_in_use(folder: &Path) -> Result<()> {
     let paths = tree_scan::processes(process_paths)?;
-    keep_unless!(
-        !paths.iter().any(|path| path.starts_with(folder)),
-        "a process uses it"
-    );
+    if let Some(process) = paths
+        .iter()
+        .filter(|process| process.path.starts_with(folder))
+        .min_by_key(|process| (!process.open_file, process.pid))
+    {
+        let usage = if process.open_file {
+            "has an open file in it"
+        } else {
+            "has its working directory in it"
+        };
+        return Err(keep(format!(
+            "{} (PID {}) {usage}",
+            process.name, process.pid
+        )));
+    }
     for mount in local_mounts()? {
         keep_unless!(
             !mount.starts_with(folder) && folder.parent() != Some(&mount),
@@ -1005,19 +1016,46 @@ pub(crate) fn check_sessions(
 
 /// Working directories and open files of every other process we can inspect.
 /// Our own descriptors, such as a scan's open directories, do not count.
-pub fn process_paths() -> Result<Vec<PathBuf>> {
-    let own = std::process::id().to_string();
+fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
+    let own = std::process::id();
     let mut paths = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
-        let name = entry.file_name();
-        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) || name == own.as_str() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
             continue;
         }
         // Processes exit or belong to other users; both are expected.
         let process = entry.path();
+        let name: Arc<str> = fs::read_link(process.join("exe"))
+            .ok()
+            .and_then(|exe| {
+                exe.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                fs::read_to_string(process.join("comm"))
+                    .ok()
+                    .map(|name| name.trim_end().to_owned())
+            })
+            .unwrap_or_else(|| "process".into())
+            .into();
+        let mut record = |path, open_file| {
+            paths.push(tree_scan::ProcessPath {
+                pid,
+                name: name.clone(),
+                path,
+                open_file,
+            });
+        };
         if let Ok(cwd) = fs::read_link(process.join("cwd")) {
-            paths.push(cwd);
+            record(cwd, false);
         }
         let Ok(descriptors) = fs::read_dir(process.join("fd")) else {
             continue;
@@ -1026,12 +1064,10 @@ pub fn process_paths() -> Result<Vec<PathBuf>> {
             if let Ok(target) = fs::read_link(descriptor.path())
                 && target.is_absolute()
             {
-                paths.push(target);
+                record(target, true);
             }
         }
     }
-    paths.sort();
-    paths.dedup();
     Ok(paths)
 }
 
