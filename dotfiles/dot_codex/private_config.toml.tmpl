@@ -58,9 +58,6 @@ enabled = {{ $server.enabled }}
 {{ if hasKey $server "toolTimeoutSec" -}}
 tool_timeout_sec = {{ $server.toolTimeoutSec }}
 {{ end -}}
-{{ if hasKey $server "headersHelper" -}}
-http_headers_helper = {{ $server.headersHelper | toJson }}
-{{ end -}}
 {{ if hasKey $server "env" }}
 [mcp_servers.{{ $name }}.env]
 {{ range $key, $value := $server.env -}}
@@ -72,6 +69,14 @@ http_headers_helper = {{ $server.headersHelper | toJson }}
 {{ range $key, $value := $server.headers -}}
 {{ $key }} = {{ $value | toJson }}
 {{ end -}}
+{{ end -}}
+{{ end }}
+
+{{ range $name, $server := $mcp.direct }}
+[mcp_servers.{{ $name }}]
+command = {{ joinPath $.chezmoi.homeDir ".local/share/agent-mcp/bin" $name | toJson }}
+{{ if hasKey $server "enabled" -}}
+enabled = {{ $server.enabled }}
 {{ end -}}
 {{ end }}
 

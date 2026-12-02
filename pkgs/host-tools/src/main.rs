@@ -13,6 +13,7 @@ mod hermes;
 mod hex_model;
 mod hex_settings;
 mod maintenance;
+mod mcp;
 mod memory;
 mod migration_backups;
 mod monitoring;
@@ -78,7 +79,13 @@ enum Commands {
         #[command(subcommand)]
         action: fan_control::Operation,
     },
-    ComposioMcpHeaders,
+    /// Start an MCP process with one file-backed credential in its environment.
+    McpWithCredential {
+        file: PathBuf,
+        variable: String,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     ClaudeBrowserHook {
         browser_mcp: PathBuf,
     },
@@ -289,7 +296,11 @@ fn run() -> Result<()> {
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
         Commands::FanControl { action } => fan_control::run(action),
         Commands::OpencodeClientEnv { config, command } => opencode::client_env(&config, &command),
-        Commands::ComposioMcpHeaders => agent_tools::composio_mcp_headers(),
+        Commands::McpWithCredential {
+            file,
+            variable,
+            command,
+        } => mcp::with_credential(&file, &variable, &command),
         Commands::ClaudeBrowserHook { browser_mcp } => claude_hook::run(&browser_mcp),
         Commands::CodexPluginHash { root } => codex_plugin::run(&root),
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),

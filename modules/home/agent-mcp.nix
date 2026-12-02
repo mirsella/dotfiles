@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, hostName, lib, pkgs, ... }:
 let
   inventory = builtins.fromJSON (builtins.readFile ../../dotfiles/private_dot_config/agent-tools/mcp.json);
   # One pinned browser-mcp release for Claude, Codex and OpenCode. Codex trusts
@@ -35,11 +35,87 @@ let
   # Claude IDs distinct from Codex IDs and use the broker's queued cleanup.
   browserHook = "${lib.getExe pkgs.host-tools} claude-browser-hook "
     + lib.escapeShellArg "${browserRoot}/vendor/browser-mcp";
-  claudeServers = lib.mapAttrs (_: server:
+  launcherDir = ".local/share/agent-mcp/bin";
+  credentialDir = "${config.xdg.configHome}/agent-mcp/credentials";
+  slackUploadDir = "${config.xdg.dataHome}/agent-mcp/slack-uploads";
+  directServers = lib.mapAttrs (name: _: {
+    type = "stdio";
+    command = "${config.home.homeDirectory}/${launcherDir}/${name}";
+  }) inventory.direct;
+  renamedWorkServers = map (name: "${name}-work") [
+    "gmail" "google-calendar" "google-chat" "google-docs" "google-drive"
+    "google-people" "google-sheets" "google-slides" "google-tasks" "notion"
+  ];
+  launchers = lib.mapAttrs (name: server:
+    let
+      google = lib.hasPrefix "google-" (server.credential or "");
+      stateName =
+        if google && lib.hasSuffix "-voxride" name
+        then "${lib.removeSuffix "-voxride" name}-work"
+        else name;
+      withCredential = variable: args: [
+        (lib.getExe pkgs.host-tools)
+        "mcp-with-credential"
+        "${credentialDir}/${server.credential}"
+        variable
+      ] ++ args;
+      command =
+        if name == "fly" then withCredential "FLY_API_TOKEN" [
+          (lib.getExe pkgs.flyctl) "mcp" "server"
+        ]
+        else if name == "slack" then withCredential "SLACK_MCP_XOXP_TOKEN" [
+          (lib.getExe pkgs.slack-mcp-server) "--transport" "stdio"
+        ]
+        else if lib.hasPrefix "notion-" name then withCredential "NOTION_TOKEN" [
+          (lib.getExe pkgs.notion-mcp-server)
+        ]
+        else if google then [
+          (lib.getExe pkgs.mcp-remote)
+          server.url
+          "--transport" "http-only"
+          "--authorization-server" "https://accounts.google.com"
+          "--disable-resource-parameter"
+          "--static-oauth-client-info" "@${credentialDir}/${server.credential}"
+        ]
+        else if server.oauth or false then [
+          (lib.getExe pkgs.mcp-remote)
+          server.url
+          "--transport" "http-only"
+        ]
+        else withCredential "AGENT_MCP_TOKEN" [
+          (lib.getExe pkgs.mcp-remote)
+          server.url
+          "--transport" "http-only"
+          "--header" "Authorization: Bearer \${AGENT_MCP_TOKEN}"
+        ];
+    in pkgs.writeShellScript name ''
+      set -eu
+      umask 077
+      export MCP_REMOTE_CONFIG_DIR=${lib.escapeShellArg "${config.xdg.stateHome}/agent-mcp/${stateName}"}
+      ${lib.optionalString google ''
+        export MCP_REMOTE_REFRESH_SEED=${lib.escapeShellArg "${credentialDir}/${server.credential}"}
+        seed_revision=$(${lib.getExe' pkgs.coreutils "sha256sum"} < "$MCP_REMOTE_REFRESH_SEED")
+        # A replaced seed must not reuse tokens cached under a previous grant.
+        MCP_REMOTE_CONFIG_DIR="$MCP_REMOTE_CONFIG_DIR/''${seed_revision%% *}"
+      ''}
+      ${lib.optionalString (name == "slack") ''
+        mkdir -p ${lib.escapeShellArgs [ "${config.xdg.cacheHome}/agent-mcp/slack" slackUploadDir ]}
+        export SLACK_MCP_USERS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/users.json"}
+        export SLACK_MCP_CHANNELS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/channels.json"}
+        export SLACK_MCP_ADD_MESSAGE_TOOL=true
+        export SLACK_MCP_FILE_UPLOAD_TOOL=true
+        export SLACK_MCP_FILE_UPLOAD_PATHS=${lib.escapeShellArg slackUploadDir}
+      ''}
+      exec ${lib.escapeShellArgs command}
+    ''
+  ) inventory.direct;
+  claudeServers = (lib.mapAttrs (_: server:
     builtins.removeAttrs server [ "enabled" "toolTimeoutSec" "oauth" ]
-  ) (lib.filterAttrs (_: server: server.enabled) inventory.servers);
+  ) (lib.filterAttrs (_: server: server.enabled) inventory.servers))
+    // (lib.filterAttrs (name: _: inventory.direct.${name}.enabled or true) directServers);
   migratedServerNames = pkgs.writeText "claude-managed-mcp-names.json"
-    (builtins.toJSON ([ "browser" "computer_use" ] ++ builtins.attrNames inventory.servers));
+    (builtins.toJSON ([ "browser" "computer_use" "composio" "google-calendar" "notion" ]
+      ++ renamedWorkServers ++ builtins.attrNames inventory.servers ++ builtins.attrNames directServers));
 in
 {
   # Home Manager's personal plugin supplies generated MCP configuration without
@@ -59,6 +135,7 @@ in
         args = [ "${computerUseRoot}/host/mcp-server" "mcp" "--compact-tools" ];
       };
     };
+    settings.syncClaudeAiSkills = false;
     settings.env = { MCP_TIMEOUT = "40000"; MCP_TOOL_TIMEOUT = "540000"; };
     settings.hooks = {
       PreToolUse = [{
@@ -70,10 +147,23 @@ in
       }];
     };
   };
-  home.file.".claude/skills/browser-automation".source = "${browserRoot}/skills/browser-automation";
-  home.file.".claude/skills/computer-use-mcp".source = "${computerUseRoot}/skills/computer-use-mcp";
-  # Codex installs its plugin from this stable path (see dot_codex/private_config.toml.tmpl).
-  home.file.".local/share/browser-mcp/current".source = browserRoot;
+  home.file = lib.mapAttrs' (name: source: lib.nameValuePair "${launcherDir}/${name}" {
+    inherit source;
+  }) launchers // {
+    ".claude/skills/browser-automation".source = "${browserRoot}/skills/browser-automation";
+    ".claude/skills/computer-use-mcp".source = "${computerUseRoot}/skills/computer-use-mcp";
+    # Codex installs its plugin from this stable path.
+    ".local/share/browser-mcp/current".source = browserRoot;
+  };
+  services = lib.optionalAttrs (hostName == "laptop") {
+    hermes-agent.settings.mcp_servers = lib.mapAttrs (name: server:
+      { inherit (server) command; }
+      // lib.optionalAttrs (inventory.direct.${name} ? enabled) {
+        inherit (inventory.direct.${name}) enabled;
+      }
+    ) directServers
+    // lib.genAttrs renamedWorkServers (_: { enabled = false; });
+  };
   # Old user-scoped entries override plugin configuration. Retire only these
   # managed names; retain authentication, project state, and unrelated MCPs.
   home.activation.claudeManagedMcp = lib.hm.dag.entryAfter [ "linkGeneration" ] (

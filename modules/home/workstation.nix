@@ -77,10 +77,6 @@
     source = lib.getExe pkgs.context7-account-broker;
     force = true;
   };
-  home.file.".local/bin/composio-mcp-headers" = {
-    source = "${pkgs.host-tools}/bin/composio-mcp-headers";
-    force = true;
-  };
   home.file.".local/bin/plasma-memory-summary" = {
     source = "${pkgs.host-tools}/bin/plasma-memory-summary";
     force = true;
@@ -100,6 +96,7 @@
         force = true;
       })
     // {
+      "opencode/compact-skill-catalog.path".text = "${pkgs.opencode-extensions}/share/opencode/compact-skill-catalog";
       "opencode/inkling-compaction.path".text = "${pkgs.opencode-extensions}/share/opencode/inkling-compaction";
       "opencode/limit-retry.path".text = "${pkgs.opencode-extensions}/share/opencode/limit-retry";
 
@@ -154,6 +151,7 @@
             telegram_env = "telegram.env";
           }
         )
+      // (import ../agent-mcp-secrets.nix config.home.homeDirectory)
       // {
         rclone_conf = {
           sopsFile = ../../secrets/webdav.yaml;

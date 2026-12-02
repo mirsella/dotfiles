@@ -45,10 +45,10 @@ update-system-backup.sh
 .config/opencode/chunks/**
 .config/opencode/credit-routing/
 .config/opencode/credit-routing/**
+.config/opencode/compact-skill-catalog.path
 .local/bin/opencode-idle-watchdog
 .local/bin/t3-idle-watchdog
 .local/bin/context7-account-broker
-.local/bin/composio-mcp-headers
 .local/bin/peer-load
 .local/bin/kache
 # SOPS owns the shared snapshot; CodexBar owns its writable credential config.

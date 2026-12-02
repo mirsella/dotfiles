@@ -28,6 +28,8 @@
     owner = "mirsella";
     path = "${config.users.users.mirsella.home}/.config/${path}";
   }) (import ../../modules/user-secrets.nix)
+  // (builtins.mapAttrs (_: secret: secret // { owner = "mirsella"; })
+    (import ../../modules/agent-mcp-secrets.nix config.users.users.mirsella.home))
   // {
     healthchecks-nixos-upgrade = {
       sopsFile = ../../secrets/predator-upgrade-healthchecks.yaml;

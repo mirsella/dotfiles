@@ -50,8 +50,10 @@ stdenvNoCC.mkDerivation {
   };
 
   postPatch = ''
-    # Prefer the Nix-provided CLIs over runtime package downloads.
+    # Keep the startup description short and use the Nix-provided CLIs.
     substituteInPlace leanrea/SKILL.md \
+      --replace-fail 'description: Reverse engineer shipped software with plain local CLI tools, no MCP needed. Covers Electron/JS bundles, native Mach-O/ELF/PE, Go/Rust/.NET/Flutter/WASM binaries, APKs, SQLite, pcaps, firmware and websites. Use to explain how a feature works, extract versions/deps, compare builds, or rebuild a feature.' \
+        'description: Reverse engineer shipped binaries, Electron bundles, APKs, WASM, firmware, websites, SQLite or pcaps with local CLI tools. Explain or rebuild features, identify versions and dependencies, or compare builds.' \
       --replace-fail 'npx -y @electron/asar' 'asar' \
       --replace-fail 'npx -y @electron/fuses' 'electron-fuses' \
       --replace-fail 'npx -y prettier' 'prettier' \

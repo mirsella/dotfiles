@@ -1,4 +1,5 @@
 {
+  inputs,
   isNixOS,
   lib,
   pkgs,
@@ -6,12 +7,15 @@
 }:
 {
   imports = [
+    inputs.hermes-agent.homeManagerModules.default
     ../../modules/home/workstation.nix
     (import ../../modules/home/llama-server.nix {
       quant = "IQ2_M";
       hash = "sha256-/KmdSIv/XUAci8awEQxTd8dD8P+zptGcGuSjuQcfos0=";
     })
   ];
+  programs.hermes-agent.enable = true;
+  services.hermes-agent.enable = true;
   programs.git.settings.user.signingkey = "E88ECCA3AA187BC1";
 
   desktop.plasma = {

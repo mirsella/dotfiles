@@ -58,6 +58,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       echo "export { default } from '../runtime/$1.js';" > "$out/share/opencode/$2/server.js"
     }
     installPlugin claude-promotional-credits credit-routing-claude
+    installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin inkling-compaction inkling-compaction
     installPlugin opencode-limit-retry limit-retry
     runHook postInstall

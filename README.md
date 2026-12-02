@@ -840,8 +840,6 @@ The shared `opencode.service` on port 14096 is retired. The CLI and T3
 use their own or the lazily started background service.
 The Nushell `oc`/`occ` shortcuts use that discovery; `opencode-plugin-update`
 uses the native package updater.
-Codex's Composio headers helper and OpenCode's auth plugin reuse the existing
-Composio CLI login; neither needs a separate OAuth login.
 
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins`, native MCP/permission/provider shapes, and Sleev provider
@@ -897,13 +895,14 @@ Foreground control uses the logged-in Plasma Wayland session;
 run `computer-use-mcp init` there to approve portal access. `computer-use-mcp doctor`
 checks prerequisites without requesting access or proving capture and input.
 
-The retained extensions are Composio auth, Git diff handling, a small subagent
+The retained extensions include Git diff handling and a small subagent
 model-selection policy. The policy lets
 agents choose available models and variants, preferring lightweight workers for
 routine tasks and reserving Astra for explicit requests. Native delegation owns
 child validation, nesting limits, completion notifications and model changes.
 The old forced routing, `/subagents` picker, saved modes and model pinning are
 retired. The shared orchestration skill still describes the delegation workflow.
+
 Commands inherit the selected model. Native recovery replaces custom retry/subagent
 watchdog extensions; native terminal theme detection selects Rose Pine's light
 or dark palette. All native model variants remain available. The separate Rust
@@ -947,6 +946,51 @@ forever; `--stuck-after SECONDS` drops only transport failures after that delay;
 all other errors remain blocking. Home Manager installs
 both watchdog commands under `~/.local/bin`.
 
+### Direct app MCPs
+
+`dotfiles/private_dot_config/agent-tools/mcp.json` lists the app MCPs used by
+OpenCode, Codex, Claude Code and laptop Hermes. Home Manager installs pinned
+stdio launchers: Fly, Slack and Notion run locally; Linear, PostHog, PlanetScale,
+Resend and Google Workspace connect directly to their vendor MCPs through
+`mcp-remote`.
+OpenCode discovers the tools in Code Mode. Gmail, Calendar, Docs, Drive,
+Sheets and Notion have separate `-personal` and `-voxride` servers. Chat,
+People, Slides and Tasks are configured but disabled for both Google accounts.
+Both PostHog connections use CLI mode: `exec` discovers and runs commands on
+demand. `posthog` uses the Le Média Positif key; `posthog-voxride` uses a
+separate OAuth grant per host, scoped to Mighty Minions. The bridge keeps its
+rotating token in private state under `~/.local/state/agent-mcp/posthog-voxride/`.
+Authorize each host separately rather than copying its OAuth state.
+OpenCode starts Linear and PostHog with compact guidance. Each exposes
+`dotfiles_mcp_guidance` in Code Mode to read the original startup instructions;
+PostHog also accepts `section: "exec"` for the original command schema.
+
+For Slack attachments, stage the file in `~/.local/share/agent-mcp/slack-uploads/`
+and pass its absolute path to `file_upload`. Set `initial_comment` to send
+the caption and attachment together. The Slack user grant needs `files:write`.
+
+`secrets/agent-mcp.json` supplies the shared SOPS/age credentials for main,
+laptop and Predator. Launchers read private runtime files; credential values
+stay out of client configuration and the Nix store. Google uses agent-enabled Desktop
+OAuth clients and refreshes access tokens locally. Notion's internal connection
+can access only the pages explicitly shared with it. PlanetScale uses its
+Insights-only MCP with a read-only service token scoped to `voxride/mightyminions`.
+
+To renew a shared credential, replace its entry in `secrets/agent-mcp.json` with SOPS,
+activate the host configuration and reconnect the affected MCP. The Fly org
+token expires after one year. For Google, renew the offline grant for the same
+account using an [agent-enabled Desktop OAuth client](https://developers.google.com/workspace/guides/configure-mcp-servers).
+The SOPS entry is a JSON string containing `client_id`, `client_secret`,
+`refresh_token`, and `token_endpoint_auth_method` set to `client_secret_post`.
+For PlanetScale, issue a new
+[service token](https://planetscale.com/docs/mcp/service-token) before expiration
+and store only its bearer value, without the token ID.
+
+Google's [Workspace MCP security requirements](https://developers.google.com/workspace/guides/configure-mcp-security)
+include screening requests and responses for prompt injection. The launchers
+do not configure Model Armor or a separate screening service. Some Workspace
+write tools also require interactive approval from the MCP client.
+
 ## Agent prompts
 
 OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.md`,
@@ -958,6 +1002,10 @@ and Hermes. [Codex discovers user skills through that directory](https://develop
 Changes are visible through the link without copying files or running a sync
 command. Restart agents when their loaded skill lists need refreshing.
 
+OpenCode's `compact-skill-catalog` plugin shortens the bundled `opencode` and
+`report` descriptions. It leaves skill bodies, explicit `@skill-id` loading,
+and project overrides intact.
+
 The old commands have migrated to skills; `commitdiff` and `autocommit` are
 retired. Home Manager owns the shared link, and chezmoi ignores it. Codex's
 built-in skills remain managed by Codex.
@@ -966,9 +1014,8 @@ built-in skills remain managed by Codex.
 
 The workstation Home Manager profiles install
 [leanrea](https://github.com/aicodeking/leanrea) on Arch and NixOS. It is a single
-skill that drives plain local CLI tools instead of an MCP server. `pkgs/leanrea`
-pins the upstream skill and rewrites its install hints to use the Nix-provided
-commands.
+skill that drives local CLI tools. `pkgs/leanrea` pins the upstream skill,
+shortens its startup description, and updates its install hints for Nix.
 
 Home Manager installs the skill at `~/.config/opencode/skills/leanrea`; the shared
 `~/.agents/skills` link exposes it to Codex on the workstations. `modules/home/reverse-engineering.nix`

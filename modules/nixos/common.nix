@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, inputs, lib, pkgs, ... }:
 {
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
   nixpkgs.config.allowUnfree = true;
@@ -86,6 +86,7 @@
     useGlobalPkgs = true;
     useUserPackages = true;
     extraSpecialArgs = {
+      inherit inputs;
       isNixOS = true;
       hostName = config.networking.hostName;
     };

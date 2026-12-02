@@ -19,6 +19,20 @@
   {{- end -}}
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
+{{- range $name, $server := $mcp.direct -}}
+  {{- $command := joinPath $.chezmoi.homeDir ".local/share/agent-mcp/bin" $name -}}
+  {{- $entry := dict "type" "local" "command" (list $command) -}}
+  {{- if hasKey $server "enabled" -}}
+    {{- $_ := set $entry "disabled" (not $server.enabled) -}}
+  {{- end -}}
+  {{- if hasKey $server "compactGuidance" -}}
+    {{- $_ := set $entry "environment" (dict "MCP_REMOTE_COMPACT_GUIDANCE" $server.compactGuidance) -}}
+  {{- end -}}
+  {{- if hasKey $server "protocol" -}}
+    {{- $_ := set $entry "protocol" $server.protocol -}}
+  {{- end -}}
+  {{- $_ := set $servers $name $entry -}}
+{{- end -}}
 {{- $workstation := or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") -}}
 {{- $allowedProviders := list "claude-agent" "openai" "opencode" -}}
 {{- if $workstation -}}
@@ -29,9 +43,11 @@
   "model": "openai/gpt-6.2-sol",
   "plugins": [
 {{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
-    { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
+{{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
+{{ end }}    { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
 {{ end }}    "opencode-queue",
+    "-opencode.browser",
     "{{ $mcp.browser.package }}",
     "@mirsella/context7-account-broker",
     {

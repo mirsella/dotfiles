@@ -117,6 +117,7 @@
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
       # Hex tracks the flake input `hex`, which `nix flake update` advances.
+      # Slack stays on the reviewed fork commit until upstream supports uploads.
       localPackages = [
         "agent-tools"
         "claude-credit-router"
@@ -127,6 +128,7 @@
         "llama-vulkan"
         "onlyoffice-languagetool"
         "opencode-extensions"
+        "slack-mcp-server"
         "sleev"
       ];
       # camofox-browser's lock carries security overrides and postPatch pins that
@@ -214,7 +216,7 @@
         home-manager.lib.homeManagerConfiguration {
           inherit pkgs;
           extraSpecialArgs = {
-            inherit hostName;
+            inherit hostName inputs;
             isNixOS = false;
           };
           modules = [
