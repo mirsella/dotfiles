@@ -1,6 +1,7 @@
 {{- $mcp := include "private_dot_config/agent-tools/mcp.json" | fromJson -}}
 {{- $servers := dict -}}
-{{- range $name, $server := $mcp.servers -}}
+{{- /* OpenCode's Context7 plugin registers its own server. */ -}}
+{{- range $name, $server := omit $mcp.servers "context7-broker" -}}
   {{- $entry := dict "disabled" (not $server.enabled) -}}
   {{- if eq $server.type "stdio" -}}
     {{- $_ := set $entry "type" "local" -}}
@@ -30,34 +31,21 @@
 {{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
     { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
-{{ end }}    "opencode-queue@2.0.2",
-    "{{ $mcp.browser.package }}@{{ $mcp.browser.version }}",
+{{ end }}    "opencode-queue",
+    "{{ $mcp.browser.package }}",
+    "@mirsella/context7-account-broker",
     {
-      "package": "{{ $mcp.computerUse.package }}@{{ $mcp.computerUse.version }}",
+      "package": "{{ $mcp.computerUse.package }}",
       "options": { "enabled": true }
     }
   ],
   "update": "disable",
-  "formatter": {
-    "rustfmt": {
-      "command": [
-        "rustfmt",
-        "$FILE"
-      ],
-      "extensions": [
-        ".rs"
-      ]
-    }
-  },
+  "formatter": {},
   "mcp": {
     "servers": {{ $servers | toPrettyJson | indent 4 | trim }}
   },
   "permissions": [
-    {
-      "action": "*",
-      "resource": "*",
-      "effect": "allow"
-    }
+    { "action": "read", "resource": "*", "effect": "allow" }
   ],
   "policies": [
     { "action": "provider.use", "resource": "*", "effect": "deny" }{{ range $allowedProviders }},
@@ -102,16 +90,6 @@
       "settings": {
         "chunkTimeout": 180000,
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/codex"
-      },
-      "models": {
-        "gpt-6.2-sol": {
-          "settings": {
-            "reasoningEffort": "xhigh"
-          }
-        },
-        "gpt-6-luna": {},
-        "gpt-6-sol-fast": {},
-        "gpt-6-sol": {}
       }
     },
     // Keep OpenCode's free models direct; Sleev support remains unverified.

@@ -855,16 +855,15 @@ source too. Native keybindings apply apart from Ctrl-Alt-W for workspaces:
 Ctrl-O opens recent sessions/projects, Ctrl-Alt-U/D scroll half a page, and
 F2/Shift-F2 cycle recent models.
 
-OpenCode v2 installs Browser MCP and Computer Use MCP from their published npm
-packages. Both are pinned in `dotfiles/private_dot_config/agent-tools/mcp.json`: Browser MCP
-by `browser.version`, `npmIntegrity` and `codexContentHash`, Computer Use MCP by
-`computerUse.version` and `npmIntegrity`, so every machine runs the same
-release. Claude Code has no Computer Use plugin, so Home Manager fetches that
-tarball too and supplies its MCP server and skill; Codex installs it from the
-`computer-use-mcp` Git marketplace. Home Manager fetches that tarball into
-`~/.local/share/browser-mcp/current`, used by Claude Code's MCP, hook and skill
-and by Codex's local `browser-mcp` marketplace. A fresh setup needs no
-development checkout or compiler to start either MCP.
+OpenCode v2 installs Browser MCP, Computer Use MCP, Context7 Broker, and Queue
+from their published npm packages. Bare package names install the current
+release on first use; run `opencode-plugin-update` to update them afterward.
+Home Manager pins Browser MCP and Computer Use MCP in
+`dotfiles/private_dot_config/agent-tools/mcp.json`. It supplies the Computer Use
+MCP server and skill to Claude Code. The Browser MCP package at
+`~/.local/share/browser-mcp/current` supplies Claude Code's MCP, hook and skill,
+and serves as the source for Codex's local `browser-mcp` marketplace. A fresh
+setup needs no development checkout or compiler to start either MCP.
 
 Codex records hook trust per plugin content, so the Codex config template stores
 the pinned release's content hash next to each Browser MCP hook. The Nix build
@@ -874,10 +873,9 @@ copy the expected hash from the error into `codexContentHash`, then activate and
 run `chezmoi apply`. Its `codex-browser-plugin` script reinstalls the plugin
 whenever the pin changes; Codex does not refresh local plugins by itself.
 
-Computer Use still installs from its Git marketplace at `release/latest`, and
-Context7 Broker remains pinned to its published 0.4.0 release. OpenCode loads
-the published plugins directly and Queue from `opencode-queue@2.0.2`. Update
-Computer Use with:
+Claude Code starts Context7 Broker from the Home Manager package. Both clients
+use the same local account configuration. In Codex, Computer Use installs from
+its Git marketplace at `release/latest`. Update it with:
 
 ```bash
 codex plugin marketplace upgrade
