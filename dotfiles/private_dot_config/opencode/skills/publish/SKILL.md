@@ -1,6 +1,6 @@
 ---
 name: publish
-description: Publish things for other people to open with a link. Beacon (beacon.host) hosts static reports, files and media. Lakebed (lakebed.dev) hosts small apps with a database, live updates and Google sign-in, such as review or feedback pages. Use when the user asks to share, host or publish a report, file, page or small app, or names Beacon or Lakebed.
+description: Share, host or publish by link. Beacon hosts static reports, files and media; Lakebed hosts small apps with data, live updates and Google sign-in.
 ---
 
 # Publish

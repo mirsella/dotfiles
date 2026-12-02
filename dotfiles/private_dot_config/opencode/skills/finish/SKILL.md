@@ -1,6 +1,6 @@
 ---
 name: finish
-description: "Complete session follow-ups, run a full cleancode pass, review and fix, then land. Use only on an explicit finish request. Argument `settle` is optional."
+description: Only on explicit request to finish the session; handle follow-ups, run a full cleancode pass, review, fix, and land. Accepts optional settle.
 ---
 
 Bring this session's work to a finished state through sequential stages. This

@@ -1,0 +1,100 @@
+# Local operations
+
+## Desktop and agent configuration
+
+- Plasma Manager owns the panel, widgets, wallpaper, global shortcuts, and
+  KWin/input/KRunner/power/lock-screen settings in
+  [`modules/home/plasma.nix`](../modules/home/plasma.nix). Port GUI changes
+  there. The host `home.nix` files provide screen size, sensors, and
+  hardware-specific keys only. Layout scripts apply at next login when
+  changed; `~/.local/share/plasma-manager/run_all.sh` applies them now and
+  restarts `plasmashell`. KWin rewrites `kglobalshortcutsrc` from memory;
+  use the next login or `kglobalaccel`'s `setForeignShortcutKeys`.
+- Home Manager installs compiled OpenCode plugins from
+  [`pkgs/opencode-extensions`](../pkgs/opencode-extensions). Chezmoi owns the
+  editable JSON. Add permitted OpenCode providers to `policies`; keep
+  workstation `llama.cpp` on direct loopback to Polaris. OpenCode handles
+  web search separately. The shared `pkgs/idle-watchdog` builds both
+  watchdogs; OpenCode monitoring requires `opencode serve` and its v2 API.
+- OpenCode's skill files are canonical. Edit `~/.config/opencode/skills`
+  and save with `chezmoi re-add` after reviewing the Git changes. Home
+  Manager links `~/.agents/skills` for Codex and Hermes, links each skill
+  into `~/.claude/skills`, and links global instructions to
+  `~/.claude/CLAUDE.md`. Claude does not read `~/.agents`; add new skill
+  sources to Git and rebuild Home Manager to create their links. Do not
+  track duplicate links or template the skill files.
+- The [agent setup guide](../README.md#opencode-codex-claude-code-and-t3-code)
+  covers writable agent installs and T3 settings. Bootstrap seeds missing
+  installs; it leaves existing launchers and partial installs alone. Arch
+  uses pacman/AUR for other apps except Hex; Home Manager installs Hex and
+  matching `kache` client/daemon builds from this flake.
+- T3 portable settings live at `~/.config/t3code/portable-settings.json`.
+  `chezmoi re-add` captures live settings when T3 is running; `apply` applies
+  repo changes without capturing live-only edits. Resolve conflicts with
+  the documented force flags. `t3 update` updates the CLI and service;
+  desktop updates do not update `~/.local/bin/t3`. `t3-settings` uses the
+  server runtime CLI without a watcher. It refuses a known version mismatch
+  to avoid migrating the newer database; an unreadable version only warns.
+
+## Manual system files
+
+- On Arch, [`arch/maintenance/apply.py`](../arch/maintenance/apply.py)
+  installs root-owned Nix GC/cache settings, Timeshift retention, storage
+  timers, the SSH fail2ban jail, and the `/usr/local/bin/pass-cli` file-key
+  wrapper. The Nix daemon ignores cache settings from an untrusted Home
+  Manager config. System Caddy (`/etc/caddy/Caddyfile`, `caddy.service`),
+  udev rules, and pacman hooks remain manual.
+- Laptop uses Plasma lid defaults. Predator stays awake; `lid-screen.nix`
+  blanks only its display on lid close. Its Freebox is `192.168.1.1`. SMART
+  runs daily short and weekly long tests on all six drives. If the Toshiba's
+  long test repeatedly aborts around 10 minutes, check USB adapter, cable,
+  and power.
+- `rpi` runs Debian outside this flake. Its manual
+  `/etc/fail2ban/jail.d/sshd.local` uses the workstation settings.
+
+## Nextcloud
+
+On `main` and `laptop`, use the configured `nextcloud:` rclone remote. Home
+Manager installs the SOPS-backed config at `~/.config/rclone/rclone.conf`.
+On other hosts, check `rclone listremotes`. Keep credentials out of output,
+commands, URLs, and tracked files.
+
+```sh
+rclone lsf nextcloud: --dirs-only
+rclone lsjson 'nextcloud:Documents/' --max-depth 1
+rclone cat 'nextcloud:Documents/notes.txt'
+rclone copyto 'nextcloud:Documents/report.pdf' ./report.pdf
+rclone copyto ./report.pdf 'nextcloud:Documents/report.pdf' --dry-run
+```
+
+Download only needed files to a task directory under `~/dev`. Before
+overwriting with `copyto`, check whether the remote file changed. For
+unattended work use `timeout 2m` and
+`--retries 1 --low-level-retries 1 --contimeout 10s --timeout 30s`. Do not
+use `sync`, `move`, `delete`, or `purge` without authorization for the paths.
+Do not write directly to the server's data directory; it bypasses the index.
+A 502 is a server/proxy error; report it without changing credentials.
+
+The Dolphin WebDAV shortcut uses KWallet and can be added to Places. Keep
+Nextcloud unmounted: unavailable mounts can stall local Trash scans.
+`~/Documents/Nextcloud` is not a cloud path; the sync-client plugin is
+unnecessary for WebDAV browsing.
+
+## Hosts and SSH public keys
+
+| SSH alias | Address | Role |
+| --- | --- | --- |
+| `rpi` | `192.168.1.166` | Raspberry Pi 4, Debian; PC power control |
+| `laptop` | `192.168.1.61` | Framework 13, Arch Linux |
+| `main` | `mirsella.mooo.com:2222` (LAN `.131`) | Desktop tower, Arch Linux |
+| `predator` | `192.168.1.19` | NixOS home server |
+
+These are the user keys from `~/.ssh/id_ed25519.pub`. Main, laptop, and
+Predator are registered with GitHub.
+
+| Host | Public key | Fingerprint |
+| --- | --- | --- |
+| `main` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMXuc6N//8+RfjUhuRZ+COgynjfwFqAeoKAWMUz6s+Pe` | `SHA256:Mcc/nTQqdEAlOiPFRj6yHYf4exhB/iM5CwoxcckKpPg` |
+| `laptop` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGkl0CiN6/cLz1OOzBvHaPAMKTnYI0sOlKFDRW25uReF` | `SHA256:Y8Xmd8d+/SfbsiyozITkC13MVP5MKrwlllz1cw58z4E` |
+| `predator` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHALDtwhSj8AF8NdRRjcWcDkD/EeDnRcWYjRSbXSznTo` | `SHA256:/6MNKC1SnVco8IlGO6Xe3FDh0BWlE6U7y+fPrAUK82c` |
+| `rpi` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJRadFVhpJRbD98sHFgcVAaMDL48x27On4XAe//Yx6Vm` | `SHA256:4vEJhi7Q5OOw8M4jArYQLG/0x4EID933Ohxsc0Jf6vQ` |

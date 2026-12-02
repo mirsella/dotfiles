@@ -1,0 +1,43 @@
+# Predator
+
+## Deploy
+
+- Inspect the remote checkout's status and diff, including `flake.lock`.
+  Sync only reviewed changes; never overwrite concurrent work with a
+  whole-tree sync. Stop `nixos-upgrade.timer`, wait for any queued or running
+  `nixos-upgrade.service`, and restore the timer if it was active before.
+- Follow [Rebuild](../../README.md#rebuild): build the toplevel as `mirsella`
+  over SSH, then activate it as root. Root cannot evaluate this user-owned
+  Git flake; a transient user unit has no `nix` on `PATH`. Wait on the
+  existing build rather than restarting it.
+- The daily upgrade uses the deployed Nix-store source, tries an idle slot
+  from 04:00 to 06:00, and needs 30 GiB free on root. It refreshes `nixpkgs`
+  and selects the latest stable Hermes release without writing `flake.lock`
+  or rebooting. It rechecks idleness after building and after any Hermes
+  backup. A changed Hermes revision requires a verified backup before activation.
+- Activation does not run Chezmoi. Apply relevant files and check
+  `chezmoi status` for drift. Hermes workspace instructions are re-seeded
+  from [`hermes/agent-AGENTS.md`](hermes/agent-AGENTS.md) on activation.
+
+## Boot and storage
+
+- `disko.nix` formats all five data disks. Reinstall by mounting the existing
+  storage without disko; preserve LUKS headers, ZFS pools, `/var/lib/sbctl`,
+  `/var/lib/predator-boot`, and `/etc/ssh/ssh_host_ed25519_key`.
+- Keep the initrd OS separator and Lanzaboote signature companion hook.
+  Signed SHA-256 PCR 11 policies unlock root at `enter-initrd` and data at
+  `enter-initrd:leave-initrd`, before host sysinit closes that window. Only
+  root unlocks in initrd; data disks use optional runtime crypttab units.
+  Run `sudo predator-boot audit` after reboot to verify unlocks and rejection
+  after the authorized phase.
+- Keep data mounts `legacy` and `nofail`; allow degraded RAIDZ1 imports and
+  gate writers on their mounts. A 1 TB HDD can have members in both pools;
+  replace both encrypted members. Keep `tank/archive` snapshots local to
+  `tank`; do not copy the archive into `backups`. These pools share drives.
+- Keep recovery bundles root-only. Preserve atomic publication, retention of
+  seven complete recovery/database bundles, and success-only Healthchecks
+  pings. Backup schedules and restore steps are in
+  [Predator storage](../../README.md#predator-storage) and
+  [authenticated boot](../../README.md#predator-authenticated-boot).
+- Use `gtrash put` for ad-hoc deletion in noninteractive shells. Native
+  deletion in scripts is permanent; interactive `rm` already uses gtrash.

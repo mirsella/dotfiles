@@ -1,6 +1,6 @@
 ---
 name: cleancode
-description: Aggressively refactor recently touched code for simplicity, locality, robustness, and runtime efficiency. Use when the user asks to clean up, simplify, or refactor code touched in this session.
+description: Use on request to simplify, clean up or refactor code touched this session for readability, robustness and efficiency.
 ---
 
 Aggressively improve all code this session touched, including committed changes
