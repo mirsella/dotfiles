@@ -1,0 +1,70 @@
+diff --git a/speech/synthesis/local.py b/speech/synthesis/local.py
+--- a/speech/synthesis/local.py
++++ b/speech/synthesis/local.py
+@@ -12,4 +12,6 @@
+ import subprocess
+ import sys
++from contextlib import contextmanager
++from contextvars import ContextVar
+ from pathlib import Path
+ from typing import Any, Callable, Dict, Tuple
+@@ -138,9 +140,46 @@
+ _PIPER_ADVANCED_KNOBS = ("length_scale", "noise_scale", "noise_w_scale", "volume", "normalize_audio", "speaker_id")
+-
+-
++
++
++# None outside a speech stream; an empty string is a stream with no detected language yet.
++_piper_stream_language: ContextVar[str | None] = ContextVar("piper_stream_language", default=None)
++
++
++@contextmanager
++def piper_language_scope():
++    token = _piper_stream_language.set("")
++    try:
++        yield
++    finally:
++        _piper_stream_language.reset(token)
++
++
++def _piper_config_for_text(text: str, tts_config: dict[str, Any]) -> dict[str, Any]:
++    config = _section(tts_config, "piper")
++    voices = config.get("language_voices")
++    detector = config.get("language_detector")
++    if not voices or not detector:
++        return tts_config
++
++    language = _piper_stream_language.get()
++    try:
++        result = subprocess.run(
++            detector, input=" ".join(text.split()) + "\n", text=True, encoding="utf-8",
++            capture_output=True, timeout=2, check=True, env={},
++        )
++        label, probability = result.stdout.split()
++        detected = label.removeprefix("__label__")
++        if detected in voices and float(probability) >= 0.65:
++            if language is not None:
++                _piper_stream_language.set(detected)
++            language = detected
++    except (OSError, ValueError, subprocess.SubprocessError) as exc:
++        logger.warning("[Piper] Language detector failed (%s); using fallback voice", type(exc).__name__)
++    return {**tts_config, "piper": {**config, "voice": voices[language]}} if language in voices else tts_config
++
++
+ def _generate_piper_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
+     import wave
+-    voice, piper_config = _load_piper_voice_for_config(tts_config)
++    voice, piper_config = _load_piper_voice_for_config(_piper_config_for_text(text, tts_config))
+     # Bad speaker_id drops to 0 (Piper's default); bools are rejected (they'd coerce to 1/0).
+     _raw_speaker = piper_config.get("speaker_id", 0)
+     speaker_id = _raw_speaker if type(_raw_speaker) is int else 0
+diff --git a/hermes_cli/web_routers/audio.py b/hermes_cli/web_routers/audio.py
+--- a/hermes_cli/web_routers/audio.py
++++ b/hermes_cli/web_routers/audio.py
+@@ -693,3 +693,5 @@
+         # profile's scope, not only the resolve step above (else the launch profile's key).
+-        with grant_home_scope(grant), _config_profile_scope(profile):
++        from speech.synthesis.local import piper_language_scope
++
++        with grant_home_scope(grant), _config_profile_scope(profile), piper_language_scope():
+             _synthesize()

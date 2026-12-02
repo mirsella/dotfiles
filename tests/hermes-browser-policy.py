@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as directory:
         json.dumps(
             {
                 "browser": {"backend": "browserbase", "cloud_provider": "camofox"},
-                "plugins": {"enabled": ["browser-policy"]},
+                "plugins": {"enabled": ["browser-policy", "camofox"]},
             }
         )
     )
@@ -34,31 +34,27 @@ with tempfile.TemporaryDirectory() as directory:
         "browser_cdp",
         "browser_exec",
         "browser_dialog",
-        "browser_vault_list",
-        "browser_vault_unlock",
-        "browser_vault_fill",
-        "browser_vault_save_login",
-        "browser_vault_enter_code",
+        "browser_vault",
     }
     assert set(resolve_toolset("browser-unsupported")) == unsupported
 
-    def tools_for(toolset, disabled=None):
+    def tools_for(toolsets, disabled=None):
         return {
             schema["function"]["name"]: schema["function"]
             for schema in get_tool_definitions(
-                enabled_toolsets=[toolset],
+                enabled_toolsets=toolsets,
                 disabled_toolsets=disabled,
                 quiet_mode=True,
                 skip_tool_search_assembly=True,
             )
         }
 
-    available = set(tools_for("browser"))
-    assert {"browser_console", "browser_vault_fill"} <= available, available
+    available = set(tools_for(["browser", "camofox"]))
+    assert {"browser_console", "browser_vault"} <= available, available
     supported = available - unsupported
     assert {"browser_navigate", "browser_snapshot", "browser_type"} <= supported
     for toolset in ["browser", "hermes-cli", "hermes-telegram"]:
-        tools = tools_for(toolset, ["browser-unsupported"])
+        tools = tools_for([toolset, "camofox"], ["browser-unsupported"])
         assert not tools.keys() & unsupported, (toolset, tools.keys() & unsupported)
         assert tools.keys() & available == supported, (
             toolset,

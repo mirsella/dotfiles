@@ -133,13 +133,12 @@
   # Swap remains inside the encrypted root filesystem.
   swapDevices = [ { device = "/swapfile"; size = 8 * 1024; } ];
 
-  # Refresh only nixpkgs from the deployed source snapshot, not a working checkout.
+  # Update from the deployed source snapshot, not a working checkout.
   system.autoUpgrade = {
     enable = true;
     flake = "path:${inputs.self.outPath}#${config.networking.hostName}";
     operation = "switch";
     upgrade = false;
-    flags = [ "--update-input" "nixpkgs" "--no-write-lock-file" ];
     dates = "04:00";
     randomizedDelaySec = "0";
     persistent = false;
@@ -147,6 +146,9 @@
   };
   systemd.services.nixos-upgrade = {
     path = [ config.systemd.package pkgs.iproute2 pkgs.util-linux config.boot.zfs.package ];
+    script = lib.mkForce ''
+      exec ${lib.getExe pkgs.host-tools} predator-upgrade ${lib.escapeShellArg config.system.autoUpgrade.flake} mirsella
+    '';
     unitConfig.ConditionPathExists = config.sops.secrets.healthchecks-nixos-upgrade.path;
     serviceConfig = {
       ExecCondition = "${lib.getExe pkgs.host-tools} predator-upgrade-ready mirsella";

@@ -117,16 +117,19 @@ sudo nix-env -p /nix/var/nix/profiles/system --set "$toplevel"
 sudo "$toplevel/bin/switch-to-configuration" switch
 ```
 
-Predator's daily upgrade refreshes only `nixpkgs` against the deployed
-configuration's read-only source in the Nix store. It does not pull Git
-changes, edit `flake.lock`, or update pinned container images such as Immich.
+Predator's daily upgrade refreshes `nixpkgs` and selects the latest stable
+Hermes release from GitHub against the deployed configuration's read-only
+source in the Nix store. Before activating a different Hermes revision, it
+requires the existing Hermes backup service to publish a verified backup.
+The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
+container images such as Immich.
 The timer starts checking at 04:00 local time. It waits until there are no
-logins, active SSH or web connections, active T3 work, heavy load, or running
+logins, active SSH or web connections, active Hermes or T3 work, heavy load, or running
 backups or storage maintenance. It skips the day if there is no idle slot
-before 06:00, or if root has less than 30 GiB free. The idle check gates the
-start; it does not prevent new connections during the rebuild. A successful
-switch restarts affected services without rebooting. If the refresh builds a
-new kernel or initrd, they take effect on the next manual boot.
+before 06:00, or if root has less than 30 GiB free. The idle check runs
+before the build, after the build, and again after any pre-switch Hermes backup.
+A successful switch restarts affected services without rebooting. A new
+kernel or initrd takes effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful
 switch. Until the dedicated ping URL is installed from the `nixos-upgrade`
 key in `secrets/predator-upgrade-healthchecks.yaml` (SOPS-encrypted), the job

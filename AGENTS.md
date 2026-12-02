@@ -146,8 +146,10 @@ The flake discovers these directories and sets hostnames automatically.
   match. On NixOS, rebuild the system target, never activate a standalone
   HM profile for the same user. The standalone homes remain available for Arch.
 - Predator's daily upgrade checks for an idle host from 04:00 to 06:00
-  and requires 30 GiB free on root. It refreshes only nixpkgs from the
-  deployed source in the Nix store without writing a lock file or rebooting.
+  and requires 30 GiB free on root. It refreshes nixpkgs and selects the
+  latest stable Hermes release using the deployed source in the Nix store
+  without writing a lock file or rebooting. It rechecks idleness after the
+  build and backs up Hermes before activating a changed revision.
   Before a manual deployment, stop `nixos-upgrade.timer` and wait for any
   queued or running `nixos-upgrade.service` to finish; restore the timer
   after the deployment if it was active before.

@@ -1,0 +1,73 @@
+diff --git a/agent/account_usage.py b/agent/account_usage.py
+--- a/agent/account_usage.py
++++ b/agent/account_usage.py
+@@ -186,10 +186,13 @@
+ def _codex_backend_urls(base_url: str) -> tuple[str, str, str]:
+     """Codex backend endpoints (usage, reset-credits list, consume). Mirrors the Codex CLI's PathStyle
+     split: ``/backend-api`` bases use the ChatGPT ``/wham/`` paths; everything else ``/api/codex/``."""
+     normalized = (base_url or "").strip().rstrip("/") or "https://chatgpt.com/backend-api/codex"
+-    normalized = normalized.removesuffix("/codex")
+-    prefix = normalized + ("/wham" if "/backend-api" in normalized else "/api/codex")
++    if normalized == "http://127.0.0.1:17321/sleev/hermes/codex":
++        prefix = normalized  # Sleev already uses /codex to select the upstream provider.
++    else:
++        normalized = normalized.removesuffix("/codex")
++        prefix = normalized + ("/wham" if "/backend-api" in normalized else "/api/codex")
+     return (prefix + "/usage", prefix + "/rate-limit-reset-credits", prefix + "/rate-limit-reset-credits/consume")
+
+
+ class NoCodexUsageCredential(RuntimeError):
+diff --git a/hermes_cli/config_providers.py b/hermes_cli/config_providers.py
+--- a/hermes_cli/config_providers.py
++++ b/hermes_cli/config_providers.py
+@@ -119,6 +119,8 @@
+     # ``provider`` duplicates the ``providers.<name>`` mapping key and is unused here, but Hermes'
+     # own config writer has historically emitted it. Accept it so self-written configs don't warn.
+     "provider",
++    # Consumed by is_provider_enabled before custom-provider normalization.
++    "enabled",
+     "name", "api", "url", "base_url", "api_key", "key_env", "api_key_env", "key_cmd",
+     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
+     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
+diff --git a/hermes_cli/left_core_migration/homes.py b/hermes_cli/left_core_migration/homes.py
+--- a/hermes_cli/left_core_migration/homes.py
++++ b/hermes_cli/left_core_migration/homes.py
+@@ -176,6 +176,10 @@
+ def plugin_present(plugin: str, home: Path) -> bool:
+     """Installed in *home* (enabled or not: a user who disabled it chose to). Read-only."""
++    if plugin == "camofox":
++        from hermes_cli.plugin_identity import bundled_plugins_dir
++        if (bundled_plugins_dir() / plugin / "plugin.yaml").is_file():
++            return True
+     return (home / "plugins" / plugin).is_dir()
+
+
+ def _placed(home: Path, plugin: str) -> Path:
+diff --git a/hermes_cli/plugins_discovery.py b/hermes_cli/plugins_discovery.py
+--- a/hermes_cli/plugins_discovery.py
++++ b/hermes_cli/plugins_discovery.py
+@@ -225,6 +225,9 @@
+     for manifest in manifests:
+         key = manifest_key(manifest)
+         shadowed = winners.get(key)
++        if key == "camofox" and shadowed is not None and shadowed.source == "bundled":
++            logger.warning("Ignoring %s Camofox plugin; using the Nix-pinned bundled copy", manifest.source)
++            continue
+         if shadowed is not None and shadowed.source == "bundled" and manifest.source in {"user", "project"}:
+             own_dir = Path(manifest.path).name if manifest.path else ""
+             bundled_dir = Path(shadowed.path).name if shadowed.path else ""
+diff --git a/terminal_backends/local_env_policy.py b/terminal_backends/local_env_policy.py
+--- a/terminal_backends/local_env_policy.py
++++ b/terminal_backends/local_env_policy.py
+@@ -67,4 +67,5 @@
+     # (basic, OIDC, drain) and the Google Meet realtime key.
+     "HERMES_ANON_API_SECRET", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
++    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+     "HERMES_DASHBOARD_BASIC_AUTH_SECRET", "HERMES_DASHBOARD_DRAIN_SECRET",
+     "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "HERMES_MEET_REALTIME_KEY",
+@@ -685,4 +686,5 @@
+     # secret and the drain bearer. They let a holder mint or forge dashboard sessions, and no
+     # child (credentialed CLIs included) consumes them.
++    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+     "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "HERMES_DASHBOARD_DRAIN_SECRET",

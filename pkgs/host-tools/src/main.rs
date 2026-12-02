@@ -132,6 +132,11 @@ enum Commands {
     PredatorUpgradeReady {
         user: String,
     },
+    /// Build and activate Predator's nightly NixOS and Hermes update.
+    PredatorUpgrade {
+        flake: String,
+        user: String,
+    },
     /// Check the local T3 server for active work, as its owning user.
     T3MaintenanceIdle,
     BrowserControl {
@@ -298,6 +303,7 @@ fn run() -> Result<()> {
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
         Commands::PredatorUpgradeReady { user } => predator_upgrade::wait_until_idle(&user),
+        Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::T3MaintenanceIdle => predator_upgrade::check_t3(),
         Commands::BrowserControl { config } => browser::run(&config),
         Commands::BrowserSecret(options) => browser_secret::run(options),

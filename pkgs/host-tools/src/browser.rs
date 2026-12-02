@@ -750,20 +750,30 @@ async fn api(State(app): State<Shared>, request: Request<Body>) -> WebResult {
         .expect("startup selects a tab")
         .to_owned();
     if route == ToolRoute::Tabs {
+        let mut result = json!({"tabId":tab});
         if let Some(url) = data
             .get("url")
             .and_then(Value::as_str)
             .filter(|url| *url != "about:blank")
         {
-            app.backend(
-                Method::POST,
-                &format!("/tabs/{tab}/navigate"),
-                Some(json!({"userId":USER,"url":url})),
-            )
-            .await
-            .map_err(failure)?;
+            let navigation = app
+                .backend(
+                    Method::POST,
+                    &format!("/tabs/{tab}/navigate"),
+                    Some(json!({"userId":USER,"url":url})),
+                )
+                .await
+                .map_err(failure)?;
+            for key in ["ok", "url", "title", "googleBlocked"] {
+                if let Some(value) = navigation.get(key) {
+                    result[key] = value.clone();
+                }
+            }
+            Redactor::new(&runtime.secrets_for(&tab))
+                .value(&mut result, 0)
+                .map_err(failure)?;
         }
-        return Ok(axum::Json(json!({"tabId":tab})).into_response());
+        return Ok(axum::Json(result).into_response());
     }
     if route != ToolRoute::Tab(tab.as_str()) {
         return Err((
@@ -1599,7 +1609,20 @@ mod tests {
         }
         assert_eq!(f.counts.lock().await.starts, 0);
         assert_eq!(f.counts.lock().await.created_tabs, 0);
-        api(State(f.app.clone()), request(Method::POST, "/tabs", r#"{"userId":"home-browser","listItemId":"home-browser","url":"https://en.wikipedia.org/wiki/Hermes"}"#)).await.unwrap();
+        let response = api(
+            State(f.app.clone()),
+            request(
+                Method::POST,
+                "/tabs",
+                r#"{"userId":"home-browser","listItemId":"home-browser","url":"https://en.wikipedia.org/wiki/Hermes"}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            json_body(response).await,
+            json!({"tabId":"shared-tab","ok":true,"url":"https://en.wikipedia.org/wiki/Hermes"})
+        );
         let counts = f.counts.lock().await;
         assert_eq!(counts.starts, 1);
         assert_eq!(counts.created_tabs, 1);

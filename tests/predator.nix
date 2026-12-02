@@ -318,10 +318,11 @@ assert lib.assertMsg (
   && upgrade.dates == "04:00"
   && upgrade.operation == "switch"
   && !upgrade.upgrade
-  && lib.take 3 upgrade.flags == [ "--update-input" "nixpkgs" "--no-write-lock-file" ]
   && !upgrade.allowReboot
   && !upgrade.persistent
   && lib.hasPrefix "path:/nix/store/" upgrade.flake
+   && lib.hasInfix (builtins.unsafeDiscardStringContext "predator-upgrade '${upgrade.flake}' mirsella") unit.script
+  && server.environment.etc."hermes-release-revision".text == "${flake.inputs.hermes-agent.rev}\n"
   && lib.hasInfix "predator-upgrade-ready mirsella" unit.serviceConfig.ExecCondition
   && lib.hasSuffix "start healthchecks-ping@nixos-upgrade.service" unit.serviceConfig.ExecStartPost
   && unit.unitConfig.ConditionPathExists == ping.path
@@ -382,8 +383,9 @@ assert lib.assertMsg (
    && server.services.hermes-agent.settings.skills.disabled == [ "personal-accounts" ]
    && !(server.services.hermes-agent.hermesHomeFiles ? "skills/personal-accounts/SKILL.md")
    && server.services.hermes-agent.settings.browser == { backend = "browserbase"; cloud_provider = "camofox"; }
+   && server.services.hermes-agent.settings.web == { backend = "firecrawl"; keyless_fallback = false; }
    && server.services.hermes-agent.settings.agent.disabled_toolsets == [ "browser-unsupported" ]
-   && server.services.hermes-agent.settings.plugins.enabled == [ "browser-policy" ]
+    && server.services.hermes-agent.settings.plugins.enabled == [ "browser-policy" "camofox" "next-prompt" "herald-push" ]
    && server.services.hermes-agent.settings.model.provider == "openai-codex"
     && server.services.hermes-agent.settings.model.default == "gpt-6.2-sol"
     && server.services.hermes-agent.settings.agent.reasoning_effort == "high"
@@ -393,8 +395,12 @@ assert lib.assertMsg (
    && server.services.hermes-agent.settings.providers.openai-codex.enabled
    && lib.all (name: !server.services.hermes-agent.settings.providers.${name}.enabled)
      [ "openrouter" "openai" "openai-api" "opencode-go" "chatgpt" "opencode" "opencode-zen" "zen" "custom" "auto" "anthropic" ]
-    && lib.all (slot: slot.provider == "openai-codex" && slot.model == "gpt-6.2-sol" && slot.reasoning_effort == "high" && slot.api_key == "" && slot.base_url == "")
-     (builtins.attrValues (builtins.removeAttrs server.services.hermes-agent.settings.auxiliary [ "openrouter_model" ]))
+    && lib.all (name:
+      let slot = server.services.hermes-agent.settings.auxiliary.${name}; in
+      slot.provider == "openai-codex" && slot.model == "gpt-6.2-sol"
+      && slot.reasoning_effort == (if name == "next_prompt" then "low" else "high")
+      && slot.api_key == "" && slot.base_url == ""
+    ) (builtins.attrNames (builtins.removeAttrs server.services.hermes-agent.settings.auxiliary [ "openrouter_model" ]))
   && lib.elem "hermes-agent-setup" server.system.activationScripts.hermes-settings.deps
   && lib.hasInfix "runuser -u mirsella -g hermes-private" server.system.activationScripts.hermes-settings.text
   && lib.hasInfix "hermes-configure" server.system.activationScripts.hermes-settings.text
@@ -412,9 +418,10 @@ assert lib.assertMsg (
    && lib.all (name: lib.elem name server.systemd.services.hermes-agent.serviceConfig.UnsetEnvironment && lib.elem name server.systemd.services.hermes-backend.serviceConfig.UnsetEnvironment)
      [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" ]
   && server.services.hermes-agent.environment.TELEGRAM_ALLOW_ALL_USERS == "false"
-  && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" ]
+  && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" "next-prompt" ]
+  && lib.hasInfix ''"$bundled/camofox"'' server.services.hermes-agent.package.postInstall
   && server.services.hermes-agent.package.hermesVenv.drvPath
-    == flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesVenv.drvPath
+    != flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesVenv.drvPath
   && server.services.hermes-agent.package.hermesWeb.drvPath
     != flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesWeb.drvPath
   && lib.hasInfix "base: \"/hermes/\"" server.services.hermes-agent.package.hermesWeb.postPatch
@@ -470,7 +477,7 @@ assert lib.assertMsg (
   && lib.all (name: lib.any (package: lib.getName package == name)
     server.systemd.services.camofox-browser.path) [ "which" "gawk" ]
   && lib.all (port: !(builtins.elem port server.networking.firewall.allowedTCPPorts))
-     [ 5900 6080 9377 9378 9119 ]
+     [ 5900 6080 9377 9378 9119 9120 ]
   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
     [ "handle /browser/*" "import private_ui" "header_up X-Hermes-Viewer-Key" "header_up -Authorization" ]
   && lib.hasInfix "https://mirsella.mooo.com{uri}" server.services.caddy.virtualHosts."http://:80".extraConfig
@@ -500,6 +507,19 @@ assert lib.assertMsg (
   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
     [ "handle_path /hermes/*" "@foreignOrigin" "header_up X-Forwarded-Prefix /hermes" "header_up Origin http://127.0.0.1:9119" ]
 ) "Hermes dashboard must boot privately and authenticate every proxy route with a fixed subpath and checked Origin";
+assert lib.assertMsg (
+  server.services.hermes-agent.settings.webapp == {
+    enabled = true;
+    host = "127.0.0.1";
+    port = 9120;
+    public_url = "https://mirsella.mooo.com/hermes-app";
+  }
+   && lib.elem "hermes-network-isolation.service" server.systemd.services.caddy.requires
+   && lib.elem "hermes-network-isolation.service" server.systemd.services.caddy.after
+   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
+     [ "handle_path /hermes-app/*" "@foreignWebappOrigin" "reverse_proxy 127.0.0.1:9120"
+      "header_up X-Forwarded-Prefix /hermes-app" ]
+) "Hermes Webapp must use the existing gateway and enforce native sign-in behind HTTPS";
 {
   inherit (server.system.build.toplevel) drvPath;
   formatter = (disko._cliDestroyFormatMount layout pkgs).drvPath;

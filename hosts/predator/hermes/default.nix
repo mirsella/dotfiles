@@ -14,6 +14,9 @@ let
   };
   blockedInferenceEnvironment = [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_API_KEY" "ANTHROPIC_TOKEN" "CLAUDE_CODE_OAUTH_TOKEN" ];
   state = "/var/lib/hermes";
+  webappPort = 9120;
+  webappPath = "/hermes-app";
+  publicOrigin = "https://mirsella.mooo.com";
   browserState = "/var/lib/camofox";
   controlState = "/var/lib/hermes-browser-control";
   accountTools = pkgs.runCommand "hermes-account-tools" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
@@ -35,6 +38,77 @@ let
     paths = with pkgs; [ bashInteractive coreutils findutils gnugrep gnused gawk git ripgrep curl jq python3 nodejs_22 cacert accountTools openssh chezmoi sudo nix sleev ];
   };
   upstreamPackage = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.messaging;
+  hermesLock = builtins.fromJSON (builtins.readFile ../../../flake.lock);
+  pinnedHermes = hermesLock.nodes.${hermesLock.nodes.${hermesLock.root}.inputs.hermes-agent};
+  releaseTag = inputs.hermes-release-stamp.releaseTag or (
+    if inputs.hermes-agent.rev == pinnedHermes.locked.rev then pinnedHermes.original.ref
+    else throw "A Hermes flake override needs its release tag in hermes-release-stamp"
+  );
+  releaseVersion =
+    if builtins.match "v[0-9]+\\.[0-9]+\\.[0-9]+" releaseTag != null then lib.removePrefix "v" releaseTag
+    else throw "Expected a stable Hermes release tag, got ${releaseTag}";
+  camofoxPlugin = pkgs.runCommand "camofox" {
+    src = pkgs.fetchFromGitHub {
+      owner = "NousResearch";
+      repo = "hermes-official-plugins";
+      rev = "f814c83d070944b376f16b20379867d64cef3d4b";
+      hash = "sha256-dbXHAJ8ooxQgj1XcIiihYwFFH+7xceRrYj5l/RpDzjo=";
+    };
+  } ''
+    cp -r "$src/camofox" "$out"
+  '';
+  nextPromptPlugin = pkgs.runCommand "next-prompt" {
+    nativeBuildInputs = [ pkgs.jq ];
+    src = pkgs.fetchFromGitHub {
+      owner = "soymarketing";
+      repo = "hermes-plugin-next-prompt";
+      rev = "49b1f8c848f188e5d73c93b03d4771fc0b9ef98b";
+      hash = "sha256-q7xzIr1pKfojOr97VOyGYL2c8jTlzjG5b4KkzFOmxak=";
+    };
+  } ''
+    cp -r "$src" "$out"
+    chmod u+w "$out" "$out/dashboard"
+    # Keep Kyllene's API route independent of Nix's managed directory name.
+    jq '.name = "next-prompt"' "$src/dashboard/manifest.json" > "$out/dashboard/manifest.new"
+    mv "$out/dashboard/manifest.new" "$out/dashboard/manifest.json"
+    # Browser-created sessions can persist as "local" and keep that source
+    # when Kyllene resumes them. The plugin still excludes messaging turns.
+    substituteInPlace "$out/__init__.py" \
+      --replace-fail '_UI_PLATFORMS = frozenset({"", "desktop", "tui"})' \
+                     '_UI_PLATFORMS = frozenset({"", "desktop", "tui", "local"})'
+  '';
+  parakeet = pkgs.callPackage ../../../pkgs/hermes-parakeet/default.nix { ffmpeg = pkgs.ffmpeg-headless; };
+  parakeetModel = pkgs.fetchurl {
+    # The exact Q8_0 GGUF that Hex uses on main and laptop.
+    url = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/85ac09ea12fc4b1112fa76810059364bc6adc9de/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+    hash = "sha256-WFn3eUTvzY6vojpjUHMZYLK1WyID31HzGWZcgH2ALMc=";
+  };
+  hexSettings = builtins.fromJSON (builtins.readFile ../../../dotfiles/private_dot_config/hex/private_portable-settings.json);
+  parakeetVocabulary = pkgs.writeText "hermes-parakeet-vocabulary.json" (builtins.toJSON hexSettings.vocabulary);
+  piperVoice = "en_US-lessac-medium";
+  piperFrenchVoice = "fr_FR-siwis-medium";
+  piperVoiceSource = "https://huggingface.co/rhasspy/piper-voices/resolve/670c4b326e8dfbdbbe6c14a9c5f56d4bb93dcd05";
+  piperLanguageModel = pkgs.fetchurl {
+    url = "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz";
+    hash = "sha256-jzRyz+hzintgmejpmcPL+uDc0VaWqsfXc4qAOdtgPoM=";
+  };
+  piperVoices = pkgs.linkFarm "hermes-piper-voices" (lib.concatMapAttrs (dir: voice:
+    lib.mapAttrs' (extension: hash:
+      let file = "${voice.name}.${extension}"; in
+      lib.nameValuePair file (pkgs.fetchurl { url = "${piperVoiceSource}/${dir}/${file}"; inherit hash; })
+    ) voice.files
+  ) {
+    "en/en_US/lessac/medium" = {
+      name = piperVoice;
+      files.onnx = "sha256-Xv4J5pkCGHgnr2RuGm6dJp3udp+Yd9F7FrG0buqvAZ8=";
+      files."onnx.json" = "sha256-7+GcQXvtBV8taZCCSMa6ZQ+hNbyGiw5quz2hgdq2kKA=";
+    };
+    "fr/fr_FR/siwis/medium" = {
+      name = piperFrenchVoice;
+      files.onnx = "sha256-sdlG/WjQNHFV+lm84KAYkkq77zwVYRgdtFykY9g5Y+8=";
+      files."onnx.json" = "sha256-Oz79vNyukwxA2CVVJxcOxch78F5RC2f1PXX9Ao30D0M=";
+    };
+  });
   # Vite's lazy preloads must use the authenticated mount, not site-root assets.
   dashboard = upstreamPackage.hermesWeb.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
@@ -42,13 +116,53 @@ let
         --replace-fail 'export default defineConfig({' 'export default defineConfig({ base: "/hermes/",'
     '';
   });
-  # Upstream injects frontend dependencies through callPackage. Keep its native
-  # assembly until it exposes a direct frontend parameter.
-  package = upstreamPackage.override {
+  # Keep upstream's assembly and inject the Dashboard and Python wheel changes
+  # through its callPackage hook.
+  package = (upstreamPackage.override {
+    version = releaseVersion;
+    extraDependencyGroups = [ "piper" ];
     callPackage = file: arguments:
       if toString file == "${inputs.hermes-agent}/nix/web.nix" then dashboard
+      else if toString file == "${inputs.hermes-agent}/nix/python.nix" then
+        pkgs.callPackage file (arguments // {
+          callPackage = dependency: args:
+            let
+              result = pkgs.callPackage dependency args;
+              patchRuntime = _: prev: {
+                hermes-agent = prev.hermes-agent.overrideAttrs (old: {
+                  patches = (old.patches or []) ++ [ ./runtime-compat.patch ./piper-language.patch ];
+                });
+              };
+            in
+            # The pyproject.nix package set is passed as a function with a
+            # Python interpreter. Patch the wheel there, not the workspace lock.
+            if builtins.isFunction dependency && args ? python then result // {
+              overrideScope = extensions:
+                result.overrideScope (lib.composeExtensions extensions patchRuntime);
+            } else result;
+        })
       else pkgs.callPackage file arguments;
-  };
+  }).overrideAttrs (old: {
+    # Camofox handles secret-bearing browser operations. Bundle the exact
+    # official release pin in the immutable package so Hermes can validate it
+    # through its normal bundled-plugin provenance path.
+    postInstall = (old.postInstall or "") + ''
+      bundled="$out/share/hermes-agent/plugins"
+      original=$(readlink -f "$bundled")
+      unlink "$bundled"
+      mkdir "$bundled"
+      # Dashboard plugin APIs must resolve within their own plugin directory.
+      (
+        shopt -s dotglob
+        for plugin in "$original"/*; do
+          if [ "''${plugin##*/}" != camofox ]; then
+            cp -r "$plugin" "$bundled/"
+          fi
+        done
+      )
+      ln -s ${camofoxPlugin} "$bundled/camofox"
+    '';
+  });
   upstreamCommon = import "${inputs.hermes-agent}/nix/moduleCommon.nix" { inherit lib; };
   gatewayEnvironment = upstreamCommon.mkEnvScript {
     inherit pkgs;
@@ -117,6 +231,26 @@ let
       --set HERMES_RUNTIME_DIR ${pkgs.emptyDirectory} \
       ${lib.concatMapStringsSep " \\\n      " (name: "--unset ${name}") blockedInferenceEnvironment}
   '';
+  hermesMaintenanceIdle = pkgs.writeTextFile {
+    name = "hermes-maintenance-idle";
+    destination = "/bin/hermes-maintenance-idle";
+    executable = true;
+    text = ''
+      #!${package.hermesVenv}/bin/python3 -I
+      from pathlib import Path
+      from gateway.control_socket import query_gateway_control
+
+      activity = query_gateway_control(Path("${state}/.hermes"), "active-work", timeout=7)
+      if activity is None:
+          raise SystemExit("could not verify live Hermes activity")
+      count = activity.get("active_agents")
+      work = activity.get("active_work")
+      if type(count) is not int or count < 0 or not isinstance(work, list):
+          raise SystemExit("unexpected Hermes activity response")
+      if count or work:
+          raise SystemExit("Hermes has active work")
+    '';
+  };
   hardening = {
     NoNewPrivileges = true;
     ProtectSystem = "strict";
@@ -176,8 +310,12 @@ let
         # and Caddy's configuration API by the initiating socket's UID too.
         ip daddr 127.0.0.0/8 tcp dport { 9377, 6080 } meta skuid != { "root", "hermes-browser-control" } reject
         ip6 daddr ::1 tcp dport { 9377, 6080 } meta skuid != { "root", "hermes-browser-control" } reject
-        ip daddr 127.0.0.0/8 tcp dport { 9378, 2019, 9119 } meta skuid != { "root", "${owner}", "caddy" } reject
-        ip6 daddr ::1 tcp dport { 9378, 2019, 9119 } meta skuid != { "root", "${owner}", "caddy" } reject
+        ip daddr 127.0.0.0/8 tcp dport { 9378, 2019, 9119, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
+        ip6 daddr ::1 tcp dport { 9378, 2019, 9119, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
+        ${lib.optionalString cfg.messaging ''
+          # Only the Hermes service account can serve responses to the proxy.
+          ip daddr 127.0.0.0/8 tcp sport ${toString webappPort} jump webapp_reply
+        ''}
         ip daddr 127.0.0.0/8 tcp dport 5900 meta skuid != { "root", "camofox" } reject
         ip6 daddr ::1 tcp dport 5900 meta skuid != { "root", "camofox" } reject
         # Let private servers answer approved clients; only new outbound
@@ -189,6 +327,12 @@ let
         meta skuid "camofox" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } reject
         meta skuid "camofox" ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } reject
       }
+      ${lib.optionalString cfg.messaging ''
+        chain webapp_reply {
+          meta skuid "${owner}" return
+          drop
+        }
+      ''}
     }
   '';
 in {
@@ -206,7 +350,14 @@ in {
       inherit owner;
       group = ownerGroup;
       mode = "0400";
-    }) secretUnits;
+    }) secretUnits // lib.optionalAttrs cfg.messaging {
+      hermes_webapp_env = {
+        sopsFile = ../../../secrets/hermes-webapp.env;
+        format = "dotenv";
+        key = "";
+        restartUnits = [ "hermes-agent.service" ];
+      };
+    };
     users.users.${owner}.uid = 1000;
     home-manager.users.${owner}.home.packages = [ (lib.hiPrio accountTools) ];
     users.groups.camofox = {};
@@ -222,11 +373,13 @@ in {
       "d ${browserState}/profiles 0700 camofox camofox -"
       "d ${browserState}/cache 0700 camofox camofox -"
       "d ${controlState} 0700 hermes-browser-control hermes-browser-control -"
+      "d /run/hermes-parakeet 0700 ${owner} ${ownerGroup} -"
       # Only temporary downloaded files are shared, never browser profiles/tmp.
       # The private group shares downloads only with the owner.
       "d /var/lib/camofox-downloads 2750 camofox ${ownerGroup} -"
       "d ${state}/workspace/downloads 0750 ${owner} ${ownerGroup} -"
     ];
+    environment.etc."hermes-release-revision".text = "${inputs.hermes-agent.rev}\n";
     services.hermes-agent = {
       enable = true;
       inherit package;
@@ -249,7 +402,7 @@ in {
         mkdir -p "$out"
         cp ${./browser-policy/plugin.yaml} "$out/plugin.yaml"
         cp ${./browser-policy/__init__.py} "$out/__init__.py"
-      '') ];
+      '') nextPromptPlugin ];
       extraPackages = [ tools ];
       environment = {
         HERMES_MANAGED = "false";
@@ -270,15 +423,53 @@ in {
       # Keys set here are Nix-owned and reapplied on activation; everything else
       # in the Hermes config stays editable.
       settings = {
+        stt = {
+          enabled = true;
+          provider = "parakeet-v3";
+          providers.parakeet-v3 = {
+            type = "command";
+            # Serialize recordings from the Webapp, Dashboard and messaging
+            # gateway so model scratch memory can't pile up on this host.
+            command = "${lib.getExe' pkgs.util-linux "flock"} --wait 120 /run/hermes-parakeet/transcribe.lock ${lib.getExe parakeet} ${parakeetModel} ${parakeetVocabulary} {input_path} {output_path}";
+            normalize = false;
+          };
+        };
+        voice.voice_chat_mode = "chained";
+        tts = {
+          provider = "piper";
+          piper = {
+            voice = piperVoice;
+            language_voices = {
+              en = piperVoice;
+              fr = piperFrenchVoice;
+            };
+            language_detector = [ (lib.getExe' pkgs.fasttext "fasttext") "predict-prob" piperLanguageModel "-" ];
+            voices_dir = toString piperVoices;
+            use_cuda = false;
+          };
+        };
+        # Explicit selection enables Firecrawl's public endpoints. Disable the
+        # multi-vendor keyless fallback to keep search and extraction on Firecrawl.
+        web = { backend = "firecrawl"; keyless_fallback = false; };
+        webapp = {
+          enabled = cfg.messaging;
+          host = "127.0.0.1";
+          port = webappPort;
+          public_url = "${publicOrigin}${webappPath}";
+        };
         browser = { backend = "browserbase"; cloud_provider = "camofox"; };
         approvals.mode = "off";
         security.allow_lazy_installs = false;
         agent.disabled_toolsets = [ "browser-unsupported" ];
         agent.reasoning_effort = reasoningEffort;
         agent.reasoning_overrides.${codexModel.model} = reasoningEffort;
-        plugins.enabled = [ "browser-policy" ];
+        # Kyllene manages the pinned Herald Push install; keep it enabled across switches.
+        plugins.enabled = [ "browser-policy" "camofox" "next-prompt" "herald-push" ];
         model = (removeAttrs codexModel [ "model" ]) // { default = codexModel.model; };
-        auxiliary = aux // { openrouter_model = ""; };
+        auxiliary = aux // {
+          openrouter_model = "";
+          next_prompt = codexModel // { reasoning_effort = "low"; };
+        };
         fallback_providers = [];
         custom_providers = [];
         providers = lib.genAttrs disabledProviders (_: { enabled = false; }) // { openai-codex.enabled = true; };
@@ -373,7 +564,10 @@ in {
       # Predator installs SOPS through systemd, after native Nix activation.
       # Reuse upstream's env renderer after installation, including on restart.
       preStart = lib.mkBefore renderEnvironment;
-      serviceConfig = ownerService;
+      serviceConfig = ownerService // {
+        EnvironmentFile = ownerService.EnvironmentFile
+          ++ lib.optional cfg.messaging config.sops.secrets.hermes_webapp_env.path;
+      };
     };
     systemd.services.hermes-backend = {
       restartTriggers = [ managedState ];
@@ -470,7 +664,10 @@ in {
     systemd.timers.hermes-backup.timerConfig.Persistent = true;
     # After alone does not pull in the online target during early boot.
     systemd.services.caddy.wants = [ "network-online.target" ];
-    environment.systemPackages = [ pkgs.host-tools pkgs.sops pkgs.ssh-to-age pkgs.sleev ownerCli ];
+    systemd.services.caddy.requires = lib.optional cfg.messaging "hermes-network-isolation.service";
+    systemd.services.caddy.after = lib.optional cfg.messaging "hermes-network-isolation.service";
+    environment.systemPackages = [ pkgs.host-tools pkgs.sops pkgs.ssh-to-age pkgs.sleev ownerCli ]
+      ++ lib.optional cfg.messaging hermesMaintenanceIdle;
     services.caddy.virtualHosts."mirsella.mooo.com".extraConfig = lib.mkBefore ''
       redir /hermes /hermes/ 308
       handle_path /hermes/* {
@@ -488,7 +685,26 @@ in {
           }
         }
       }
-      redir /browser /browser/ 308
+       ${lib.optionalString cfg.messaging ''
+       redir ${webappPath} ${webappPath}/ 308
+      handle_path ${webappPath}/* {
+        route {
+          @foreignWebappOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "${publicOrigin}"`
+          respond @foreignWebappOrigin "Same-origin access required" 403
+          header {
+            Cache-Control no-store
+            Referrer-Policy no-referrer
+            X-Content-Type-Options nosniff
+            X-Frame-Options DENY
+          }
+          # Hermes handles native sign-in and WebSocket tickets on this listener.
+          reverse_proxy 127.0.0.1:${toString webappPort} {
+            header_up X-Forwarded-Prefix ${webappPath}
+          }
+        }
+       }
+       ''}
+       redir /browser /browser/ 308
       handle /browser/* {
         import private_ui
         reverse_proxy 127.0.0.1:9378 {

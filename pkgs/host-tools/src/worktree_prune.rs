@@ -1988,6 +1988,10 @@ mod tests {
 
     #[test]
     fn root_scratch_repositories_cannot_lose_worktrees_outside_the_workspace() -> Result<()> {
+        // Snapshot processes before Git sets up the fixture. A concurrent test
+        // can fork while Git has a fixture descriptor open.
+        let _remembering = tree_scan::remember();
+        preload()?;
         let temp = tempfile::tempdir()?;
         let base = fs::canonicalize(temp.path())?;
         let (remote, checkout) = repository(&base)?;
@@ -2011,7 +2015,10 @@ mod tests {
                 true,
             ))?
             .expect_err("Git metadata shared with an outside checkout must stay");
-            assert!(kept.blocker && kept.reason.contains("has a worktree outside"));
+            assert!(
+                kept.blocker && kept.reason.contains("has a worktree outside"),
+                "{kept:?}"
+            );
             assert!(kept.reason.contains(outside.to_str().unwrap()));
         }
         Ok(())

@@ -47,11 +47,12 @@
       flake = false;
     };
     hermes-agent = {
-      url = "github:mirsella/hermes-agent/9cee56f4b1ab445022eedab4efe22fb00d4208a0";
+      url = "github:NousResearch/hermes-agent/v0.23.6";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
-      inputs.uv2nix.url = "github:pyproject-nix/uv2nix/4b59abb2ae1896d2a0e1abfc47fbc9bf985ea730";
     };
+    # The nightly build overrides this with metadata for its unlocked release.
+    hermes-release-stamp.follows = "hermes-agent";
   };
 
   outputs =
@@ -263,10 +264,13 @@
           hbc-decompiler --help
           touch "$out"
         '';
-        hermes-browser-policy = pkgs.runCommand "hermes-browser-policy-tests" {
-          nativeBuildInputs = [ self.nixosConfigurations.predator.config.services.hermes-agent.package.hermesVenv ];
+        hermes-browser-policy = let
+          hermes = self.nixosConfigurations.predator.config.services.hermes-agent;
+        in pkgs.runCommand "hermes-browser-policy-tests" {
+          nativeBuildInputs = [ hermes.package.hermesVenv ];
+          HERMES_BUNDLED_PLUGINS = "${hermes.package}/share/hermes-agent/plugins";
         } ''
-          PYTHONDONTWRITEBYTECODE=1 python3 ${./tests/hermes-browser-policy.py} ${builtins.head self.nixosConfigurations.predator.config.services.hermes-agent.extraPlugins}
+          PYTHONDONTWRITEBYTECODE=1 python3 ${./tests/hermes-browser-policy.py} ${builtins.head hermes.extraPlugins}
           touch "$out"
         '';
         # Format with this pinned rustfmt: a newer local one can reformat code

@@ -119,6 +119,15 @@ fn check_idle(user: &str, executable: &str) -> Result<()> {
         "runuser",
         &["-u", user, "--", executable, "t3-maintenance-idle"],
     )?;
+    capture(
+        "runuser",
+        &[
+            "-u",
+            user,
+            "--",
+            "/run/current-system/sw/bin/hermes-maintenance-idle",
+        ],
+    )?;
     Ok(())
 }
 
@@ -146,6 +155,104 @@ pub fn wait_until_idle(user: &str) -> Result<()> {
         }
     }
     bail!("no verified idle slot before 06:00")
+}
+
+#[derive(Deserialize)]
+struct HermesRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+fn latest_hermes_release() -> Result<String> {
+    let mut response = util::agent(20)
+        .get("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "predator-nixos-upgrade")
+        .call()
+        .context("fetch the latest stable Hermes release")?;
+    ensure!(
+        response.status().is_success(),
+        "GitHub release lookup returned HTTP {}",
+        response.status()
+    );
+    let release: HermesRelease = response.body_mut().read_json()?;
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .context("Hermes release tag has no v prefix")?;
+    let components: Vec<_> = version.split('.').collect();
+    ensure!(
+        !release.draft
+            && !release.prerelease
+            && components.len() == 3
+            && components.iter().all(|part| part.parse::<u32>().is_ok()
+                && part.bytes().all(|byte| byte.is_ascii_digit())),
+        "GitHub did not return a stable Hermes release: {}",
+        release.tag_name
+    );
+    Ok(release.tag_name)
+}
+
+pub fn upgrade(flake: &str, user: &str) -> Result<()> {
+    let (source, host) = flake
+        .rsplit_once('#')
+        .context("expected a deployed flake reference with a hostname")?;
+    let release = latest_hermes_release()?;
+    eprintln!("Building Predator with Hermes {release} and refreshed nixpkgs");
+    let scratch = tempfile::tempdir_in("/run")?;
+    let result = scratch.path().join("system");
+    let target = format!("{source}#nixosConfigurations.{host}.config.system.build.toplevel");
+    let hermes_input = format!("github:NousResearch/hermes-agent/{release}");
+    // Nix exposes the input revision but discards the tag used to select it.
+    let stamp = scratch.path().join("hermes-release");
+    std::fs::create_dir(&stamp)?;
+    std::fs::write(
+        stamp.join("flake.nix"),
+        format!("{{ outputs = {{ self }}: {{ releaseTag = \"{release}\"; }}; }}\n"),
+    )?;
+    let stamp_input = format!("path:{}", util::path(&stamp)?);
+    util::run(
+        "nix",
+        &[
+            "build",
+            "--refresh",
+            "--update-input",
+            "nixpkgs",
+            "--no-write-lock-file",
+            "--override-input",
+            "hermes-agent",
+            &hermes_input,
+            "--override-input",
+            "hermes-release-stamp",
+            &stamp_input,
+            "--out-link",
+            util::path(&result)?,
+            &target,
+        ],
+    )?;
+    let system = result.canonicalize()?;
+    let candidate = util::read(system.join("etc/hermes-release-revision"))?;
+    let current = util::read("/etc/hermes-release-revision")?;
+    wait_until_idle(user).context("defer activation after the build")?;
+    if candidate != current {
+        eprintln!("Hermes revision changed; backing up and verifying its state before activation");
+        util::run("systemctl", &["start", "hermes-backup.service"])?;
+        wait_until_idle(user).context("defer activation after the Hermes backup")?;
+    }
+    util::run(
+        "nix-env",
+        &[
+            "-p",
+            "/nix/var/nix/profiles/system",
+            "--set",
+            util::path(&system)?,
+        ],
+    )?;
+    util::run(
+        util::path(&system.join("bin/switch-to-configuration"))?,
+        &["switch"],
+    )
 }
 
 #[cfg(test)]
