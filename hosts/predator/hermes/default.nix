@@ -15,8 +15,56 @@ let
   blockedInferenceEnvironment = [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_API_KEY" "ANTHROPIC_TOKEN" "CLAUDE_CODE_OAUTH_TOKEN" ];
   state = "/var/lib/hermes";
   webappPort = 9120;
-  webappPath = "/hermes-app";
-  publicOrigin = "https://mirsella.mooo.com";
+  publicHost = "hermes.mirsella.mooo.com";
+  publicOrigin = "https://${publicHost}";
+  legacyHost = "mirsella.mooo.com";
+  legacyOrigin = "https://${legacyHost}";
+  legacyOriginPattern = "^${lib.escapeRegex legacyOrigin}$";
+  legacyWebappPath = "/hermes-app";
+  webappProxy = prefix: ''
+    route {
+      @foreignWebappOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "${if prefix == "" then publicOrigin else legacyOrigin}"`
+      respond @foreignWebappOrigin "Same-origin access required" 403
+      header {
+        Cache-Control no-store
+        Referrer-Policy no-referrer
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+      }
+      # Hermes handles native sign-in and WebSocket tickets on this listener.
+      reverse_proxy 127.0.0.1:${toString webappPort} {
+        ${if prefix == "" then ''
+          header_up -X-Forwarded-Prefix
+        '' else ''
+          # Keep existing mobile sessions on the legacy URL running. Hermes
+          # accepts one public host; translate only the Origin checked above.
+          header_up Host ${publicHost}
+          header_up X-Forwarded-Host ${publicHost}
+          header_up Origin "${legacyOriginPattern}" "${publicOrigin}"
+          header_up X-Forwarded-Prefix ${prefix}
+        ''}
+      }
+    }
+  '';
+  browserProxy = legacy: ''
+    redir /browser /browser/ 308
+    handle /browser/* {
+      route {
+        import private_ui
+        ${lib.optionalString legacy ''
+          @foreignBrowserOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "${legacyOrigin}"`
+          respond @foreignBrowserOrigin "Same-origin access required" 403
+        ''}
+        reverse_proxy 127.0.0.1:9378 {
+          header_up X-Hermes-Viewer-Key {$HERMES_VIEWER_KEY}
+          header_up -Authorization
+          ${lib.optionalString legacy ''
+            header_up Origin "${legacyOriginPattern}" "${publicOrigin}"
+          ''}
+        }
+      }
+    }
+  '';
   browserState = "/var/lib/camofox";
   controlState = "/var/lib/hermes-browser-control";
   accountTools = pkgs.runCommand "hermes-account-tools" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
@@ -109,21 +157,12 @@ let
       files."onnx.json" = "sha256-Oz79vNyukwxA2CVVJxcOxch78F5RC2f1PXX9Ao30D0M=";
     };
   });
-  # Vite's lazy preloads must use the authenticated mount, not site-root assets.
-  dashboard = upstreamPackage.hermesWeb.overrideAttrs (old: {
-    postPatch = (old.postPatch or "") + ''
-      substituteInPlace web/vite.config.ts \
-        --replace-fail 'export default defineConfig({' 'export default defineConfig({ base: "/hermes/",'
-    '';
-  });
-  # Keep upstream's assembly and inject the Dashboard and Python wheel changes
-  # through its callPackage hook.
+  # Apply the runtime patches to upstream's Python wheel.
   package = (upstreamPackage.override {
     version = releaseVersion;
     extraDependencyGroups = [ "piper" ];
     callPackage = file: arguments:
-      if toString file == "${inputs.hermes-agent}/nix/web.nix" then dashboard
-      else if toString file == "${inputs.hermes-agent}/nix/python.nix" then
+      if toString file == "${inputs.hermes-agent}/nix/python.nix" then
         pkgs.callPackage file (arguments // {
           callPackage = dependency: args:
             let
@@ -170,17 +209,17 @@ let
   };
   agentUnits = lib.optional cfg.messaging "hermes-agent.service";
   secretUnits = {
-    hermes_gateway_env = [ "hermes-backend.service" ] ++ agentUnits;
+    hermes_gateway_env = agentUnits;
     hermes_browser_env = [ "camofox-browser.service" "hermes-browser-control.service" ] ++ agentUnits;
     hermes_control_env = [ "hermes-browser-control.service" ] ++ agentUnits;
     hermes_caddy_env = [ "caddy.service" ];
-    hermes_keyring_password = [ "hermes-secret-service.service" "hermes-agent.service" "hermes-backend.service" ];
+    hermes_keyring_password = [ "hermes-secret-service.service" ] ++ agentUnits;
   };
   controllerConfig = pkgs.writeText "hermes-browser-control.json" (builtins.toJSON {
     listen = "127.0.0.1:9378";
     backend = "http://127.0.0.1:9377";
     websocket = "ws://127.0.0.1:6080/websockify";
-    origin = "https://mirsella.mooo.com";
+    origin = publicOrigin;
     state = "${controlState}/lifecycle.json";
     novnc = "${pkgs.novnc}/share/webapps/novnc";
   });
@@ -310,8 +349,8 @@ let
         # and Caddy's configuration API by the initiating socket's UID too.
         ip daddr 127.0.0.0/8 tcp dport { 9377, 6080 } meta skuid != { "root", "hermes-browser-control" } reject
         ip6 daddr ::1 tcp dport { 9377, 6080 } meta skuid != { "root", "hermes-browser-control" } reject
-        ip daddr 127.0.0.0/8 tcp dport { 9378, 2019, 9119, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
-        ip6 daddr ::1 tcp dport { 9378, 2019, 9119, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
+        ip daddr 127.0.0.0/8 tcp dport { 9378, 2019, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
+        ip6 daddr ::1 tcp dport { 9378, 2019, ${toString webappPort} } meta skuid != { "root", "${owner}", "caddy" } reject
         ${lib.optionalString cfg.messaging ''
           # Only the Hermes service account can serve responses to the proxy.
           ip daddr 127.0.0.0/8 tcp sport ${toString webappPort} jump webapp_reply
@@ -389,12 +428,7 @@ in {
       stateDir = state;
       workingDirectory = "${state}/workspace";
       addToSystemPackages = false;
-      backend = {
-        mode = "dashboard";
-        host = "127.0.0.1";
-        port = 9119;
-        extraArgs = [ "--skip-build" ];
-      };
+      backend.mode = "none";
       environmentFiles = [ config.sops.secrets.hermes_gateway_env.path ];
       documents."AGENTS.md" = builtins.readFile ./agent-AGENTS.md;
       hermesHomeFiles."SOUL.md" = builtins.readFile ./agent-SOUL.md;
@@ -455,7 +489,7 @@ in {
           enabled = cfg.messaging;
           host = "127.0.0.1";
           port = webappPort;
-          public_url = "${publicOrigin}${webappPath}";
+          public_url = publicOrigin;
         };
         browser = { backend = "browserbase"; cloud_provider = "camofox"; };
         approvals.mode = "off";
@@ -569,15 +603,6 @@ in {
           ++ lib.optional cfg.messaging config.sops.secrets.hermes_webapp_env.path;
       };
     };
-    systemd.services.hermes-backend = {
-      restartTriggers = [ managedState ];
-      requires = [ "hermes-network-isolation.service" "sops-install-secrets.service" "sleev-gateway.service" "hermes-secret-service.service" ];
-      after = [ "hermes-network-isolation.service" "sops-install-secrets.service" "sleev-gateway.service" "hermes-secret-service.service" "hermes-agent.service" ];
-      wants = [ "hermes-agent.service" ];
-      environment = agentEnvironment;
-      preStart = lib.mkBefore renderEnvironment;
-      serviceConfig = ownerService;
-    };
     systemd.services.hermes-network-isolation = {
       description = "Deny browser access to private networks and raw browser ports";
       wantedBy = [ "multi-user.target" ];
@@ -668,50 +693,30 @@ in {
     systemd.services.caddy.after = lib.optional cfg.messaging "hermes-network-isolation.service";
     environment.systemPackages = [ pkgs.host-tools pkgs.sops pkgs.ssh-to-age pkgs.sleev ownerCli ]
       ++ lib.optional cfg.messaging hermesMaintenanceIdle;
-    services.caddy.virtualHosts."mirsella.mooo.com".extraConfig = lib.mkBefore ''
-      redir /hermes /hermes/ 308
-      handle_path /hermes/* {
-        route {
-          import private_ui
-          @foreignOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "https://mirsella.mooo.com"`
-          respond @foreignOrigin "Same-origin access required" 403
-          reverse_proxy 127.0.0.1:9119 {
-            header_up Host {upstream_hostport}
-            header_up X-Forwarded-Prefix /hermes
-            # Validate the real Origin above, then present the loopback
-            # authority expected by the native dashboard's Host/WS guard.
-            header_up Origin http://127.0.0.1:9119
-            header_up -Authorization
-          }
-        }
+    services.caddy.virtualHosts.${publicHost}.extraConfig = ''
+      @retiredDashboard path /dashboard /dashboard/*
+      handle @retiredDashboard {
+        respond 404
       }
-       ${lib.optionalString cfg.messaging ''
-       redir ${webappPath} ${webappPath}/ 308
-      handle_path ${webappPath}/* {
-        route {
-          @foreignWebappOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "${publicOrigin}"`
-          respond @foreignWebappOrigin "Same-origin access required" 403
-          header {
-            Cache-Control no-store
-            Referrer-Policy no-referrer
-            X-Content-Type-Options nosniff
-            X-Frame-Options DENY
-          }
-          # Hermes handles native sign-in and WebSocket tickets on this listener.
-          reverse_proxy 127.0.0.1:${toString webappPort} {
-            header_up X-Forwarded-Prefix ${webappPath}
-          }
+      ${browserProxy false}
+      ${lib.optionalString cfg.messaging ''
+        handle {
+          ${webappProxy ""}
         }
-       }
-       ''}
-       redir /browser /browser/ 308
-      handle /browser/* {
-        import private_ui
-        reverse_proxy 127.0.0.1:9378 {
-          header_up X-Hermes-Viewer-Key {$HERMES_VIEWER_KEY}
-          header_up -Authorization
-        }
+      ''}
+    '';
+    services.caddy.virtualHosts.${legacyHost}.extraConfig = lib.mkBefore ''
+      @retiredDashboard path /hermes /hermes/*
+      handle @retiredDashboard {
+        respond 404
       }
+      ${browserProxy true}
+      ${lib.optionalString cfg.messaging ''
+        redir ${legacyWebappPath} ${legacyWebappPath}/ 308
+        handle_path ${legacyWebappPath}/* {
+          ${webappProxy legacyWebappPath}
+        }
+      ''}
     '';
   };
 }

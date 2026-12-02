@@ -334,10 +334,8 @@ assert lib.assertMsg (
     let updated = (flake.nixosConfigurations.predator.extendModules {
       modules = [ change ];
     }).config;
-    in lib.all (unit:
-      map toString updated.systemd.services.${unit}.restartTriggers
-        != map toString server.systemd.services.${unit}.restartTriggers
-    ) [ "hermes-agent" "hermes-backend" ]
+    in map toString updated.systemd.services.hermes-agent.restartTriggers
+       != map toString server.systemd.services.hermes-agent.restartTriggers
   ) [
     { services.hermes-agent.settings.approvals.mode = lib.mkForce "smart"; }
     { services.hermes-agent.documents."AGENTS.md" = lib.mkForce "Restart test instructions"; }
@@ -345,7 +343,7 @@ assert lib.assertMsg (
     { services.hermes-agent.extraPlugins = lib.mkForce []; }
     { services.hermes-agent.settings.mcp_servers.slack.oauth.timeout = lib.mkForce 601; }
   ]
-) "Managed Hermes config, instructions, personality and plugin changes must restart both services";
+) "Managed Hermes config, instructions, personality and plugin changes must restart the gateway";
 assert lib.assertMsg (
   let
     slack = server.services.hermes-agent.settings.mcp_servers.slack;
@@ -404,8 +402,7 @@ assert lib.assertMsg (
   && lib.elem "hermes-agent-setup" server.system.activationScripts.hermes-settings.deps
   && lib.hasInfix "runuser -u mirsella -g hermes-private" server.system.activationScripts.hermes-settings.text
   && lib.hasInfix "hermes-configure" server.system.activationScripts.hermes-settings.text
-  && lib.all (unit: lib.hasInfix "hermes refresh-context" server.systemd.services.${unit}.preStart)
-    [ "hermes-agent" "hermes-backend" ]
+  && lib.hasInfix "hermes refresh-context" server.systemd.services.hermes-agent.preStart
   && server.services.hermes-agent.environment.HERMES_RUNTIME_DIR == toString pkgs.emptyDirectory
   && server.services.hermes-agent.environment.HERMES_MEDIA_ALLOW_DIRS == "/var/lib/hermes/workspace"
   && !server.services.hermes-agent.settings.security.allow_lazy_installs
@@ -415,23 +412,20 @@ assert lib.assertMsg (
    && !(server.services.hermes-agent.environment ? OPENCODE_ZEN_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENAI_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENCODE_GO_BASE_URL)
-   && lib.all (name: lib.elem name server.systemd.services.hermes-agent.serviceConfig.UnsetEnvironment && lib.elem name server.systemd.services.hermes-backend.serviceConfig.UnsetEnvironment)
+   && lib.all (name: lib.elem name server.systemd.services.hermes-agent.serviceConfig.UnsetEnvironment)
      [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" ]
   && server.services.hermes-agent.environment.TELEGRAM_ALLOW_ALL_USERS == "false"
   && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" "next-prompt" ]
   && lib.hasInfix ''"$bundled/camofox"'' server.services.hermes-agent.package.postInstall
   && server.services.hermes-agent.package.hermesVenv.drvPath
     != flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesVenv.drvPath
-  && server.services.hermes-agent.package.hermesWeb.drvPath
-    != flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesWeb.drvPath
-  && lib.hasInfix "base: \"/hermes/\"" server.services.hermes-agent.package.hermesWeb.postPatch
   && server.services.hermes-agent.documents ? "AGENTS.md"
   && !(server.services.hermes-agent.settings ? hooks)
   && server.services.hermes-agent.settings.approvals.mode == "off"
   && !(server.services.hermes-agent.settings ? toolsets)
   && server.sops.secrets.hermes_gateway_env.owner == "mirsella"
   && server.sops.secrets.hermes_gateway_env.mode == "0400"
-   && server.sops.secrets.hermes_gateway_env.restartUnits == [ "hermes-backend.service" "hermes-agent.service" ]
+   && server.sops.secrets.hermes_gateway_env.restartUnits == [ "hermes-agent.service" ]
   && server.sops.secrets.hermes_control_env.restartUnits == [ "hermes-browser-control.service" "hermes-agent.service" ]
   && builtins.elem "sops-install-secrets.service" server.systemd.services.hermes-agent.requires
   && lib.hasInfix server.sops.secrets.hermes_gateway_env.path server.systemd.services.hermes-agent.preStart
@@ -456,7 +450,6 @@ assert lib.assertMsg (
   && server.systemd.services.sleev-gateway.wantedBy == [ "multi-user.target" ]
   && server.sops.secrets.hermes_keyring_password.owner == "mirsella"
   && server.sops.secrets.hermes_keyring_password.mode == "0400"
-  && server.systemd.services.hermes-backend.environment == server.systemd.services.hermes-agent.environment
   && !(server.sops.secrets ? hermes_pass_token)
   && !(server.systemd.services ? hermes-pass-login)
   && !(server.systemd.timers ? hermes-pass-login)
@@ -478,7 +471,7 @@ assert lib.assertMsg (
     server.systemd.services.camofox-browser.path) [ "which" "gawk" ]
   && lib.all (port: !(builtins.elem port server.networking.firewall.allowedTCPPorts))
      [ 5900 6080 9377 9378 9119 9120 ]
-  && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
+  && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."hermes.mirsella.mooo.com".extraConfig)
     [ "handle /browser/*" "import private_ui" "header_up X-Hermes-Viewer-Key" "header_up -Authorization" ]
   && lib.hasInfix "https://mirsella.mooo.com{uri}" server.services.caddy.virtualHosts."http://:80".extraConfig
   && lib.all (text: lib.hasInfix text server.services.caddy.extraConfig)
@@ -486,39 +479,36 @@ assert lib.assertMsg (
   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
     [ "Content-Security-Policy" "style-src 'sha256-" "script-src 'sha256-" ]
   && builtins.length (lib.splitString "import private_ui"
-    server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig) >= 4
+     server.services.caddy.virtualHosts."hermes.mirsella.mooo.com".extraConfig) == 2
   && server.systemd.services.caddy.serviceConfig.EnvironmentFile == [ server.sops.secrets.hermes_caddy_env.path ]
   && server.sops.secrets.hermes_caddy_env.restartUnits == [ "caddy.service" ]
   && server.services.caddy.virtualHosts."http://:80".extraConfig
     == "redir https://mirsella.mooo.com{uri} 308\n"
 ) "Hermes must use the owner account with the Nix-owned approval gate, while its browser stays private";
 assert lib.assertMsg (
-  server.services.hermes-agent.backend.mode == "dashboard"
-  && server.services.hermes-agent.backend.host == "127.0.0.1"
-  && server.services.hermes-agent.backend.port == 9119
-  && server.services.hermes-agent.backend.extraArgs == [ "--skip-build" ]
-  && server.systemd.services.hermes-backend.wantedBy == [ "multi-user.target" ]
-  && server.systemd.services.hermes-backend.environment.HOME == "/home/mirsella"
-  && server.systemd.services.hermes-backend.environment.HERMES_MANAGED == "false"
-  && !server.systemd.services.hermes-backend.serviceConfig.NoNewPrivileges
-  && !server.systemd.services.hermes-backend.serviceConfig.ProtectSystem
-  && lib.elem "hermes-network-isolation.service" server.systemd.services.hermes-backend.requires
+  server.services.hermes-agent.backend.mode == "none"
+  && !(server.systemd.services ? hermes-backend)
   && lib.elem "network-online.target" server.systemd.services.caddy.wants
+  && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."hermes.mirsella.mooo.com".extraConfig)
+    [ "@retiredDashboard path /dashboard /dashboard/*" "respond 404" ]
   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
-    [ "handle_path /hermes/*" "@foreignOrigin" "header_up X-Forwarded-Prefix /hermes" "header_up Origin http://127.0.0.1:9119" ]
-) "Hermes dashboard must boot privately and authenticate every proxy route with a fixed subpath and checked Origin";
+    [ "@retiredDashboard path /hermes /hermes/*"
+      "handle /browser/*" "@foreignBrowserOrigin" "import private_ui" ]
+) "The standalone Hermes dashboard must stay off; both browser URLs must reach the private viewer";
 assert lib.assertMsg (
   server.services.hermes-agent.settings.webapp == {
     enabled = true;
     host = "127.0.0.1";
     port = 9120;
-    public_url = "https://mirsella.mooo.com/hermes-app";
+    public_url = "https://hermes.mirsella.mooo.com";
   }
    && lib.elem "hermes-network-isolation.service" server.systemd.services.caddy.requires
    && lib.elem "hermes-network-isolation.service" server.systemd.services.caddy.after
+   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."hermes.mirsella.mooo.com".extraConfig)
+     [ "handle {" "@foreignWebappOrigin" "reverse_proxy 127.0.0.1:9120" "header_up -X-Forwarded-Prefix" ]
    && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."mirsella.mooo.com".extraConfig)
-     [ "handle_path /hermes-app/*" "@foreignWebappOrigin" "reverse_proxy 127.0.0.1:9120"
-      "header_up X-Forwarded-Prefix /hermes-app" ]
+     [ "handle_path /hermes-app/*" "@foreignWebappOrigin" "header_up Host hermes.mirsella.mooo.com"
+       "header_up X-Forwarded-Host hermes.mirsella.mooo.com" "header_up X-Forwarded-Prefix /hermes-app" ]
 ) "Hermes Webapp must use the existing gateway and enforce native sign-in behind HTTPS";
 {
   inherit (server.system.build.toplevel) drvPath;

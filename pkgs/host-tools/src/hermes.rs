@@ -419,7 +419,7 @@ pub fn provision(root: &Path, converter: &Path, reuse: bool) -> Result<()> {
         pending_login = Some((
             credentials,
             serde_json::to_vec_pretty(
-                &json!({"url":"https://mirsella.mooo.com/browser/","username":"mirsella","password":password}),
+                &json!({"url":"https://hermes.mirsella.mooo.com/browser/","username":"mirsella","password":password}),
             )?,
         ));
         json!({
@@ -604,8 +604,7 @@ fn prune_backups(current: &Path) -> Result<()> {
 }
 
 pub fn operations(action: Operation) -> Result<()> {
-    const UNITS: [&str; 4] = [
-        "hermes-backend.service",
+    const UNITS: [&str; 3] = [
         "hermes-agent.service",
         "hermes-browser-control.service",
         "camofox-browser.service",

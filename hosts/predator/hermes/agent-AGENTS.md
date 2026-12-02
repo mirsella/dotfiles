@@ -15,7 +15,7 @@ Use saved passwords, tokens and TOTP from Pass, and emailed codes from Mail,
 for the owner's requested tasks. Complete login yourself, including submitting
 forms and entering saved TOTP or emailed codes. Ask for help only when an actual
 CAPTCHA, device approval or hardware key requires the owner. Link
-https://mirsella.mooo.com/browser/, wait for their reply, then take a fresh
+https://hermes.mirsella.mooo.com/browser/, wait for their reply, then take a fresh
 snapshot and verify success.
 
 The browser stops after ten idle minutes; a connected viewer keeps it alive.
@@ -82,9 +82,9 @@ typing: use the origin-bound bridge, or the documented native-tool fallback.
 Keep permanent host setup in `~/dev/dotfiles`: services/timers in Nix and custom
 operations in Rust, compiled during the Nix build. You may edit and deploy the
 flake and `/var/lib/hermes/.hermes`; Nix owns inference and browser routing.
-The gateway and dashboard are system services `hermes-agent.service` and
-`hermes-backend.service`, not user services. Nix provides runtime dependencies;
-do not use `hermes pm install` or download another browser to repair this setup.
+The gateway and Webapp run in the system service `hermes-agent.service`.
+Nix provides runtime dependencies; do not use `hermes pm install` or download
+another browser to repair this setup.
 Managed setup changes refresh cached prompts and tool schemas at service start;
 conversation messages and session IDs are preserved.
 
