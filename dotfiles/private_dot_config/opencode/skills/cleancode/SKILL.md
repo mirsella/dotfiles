@@ -3,9 +3,10 @@ name: cleancode
 description: Aggressively refactor recently touched code for simplicity, locality, robustness, and runtime efficiency. Use when the user asks to clean up, simplify, or refactor code touched in this session.
 ---
 
-Aggressively improve all code you recently touched in this session, including
-recently committed changes. Refactor related supporting code when it completes a worthwhile
-improvement. Preserve other contributors' work.
+Aggressively improve all code this session touched, including committed changes
+and delegated work. Follow any explicit scope the user gives. Refactor related
+supporting code when it completes a worthwhile improvement. Preserve other
+contributors' work.
 
 Preserve intended behavior, not existing structure. Change module boundaries,
 helper layers, APIs, data shapes, names, and call patterns when that improves the
@@ -15,12 +16,49 @@ the design awkward. Do not churn equivalent code for stylistic preference.
 
 $ARGUMENTS
 
+## Run a complete pass
+
+Use this same procedure and quality standard whether invoked directly or by
+another skill such as finish. Complete cleanup as its own stage before review or
+landing. A short final report does not mean a short cleanup. Do not abbreviate
+the pass because other stages remain. Cleanup during implementation does not
+replace this requested pass.
+
+1. Establish the full scope from the task, session commits and owned working-tree
+   changes, including untracked files. Do not use only the last commit or the
+   current unstaged diff. Preserve unrelated work and exclude hunks whose
+   ownership is unclear.
+2. Read the affected code in context, including callers, canonical APIs and
+   relevant tests. Establish the intended behavior, supported contracts and
+   meaningful performance constraints before deciding what can disappear.
+3. Apply the design and implementation rules below across every in-scope
+   component. Track what remains to inspect so the first useful simplification
+   does not become the stopping point. Follow related code as far as needed to
+   complete a coherent improvement, without turning this into a repository-wide
+   rewrite.
+4. Re-read the complete resulting diff and affected design. Check for missed
+   callers, duplicated rules, obsolete structure and complexity merely moved
+   elsewhere. Finish the verification below before calling the pass complete.
+   Leave code unchanged where no worthwhile improvement is justified.
+
+Do the pass yourself when you hold the relevant context. If a dedicated worker
+would help, give it the full skill, requirements, owned scope, relevant commits
+and verification evidence. Use the same model and reasoning effort as the main
+agent when available, unless the user chose otherwise; do not treat cleanup as
+routine work for a cheaper worker. If that cannot be arranged, keep the full
+pass in the main agent. Give one agent ownership of cleanup edits and wait for
+completion before dependent review or landing. If context runs short, preserve
+the scope, decisions and remaining coverage for continuation rather than
+silently narrowing the pass.
+
 ## Simplicity and design
 
 - Prefer fewer concepts, fewer moving parts, and direct, concrete, idiomatic code.
   Correctness, robustness, and meaningful efficiency matter more than cosmetic
   simplicity or saving implementation effort.
-- Prefer designs that make code unnecessary. Actively look for entire branches,
+- Subtract before adding. Before building another helper, type, guard or option,
+  look for code the change makes unnecessary and remove it first where the
+  intermediate state remains correct. Actively look for entire branches,
   stored fields, conversions, parameters, and layers that can disappear rather
   than merely shortening their implementation. Judge the complete solution,
   including callers, supporting code, dependencies, configuration, and runtime
@@ -29,11 +67,14 @@ $ARGUMENTS
   implementation that adds a dependency and its integration code is not
   automatically simpler. Do not hand-roll substantial functionality merely to
   avoid a suitable dependency.
-- Question the design itself, not only its implementation. If this session's
-  solution added persisted state, versioning, caches, background work, protocol
-  fields or configuration that a simpler design meeting the same requirement
-  would not need, replace it with the simpler design. Ask first when that would
-  change behavior the user chose.
+- Reconsider the affected design from first principles. Ask what you would build
+  if the current requirements had been known from the start. Separate required
+  outcomes from assumptions inherited from the implementation. If persisted
+  state, versioning, caches, background work, protocol fields or configuration
+  are unnecessary in that design, remove them. Plan the coherent result, then
+  implement it in manageable steps and update affected callers, types, tests,
+  docs and examples. Ask first when this would change behavior the user chose;
+  an implementation redesign does not itself require a product decision.
 - Fix underlying design problems instead of adding hacks, local workarounds,
   monkey patches, hidden second implementations, or layers of patches. Rewrite
   awkward control flow, collapse layers, merge fragmented logic, remove redundant
@@ -106,6 +147,11 @@ $ARGUMENTS
 
 ## Robustness and errors
 
+- If two attempted fixes rely on the same assumption and fail the same check,
+  stop patching around it. State the shared assumption and test it with an
+  observation that distinguishes whether it is true. Compare where the failures
+  occur, not just their size. Use the evidence to fix the cause before another
+  patch. Do not weaken the required behavior or the check to make it pass.
 - Prefer types, schemas, explicit validation, and clear invariants that make
   invalid states impossible or obvious. Avoid fragile invariants, hidden coupling,
   untracked temporary behavior, and code that handles only the current narrow
@@ -126,13 +172,14 @@ $ARGUMENTS
 
 ## Delete obsolete structure
 
-This is a greenfield project. Unless explicitly required, remove stale
-compatibility code, migration shims, fallback adapters, parallel legacy
-implementations, redundant configuration, dead branches, and unnecessary
-indirection. Update affected callers instead of keeping compatibility glue or
-obsolete APIs. Required temporary compatibility should be minimal, local, and tied
-to a clear deletion condition. Deliberate recovery, supported platform
-implementations, and useful performance fast paths are not obsolete compatibility.
+Remove stale compatibility code, migration shims, fallback adapters, parallel
+legacy implementations, redundant configuration, dead branches, and unnecessary
+indirection when they serve no supported requirement. Establish that from the
+task, repository policy and actual callers; do not assume every project is
+greenfield. Update affected callers instead of keeping obsolete APIs. Required
+temporary compatibility should be minimal, local, and tied to a clear deletion
+condition. Deliberate recovery, supported platform implementations, and useful
+performance fast paths are not obsolete compatibility.
 
 Remove flexibility that serves no current purpose: unused parameters, mode flags
 that never vary, configuration objects for fixed decisions, and extension points for
@@ -173,8 +220,13 @@ builds, and tests. Use focused tests for changed behavior, test edits, or a name
 failure mode that review cannot resolve. Measure consequential performance
 tradeoffs when evidence is needed. Do not repeat checks after each patch or run
 a release gate merely to finish cleanup.
+
+Briefly report the scope examined, meaningful improvements and any remaining
+blocker. A complete inspection can legitimately produce no edits. Do not claim
+a full pass if any in-scope component remains unexamined.
 Report performed checks, reused results, or review-only verification in a single
-line: "checks: ". State any remaining verification gap.
+line: "checks: ". State any remaining verification gap. When another skill owns
+the final report, return this evidence to it instead of printing duplicate reports.
 
 Without jumping a line, briefly report improvement with one line: `diff: Total <counts> | Code <counts> | Tests <counts>`.
 Counts are `+/-net (+added/-deleted)`, with only net numbers bold. Count only your
