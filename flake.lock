@@ -582,14 +582,19 @@
         ]
       },
       "locked": {
-        "lastModified": 1796288488,
-        "narHash": "sha256-tDwDj9paTPUZ+UeBztTUrkoLWA7torjkm7zN9E6u8Gc=",
-        "path": "/home/mirsella/.t3/projects/sleev/nix",
-        "type": "path"
+        "dir": "nix",
+        "lastModified": 1796288536,
+        "narHash": "sha256-KQ7tNUECBpWTH9yJ8oRSNJR6iK5Yw/arwGVA8OneoYQ=",
+        "ref": "refs/heads/main",
+        "rev": "91da6275286fe456c0308d4e3d77c2976aafb606",
+        "revCount": 3,
+        "type": "git",
+        "url": "file:///home/mirsella/.t3/projects/sleev"
       },
       "original": {
-        "path": "/home/mirsella/.t3/projects/sleev/nix",
-        "type": "path"
+        "dir": "nix",
+        "type": "git",
+        "url": "file:///home/mirsella/.t3/projects/sleev"
       }
     },
     "sops-nix": {

@@ -996,8 +996,10 @@ write tools also require interactive approval from the MCP client.
 
 ### Workstation-local Sleev control service
 
-The local overlay imports `~/.t3/projects/sleev/nix` on `main` and `laptop`.
-Keep that path input and its lock entry local to each workstation.
+The local overlay imports the committed checkout at `~/.t3/projects/sleev` as a
+`git+file` input; uncommitted changes are ignored, so commit there before
+switching. The lock records the revision and is portable across `main` and
+`laptop`.
 Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
 without logging request bodies. With `systemd.user.startServices = false` (the
 workstation default), the switch does not start it; run
