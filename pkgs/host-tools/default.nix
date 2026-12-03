@@ -6,6 +6,7 @@
   runtimeShell,
   sqlite,
   git,
+  gtrash,
   dbus,
   pkg-config,
   chezmoi,
@@ -44,7 +45,7 @@ rustPlatform.buildRustPackage {
     util-linux
   ];
   postInstall = ''
-    wrapProgram "$out/bin/host-tools" --prefix PATH : "${lib.makeBinPath [ sqlite git ]}"
+    wrapProgram "$out/bin/host-tools" --prefix PATH : "${lib.makeBinPath [ sqlite git gtrash ]}"
     wrapProgram "$out/bin/peer-load" --prefix PATH : "${lib.makeBinPath [ coreutils openssh ]}"
   '';
   meta = {

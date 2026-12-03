@@ -288,7 +288,7 @@ impl Fingerprint {
     }
 }
 
-fn mount_path(field: &[u8]) -> Result<PathBuf> {
+pub(crate) fn mount_path(field: &[u8]) -> Result<PathBuf> {
     let mut path = Vec::new();
     let mut bytes = field.iter().copied();
     while let Some(byte) = bytes.next() {
@@ -1234,7 +1234,7 @@ pub(crate) fn check_sessions(
 
 /// Working directories and open files of every other process we can inspect.
 /// Our own descriptors, such as a scan's open directories, do not count.
-fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
+pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
     let own = std::process::id();
     let mut paths = Vec::new();
     for entry in fs::read_dir("/proc")? {

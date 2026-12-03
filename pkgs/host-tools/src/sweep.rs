@@ -15,6 +15,8 @@
 //! workspace that cannot go without losing work raises one notification when
 //! it first blocks, and a failed run one per distinct failure; reported.json in
 //! the state directory remembers what was said.
+mod maintenance;
+
 use crate::{
     attention, monitoring,
     salvage::{self, Place, Saved, Watched},
@@ -952,6 +954,16 @@ impl Sources {
     }
 }
 
+#[derive(clap::Args)]
+pub struct Prune {
+    /// Apply the retention policy without prompting.
+    #[arg(short, long)]
+    yes: bool,
+    /// Preview the retention policy without deleting anything.
+    #[arg(short = 'n', long, conflicts_with = "yes")]
+    dry_run: bool,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// List each workspace's estimated cleanup time or the reason it stays.
@@ -1009,6 +1021,18 @@ pub enum Command {
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
+    /// Prune XDG Trash entries deleted at least seven days ago.
+    Trash {
+        #[command(flatten)]
+        prune: Prune,
+    },
+    /// Prune stale Bun staging files and superseded Paru package archives.
+    Caches {
+        #[command(flatten)]
+        prune: Prune,
+    },
+    #[command(hide = true)]
+    Maintenance,
     /// Hold a workspace in place, or list current holds.
     ///
     /// PATH must exist and be a managed workspace or a file or directory inside
@@ -1554,6 +1578,9 @@ pub fn run(command: Option<Command>) -> Result<()> {
     match command.unwrap_or(Command::Status { json: false }) {
         Command::Status { json } => status(&home, json),
         Command::Clean { age, yes, dry_run } => clean(&home, age.as_deref(), yes, dry_run),
+        Command::Trash { prune } => maintenance::trash(&home, prune),
+        Command::Caches { prune } => maintenance::caches(&home, prune),
+        Command::Maintenance => maintenance::auto(&home),
         Command::Keep { path, duration } => keep(&home, path.as_deref(), duration.as_deref()),
         Command::Unkeep { path } => unkeep(&home, &path),
         Command::Wip => wip(&home),

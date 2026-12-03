@@ -67,3 +67,19 @@ leave T3's worktree cleanup rules unset.
   In-place file edits do not count as activity. Walk directories only for
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.
+
+## Desktop Trash and caches
+
+On Main and Laptop, `sweep-maintenance.timer` runs daily, separately from
+hourly workspace cleanup. Preview with `sweep trash --dry-run` and
+`sweep caches --dry-run`. Run either without flags to preview and confirm,
+or pass `--yes` for unattended cleanup.
+
+- `sweep trash` uses `gtrash` to prune entries trashed at least seven days
+  ago from the user's XDG Trash and mounted local drives. It uses
+  `.trashinfo` deletion dates; unpaired files stay in Trash.
+- `sweep caches` removes regular Bun `@t@/*.pile` staging files older than
+  seven days. It uses `pacsort` (from Arch's `pacman-contrib`) for package
+  archives at the top level of each Paru clone. It keeps the newest archive
+  per package and architecture and all archives less than seven days old.
+  Open and hard-linked files stay in place. Package builds defer Paru pruning.
