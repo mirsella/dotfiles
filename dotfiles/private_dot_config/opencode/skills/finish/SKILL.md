@@ -41,15 +41,27 @@ $ARGUMENTS
 
 4. **Repeat only when warranted.** Apply cleancode to each batch of fixes that
    adds or materially restructures code, including affected callers. If the
-   fixes changed behavior in a non-trivial way, have those changes reviewed
-   once more. Use the sol-loop round budget when it applies.
+   fixes changed behavior in a non-trivial way and the review budget allows,
+   have those changes reviewed once more. Follow the sol-loop round budget and
+   approval rules when it applies.
 
    Review material changes since the last round. Do not restart full cleanup
    over unchanged code or re-review cosmetic edits.
+
+   If a delegated review leaves a small, well-understood fix and no further
+   round is warranted or available, apply it, clean it up as needed, review the
+   final diff yourself, and run the affected checks. Say what you reviewed
+   yourself. Leave the work unlanded if required independent approval is missing
+   or correctness is still uncertain.
 5. **Verify the final state.** Run only the remaining checks needed after the
    preceding stages. Reuse earlier results that later edits did not invalidate.
    This does not postpone checks needed during cleanup or review to establish
    correctness or satisfy repository rules.
+
+   Before landing or handing back, check each item you plan to report under
+   **Left to do**. Complete the in-scope work you have the access and
+   authorization to do now. Apply the same cleanup, review and verification
+   rules to any resulting changes.
 
 ## Landing and settling
 
