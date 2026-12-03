@@ -74,7 +74,8 @@ tool_timeout_sec = {{ $server.toolTimeoutSec }}
 
 {{ range $name, $server := $mcp.direct }}
 [mcp_servers.{{ $name }}]
-command = {{ joinPath $.chezmoi.homeDir ".local/share/agent-mcp/bin" $name | toJson }}
+command = {{ joinPath $.chezmoi.homeDir ".local/bin/agent-mcp" | toJson }}
+args = {{ list $name | toJson }}
 {{ if hasKey $server "enabled" -}}
 enabled = {{ $server.enabled }}
 {{ end -}}
@@ -111,7 +112,7 @@ enabled = true
 enabled = true
 
 [plugins."computer-use@computer-use-mcp"]
-enabled = true
+enabled = {{ or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") }}
 
 [hooks.state]
 

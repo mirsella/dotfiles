@@ -949,10 +949,13 @@ both watchdog commands under `~/.local/bin`.
 ### Direct app MCPs
 
 `dotfiles/private_dot_config/agent-tools/mcp.json` lists the app MCPs used by
-OpenCode, Codex, Claude Code and laptop Hermes. Home Manager installs pinned
-stdio launchers: Fly, Slack and Notion run locally; Linear, PostHog, PlanetScale,
-Resend and Google Workspace connect directly to their vendor MCPs through
-`mcp-remote`.
+OpenCode, Codex, Claude Code, and Hermes on laptop and Predator. Home Manager
+installs one launcher, `~/.local/bin/agent-mcp <target>`, which starts the
+selected server over stdio. Fly, Slack and Notion run locally; Linear, PostHog,
+PlanetScale, Resend and Google Workspace connect directly to their vendor MCPs
+through `mcp-remote`. Predator's Hermes calls the same launcher from the Nix
+store. All clients use the `slack` server name.
+
 OpenCode discovers the tools in Code Mode. Gmail, Calendar, Docs, Drive,
 Sheets and Notion have separate `-personal` and `-voxride` servers. Chat,
 People, Slides and Tasks are configured but disabled for both Google accounts.

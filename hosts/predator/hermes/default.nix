@@ -6,6 +6,9 @@ let
   # downloads out of the shared "users" group.
   ownerGroup = "hermes-private";
   ownerHome = config.users.users.${owner}.home;
+  appMcp = import ../../../modules/agent-mcp-settings.nix { inherit lib; };
+  appMcpLauncher = config.home-manager.users.${owner}.home.file.".local/bin/agent-mcp".source;
+  appMcpServers = appMcp.hermesServers (toString appMcpLauncher);
   ownerRuntime = "/run/user/${toString config.users.users.${owner}.uid}";
   ownerEnvironment = {
     HOME = ownerHome;
@@ -510,42 +513,15 @@ in {
         auth.adopt_external_logins = false;
         skills.external_dirs = [ "${ownerHome}/.agents/skills" "${ownerHome}/.codex/skills" ];
         skills.disabled = [ "personal-accounts" ];
-        # T3 OAuth needs HTTPS when connecting from another host.
-        mcp_servers.t3-laptop = {
-          url = "https://prod-7211ed9b8a5dfa5b.t3coderelay.com/mcp";
-          auth = "oauth";
-        };
-        mcp_servers.t3-main = {
-          url = "https://prod-33cb189fd4cf6004.t3coderelay.com/mcp";
-          auth = "oauth";
-        };
-        # This is user-account access, independent of the Slack bot gateway.
-        # Client credentials come from SOPS; refreshable user tokens stay in
-        # Hermes's private, native MCP token cache.
-        mcp_servers.slack = {
-          url = "https://mcp.slack.com/mcp";
-          auth = "oauth";
-          oauth = {
-            client_id = "\${SLACK_MCP_CLIENT_ID}";
-            client_secret = "\${SLACK_MCP_CLIENT_SECRET}";
-            token_endpoint_auth_method = "client_secret_post";
-            redirect_host = "localhost";
-            redirect_port = 27890;
-            timeout = 600;
-            # All user scopes advertised by Slack's official MCP. These do
-            # not grant workspace-admin privileges or enable a bot identity.
-            scope = lib.concatStringsSep " " [
-              "canvases:read" "canvases:write"
-              "channels:history" "channels:read" "channels:write"
-              "chat:write" "emoji:read" "files:read" "files:write"
-              "groups:history" "groups:read" "groups:write"
-              "im:history" "im:read" "im:write" "lists:read" "lists:write"
-              "mpim:history" "mpim:read" "mpim:write"
-              "reactions:read" "reactions:write"
-              "search:read.files" "search:read.im" "search:read.mpim"
-              "search:read.private" "search:read.public" "search:read.users"
-              "users:read" "users:read.email"
-            ];
+        mcp_servers = appMcpServers // {
+          # T3 OAuth needs HTTPS when connecting from another host.
+          t3-laptop = {
+            url = "https://prod-7211ed9b8a5dfa5b.t3coderelay.com/mcp";
+            auth = "oauth";
+          };
+          t3-main = {
+            url = "https://prod-33cb189fd4cf6004.t3coderelay.com/mcp";
+            auth = "oauth";
           };
         };
       };

@@ -324,14 +324,21 @@ assert lib.assertMsg
         "plugins"
         "chunks"
       ]
-    &&
-      home.home.file.".local/bin/opencode-idle-watchdog".source
-      == "${flake.packages.x86_64-linux.idle-watchdog}/bin/opencode-idle-watchdog"
-    &&
-      home.home.file.".local/bin/t3-idle-watchdog".source
-      == "${flake.packages.x86_64-linux.idle-watchdog}/bin/t3-idle-watchdog"
+  ) (workstationHomes ++ [ server.home-manager.users.mirsella ]))
+  "Home Manager must install the compiled OpenCode extensions on all hosts";
+assert lib.assertMsg
+  (lib.all (
+    home:
+    home.home.file.".local/bin/opencode-idle-watchdog".source
+    == "${flake.packages.x86_64-linux.idle-watchdog}/bin/opencode-idle-watchdog"
+    && home.home.file.".local/bin/t3-idle-watchdog".source
+    == "${flake.packages.x86_64-linux.idle-watchdog}/bin/t3-idle-watchdog"
   ) workstationHomes)
-  "Home Manager must install the compiled OpenCode extensions and watchdogs on both operating systems";
+  "Home Manager must install the workstation watchdogs on both operating systems";
+assert lib.assertMsg (
+  lib.all (home: home.programs.claude-code.mcpServers ? computer_use) workstationHomes
+  && !(server.home-manager.users.mirsella.programs.claude-code.mcpServers ? computer_use)
+) "Desktop Computer Use must stay off Predator";
 assert lib.assertMsg
   (lib.all (
     home:

@@ -20,8 +20,8 @@
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
 {{- range $name, $server := $mcp.direct -}}
-  {{- $command := joinPath $.chezmoi.homeDir ".local/share/agent-mcp/bin" $name -}}
-  {{- $entry := dict "type" "local" "command" (list $command) -}}
+  {{- $command := joinPath $.chezmoi.homeDir ".local/bin/agent-mcp" -}}
+  {{- $entry := dict "type" "local" "command" (list $command $name) -}}
   {{- if hasKey $server "enabled" -}}
     {{- $_ := set $entry "disabled" (not $server.enabled) -}}
   {{- end -}}
@@ -48,12 +48,14 @@
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
 {{ end }}    "opencode-queue",
     "-opencode.browser",
-    "{{ $mcp.browser.package }}",
-    "@mirsella/context7-account-broker",
+    "-opencode.tool.image-generate",
+    "-opencode.tool.video-generate",
+{{ if $workstation }}    "{{ $mcp.browser.package }}",
+{{ end }}    "@mirsella/context7-account-broker"{{ if $workstation }},
     {
       "package": "{{ $mcp.computerUse.package }}",
       "options": { "enabled": true }
-    }
+    }{{ end }}
   ],
   "update": "disable",
   "formatter": {},

@@ -38,6 +38,10 @@ in
       // lib.mapAttrs' (name: _: lib.nameValuePair ".claude/skills/${name}" {
         source = config.lib.file.mkOutOfStoreSymlink "${config.xdg.configHome}/opencode/skills/${name}";
       }) skillDirs;
+    xdg.configFile = lib.genAttrs [ "opencode/plugins" "opencode/chunks" ] (path: {
+      source = "${pkgs.opencode-extensions}/share/${path}";
+      force = true;
+    });
     # These launchers/bootstrap are immutable; native application releases stay
     # writable and existing self-updated installs are never replaced.
     home.packages = [
