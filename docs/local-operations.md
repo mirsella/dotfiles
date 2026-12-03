@@ -38,6 +38,13 @@
 
 ## Manual system files
 
+- `LC_TIME=en_GB.UTF-8` sets British date formats and 24-hour time.
+  English-language Zen and Firefox use this time locale; Chromium and
+  Helium use `LANGUAGE=en_GB:en_US`.
+  On Arch, install [`locale.gen`](../dotfiles/etc/locale.gen) in `/etc`
+  and run `sudo locale-gen` before applying [`locale.conf`](../dotfiles/etc/locale.conf)
+  to `/etc/locale.conf` and Chezmoi's `~/.config/environment.d/10-locale.conf`.
+  Locale changes take effect after a fresh login.
 - On Arch, [`arch/maintenance/apply.py`](../arch/maintenance/apply.py)
   installs root-owned Nix GC/cache settings, Timeshift retention, storage
   timers, the SSH fail2ban jail, and the `/usr/local/bin/pass-cli` file-key

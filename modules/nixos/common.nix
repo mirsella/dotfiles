@@ -21,6 +21,13 @@
   networking.networkmanager.enable = true;
   time.timeZone = "Europe/Paris";
   i18n.defaultLocale = "en_US.UTF-8";
+  # Chezmoi's user locale settings use French for several categories.
+  i18n.extraLocales = [ "fr_FR.UTF-8/UTF-8" ];
+  i18n.extraLocaleSettings = {
+    LC_TIME = "en_GB.UTF-8";
+    # Chromium uses LANGUAGE for its default date and time formatting.
+    LANGUAGE = "en_GB:en_US";
+  };
 
   # Nix owns accounts: passwd changes revert on rebuild, and the password below comes from
   # pass-cli ("mirsella@predator").
