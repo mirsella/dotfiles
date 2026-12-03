@@ -3,12 +3,37 @@
 {{- if not (kindIs "map" $settings) -}}
   {{- fail "Claude Code settings must be a JSON object" -}}
 {{- end -}}
+{{- $original := deepCopy $settings -}}
 {{- $attribution := index $settings "attribution" -}}
-{{- if or (deepEqual $attribution false) (and (kindIs "map" $attribution) (deepEqual (index $attribution "commit") "")) -}}
-  {{- .chezmoi.stdin -}}
-{{- else -}}
+{{- if not (deepEqual $attribution false) -}}
   {{- if eq $attribution nil -}}
     {{- $_ := set $settings "attribution" (dict) -}}
   {{- end -}}
-  {{ $settings | setValueAtPath "attribution.commit" "" | toPrettyJson }}
+  {{- $settings = setValueAtPath "attribution.commit" "" $settings -}}
+{{- end -}}
+{{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
+{{- $proxyDir := joinPath $dataHome "sleev/https-proxy" -}}
+{{- $ca := joinPath $proxyDir "ca.pem" -}}
+{{- $shellPrefix := joinPath $proxyDir "claude-code-shell-prefix.sh" -}}
+{{- if and (stat $ca) (stat $shellPrefix) -}}
+  {{- $env := index $settings "env" -}}
+  {{- if eq $env nil -}}
+    {{- $env = dict -}}
+  {{- end -}}
+  {{- if not (kindIs "map" $env) -}}
+    {{- fail "Claude Code settings.env must be a JSON object" -}}
+  {{- end -}}
+  {{- $proxyEnv := dict
+    "HTTPS_PROXY" "http://claude-code:x@127.0.0.1:17321"
+    "NODE_EXTRA_CA_CERTS" $ca
+    "CLAUDE_CODE_SHELL_PREFIX" $shellPrefix
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK" "1"
+  -}}
+  {{- $_ := set $settings "env" (mergeOverwrite $env $proxyEnv) -}}
+  {{- $_ := set $settings "idleCompaction" false -}}
+{{- end -}}
+{{- if deepEqual $settings $original -}}
+  {{- .chezmoi.stdin -}}
+{{- else -}}
+  {{ $settings | toPrettyJson }}
 {{ end -}}

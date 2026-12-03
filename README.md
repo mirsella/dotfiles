@@ -249,6 +249,14 @@ and the desktop's updater own subsequent releases.
 Claude Code also auto-updates in the background, and T3's Claude provider runs
 `claude update` itself.
 
+Chezmoi configures Codex's built-in OpenAI provider to use the local Sleev
+gateway. For standalone Claude Code, it merges
+[Sleev's HTTPS proxy settings](https://sleev.ai/docs/harness-setup/claude-code)
+into `~/.claude/settings.json` once the gateway creates its CA and shell
+prefix. If you already ran Chezmoi before starting the gateway, rerun
+`chezmoi apply --parent-dirs ~/.claude/settings.json` after it starts.
+Restart any running Claude Code sessions to pick up the settings.
+
 Nix supplies the `t3code`/`t3code-nightly` launchers and desktop menu entry. On
 NixOS the launcher uses `appimage-run`; Arch runs the AppImage directly. A service
 drop-in puts `~/.local/bin` first in T3's PATH while preserving existing shell
@@ -845,12 +853,11 @@ Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins`, native MCP/permission/provider shapes, and Sleev provider
 headers beside `settings.baseURL` for `openai` and `opencode-go`. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
-OpenCode's official `claude-agent` provider uses the Claude Code login, so it
-follows the Claude Code Sleev proxy. Run `sleev harness claude-code enable` and
-connect `claude-agent` in OpenCode on each machine. Sleev's v2 setup omits
-`compaction.prune`;
-automatic compaction keeps its normal default. Terminal plugins use absolute
-file URLs because native CLI plugin paths resolve from the working directory.
+OpenCode's `claude-agent` provider uses the Claude Code login and its own
+`settings.baseURL` for Sleev. Connect `claude-agent` in OpenCode on each
+machine. Sleev's v2 setup leaves automatic compaction at its default.
+Terminal plugins use absolute file URLs because native CLI plugin paths resolve
+from the working directory.
 Runtime TUI preference changes write to `cli.json`; save them in its chezmoi
 source too. Native keybindings apply apart from Ctrl-Alt-W for workspaces:
 Ctrl-O opens recent sessions/projects, Ctrl-Alt-U/D scroll half a page, and
