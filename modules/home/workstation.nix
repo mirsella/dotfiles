@@ -1,5 +1,6 @@
 {
   config,
+  inputs,
   isNixOS,
   lib,
   pkgs,
@@ -7,6 +8,7 @@
 }:
 {
   imports = [
+    inputs.sleev-offline.homeManagerModules.default
     ./arch-package-cache.nix
     ./electron-theme.nix
     ./nasa-wallpaper.nix
@@ -20,6 +22,12 @@
     ./hex.nix
     ./kache-observations.nix
   ];
+
+  services.sleev-offline = {
+    enable = true;
+    # Control requests can contain credentials.
+    logPath = "";
+  };
 
   programs.git.settings.commit.gpgsign = true;
   home.packages = [

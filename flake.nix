@@ -53,6 +53,11 @@
     };
     # The nightly build overrides this with metadata for its unlocked release.
     hermes-release-stamp.follows = "hermes-agent";
+    # Workstation-local input; the portable flake does not require this checkout.
+    sleev-offline = {
+      url = "path:/home/mirsella/.t3/projects/sleev/nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =

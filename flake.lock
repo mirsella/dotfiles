@@ -529,6 +529,7 @@
         "nixpkgs": "nixpkgs_3",
         "plasma-manager": "plasma-manager",
         "rust-overlay": "rust-overlay_2",
+        "sleev-offline": "sleev-offline",
         "sops-nix": "sops-nix"
       }
     },
@@ -572,6 +573,23 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "type": "github"
+      }
+    },
+    "sleev-offline": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796288488,
+        "narHash": "sha256-tDwDj9paTPUZ+UeBztTUrkoLWA7torjkm7zN9E6u8Gc=",
+        "path": "/home/mirsella/.t3/projects/sleev/nix",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/mirsella/.t3/projects/sleev/nix",
+        "type": "path"
       }
     },
     "sops-nix": {

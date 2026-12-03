@@ -994,6 +994,24 @@ include screening requests and responses for prompt injection. The launchers
 do not configure Model Armor or a separate screening service. Some Workspace
 write tools also require interactive approval from the MCP client.
 
+### Workstation-local Sleev control service
+
+The local overlay imports `~/.t3/projects/sleev/nix` on `main` and `laptop`.
+Keep that path input and its lock entry local to each workstation.
+Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
+without logging request bodies. With `systemd.user.startServices = false` (the
+workstation default), the switch does not start it; run
+`systemctl --user restart sleev-offline-control` once after switching.
+
+The installer-owned `sleeve-gateway.service` must already exist. Its Home
+Manager drop-in takes effect on the next gateway start. The wrapper reads
+the installer's `ExecStart` and derives a private gateway config with the
+local control URL, leaving the original config intact.
+
+Check `systemctl --user status sleev-offline-control` and
+`curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See `nix/README.md`
+in the local Sleev checkout for configuration and rollback.
+
 ## Agent prompts
 
 OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.md`,
