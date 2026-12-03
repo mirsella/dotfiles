@@ -78,7 +78,9 @@
       "name": "Local",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://127.0.0.1:8080/v1"
+        "baseURL": "http://127.0.0.1:8080/v1",
+        // Polaris can queue a request before prefill and response headers.
+        "headerTimeout": false
       },
       "models": {
         "inkling-2-mini-uncensored": {
