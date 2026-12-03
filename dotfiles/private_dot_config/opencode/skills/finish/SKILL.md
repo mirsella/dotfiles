@@ -1,13 +1,12 @@
 ---
 name: finish
-description: Only on explicit request to finish the session; handle follow-ups, run a full cleancode pass, review, fix, and land. Accepts optional settle.
+description: Finish the session in one turn. Do follow-ups, run a full cleancode pass, review and fix, then land. Use only on explicit request. Accepts optional settle.
 ---
 
-Bring this session's work to a finished state through sequential stages. This
-replaces manually invoking recommendations, cleancode, reviews and land. Each
-skill owns its procedure; finish owns the order and completion of the stages.
-Read each skill in full when its stage begins, rather than loading all of them
-up front or substituting a summary of their instructions.
+Bring this session's work to a finished state in one turn. This replaces
+running the recommendations, cleancode and reviews skills one after another and
+answering "do all" between them. Read and follow each skill in full when its
+stage begins.
 
 Give cleancode the same scope, attention and completion criteria as a standalone
 invocation. Keep the final report short, not the work. Finish each stage before
@@ -40,34 +39,32 @@ $ARGUMENTS
    diff and verification results; let it inspect the code rather than relying on
    the cleanup summary. Keep the reviewed code stable while review runs.
 
-   Within that review loop, apply cleancode to each batch of fixes that adds or
-   materially restructures code, including affected callers, before the next
-   reviewer round. This also applies inside sol-loop, so its final approval
-   covers the cleanup of its fixes. Review material changes since the last round;
-   do not restart full cleanup over unchanged code or re-review cosmetic edits.
-   Use the reviews skill's existing round budget, including sol-loop when
-   applicable; without a specified budget, allow one follow-up review. If it ends
-   with an unresolved defect or material unreviewed changes, report the blocker
-   and leave the work unlanded. A round limit is not approval.
-4. **Verify the final state.** Run only the remaining checks needed after the
+4. **Repeat only when warranted.** Apply cleancode to each batch of fixes that
+   adds or materially restructures code, including affected callers. If the
+   fixes changed behavior in a non-trivial way, have those changes reviewed
+   once more. Use the sol-loop round budget when it applies.
+
+   Review material changes since the last round. Do not restart full cleanup
+   over unchanged code or re-review cosmetic edits.
+5. **Verify the final state.** Run only the remaining checks needed after the
    preceding stages. Reuse earlier results that later edits did not invalidate.
    This does not postpone checks needed during cleanup or review to establish
    correctness or satisfy repository rules.
 
 ## Landing and settling
 
-After cleanup, review and required verification are complete, read and follow the
-land skill. Optional follow-ups do not block landing. Incomplete cleanup,
-unresolved correctness findings and required checks that failed or could not run
-do block it; report these under Left to do instead of landing unfinished work.
+After the steps, follow the land skill even if optional follow-ups are left.
+If cleanup is incomplete, a correctness finding remains unresolved, or a
+required check failed or could not run, leave the work unlanded and report the
+blocker under **Left to do**.
 
 If committing or rebasing requires material edits, cover the affected changes
-with cleanup, review and necessary checks before merging or pushing, within the
-same review budget. Reuse existing evidence only where those changes and the new
-base leave it valid.
+with cleanup, review and necessary checks before merging or pushing. Reuse
+existing evidence only where those changes and the new base leave it valid.
 
-With `settle`, then settle the thread only if every included project landed and
-nothing important is left to do; otherwise do not settle, and say what is left.
+With `settle`, settle the thread only after every included project has landed
+and there is nothing to report under **Left to do**, including optional
+recommendations.
 Settle as the very last action, following the land skill's settling rules: no
 delegate, subagent or background command may still be running or due to send a
 completion notice.
