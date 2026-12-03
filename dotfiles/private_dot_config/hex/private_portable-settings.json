@@ -67,11 +67,11 @@
         },
         {
           "matched_phrase": "voxtrite",
-          "output": "VoxRide"
+          "output": "voxride"
         },
         {
           "matched_phrase": "voxrite",
-          "output": "VoxRide"
+          "output": "voxride"
         },
         {
           "matched_phrase": "Post-Hug",
@@ -266,7 +266,7 @@
         "voxrite",
         "voxtrite"
       ],
-      "term": "VoxRide"
+      "term": "voxride"
     },
     {
       "sounds_like": [
