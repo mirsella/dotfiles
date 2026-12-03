@@ -223,7 +223,7 @@ impl Rig {
         let fans = inventory.join("fans");
         let cpu = inventory.join("cpu");
         let gpu = inventory.join("gpu");
-        for (directory, name) in [(&fans, "nct6798"), (&cpu, "zenpower"), (&gpu, "amdgpu")] {
+        for (directory, name) in [(&fans, "nct6798"), (&cpu, "k10temp"), (&gpu, "amdgpu")] {
             fs::create_dir(directory).unwrap();
             put(directory.join("name"), name);
         }
@@ -235,7 +235,7 @@ impl Rig {
                 put(fans.join(format!("pwm{channel}_{suffix}")), value);
             }
         }
-        put(cpu.join("temp1_label"), "Tdie");
+        put(cpu.join("temp1_label"), "Tctl");
         put(cpu.join("temp1_input"), "55000");
         put(gpu.join("temp1_label"), "edge");
         put(gpu.join("temp1_input"), "45000");

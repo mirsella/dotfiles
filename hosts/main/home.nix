@@ -19,7 +19,7 @@
       height = 1080;
     };
     cpuTemperature = {
-      sensor = "lmsensors/zenpower-pci-00c3/temp1";
+      sensor = "cpu/all/maximumTemperature";
       label = "CPU die temperature";
     };
     rootDisk = "18dc205e-4518-49a0-b693-290f81634fef";

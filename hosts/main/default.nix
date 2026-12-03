@@ -13,8 +13,8 @@
   };
   boot.tmp.tmpfsSize = "32G";
 
-  # NCT6798 fan controller and the AMD SMBus used by the RAM lighting.
-  boot.kernelModules = [ "nct6775" "i2c-piix4" ];
+  # CPU temperature, NCT6798 fan controller, and the SMBus used by RAM lighting.
+  boot.kernelModules = [ "k10temp" "nct6775" "i2c-piix4" ];
   systemd.units."fancontrol.service" = {
     text = lib.replaceStrings
       [

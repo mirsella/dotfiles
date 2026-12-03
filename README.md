@@ -1334,10 +1334,10 @@ after `multi-user.target`, while the fan service starts before that target.
 Adding the dependency creates a boot ordering cycle. The Rust daemon reads and
 subscribes to power profiles over D-Bus, retrying startup if the provider is not ready.
 
-`hosts/main/default.nix` installs the shared unit and loads `nct6775` on NixOS.
-Arch's `lm_sensors.service` loads the module from `/etc/conf.d/lm_sensors`;
-keep that package for driver loading and diagnostics. Build `host-tools` with
-the command above, then install on Arch:
+`hosts/main/default.nix` installs the shared unit and loads `k10temp` for CPU
+temperature and `nct6775` for fan control on NixOS. On Arch, list both modules
+in `HWMON_MODULES` in `/etc/conf.d/lm_sensors` and keep `lm_sensors.service`
+enabled. Build `host-tools` with the command above, then install on Arch:
 
 ```sh
 sudo install -m 0755 pkgs/host-tools/target/release/host-tools /usr/local/libexec/host-tools

@@ -52,6 +52,29 @@
 - `rpi` runs Debian outside this flake. Its manual
   `/etc/fail2ban/jail.d/sshd.local` uses the workstation settings.
 
+### Main's Fortnite boot on Arch
+
+The firmware entry `Arch Linux (CachyOS EAC)` (`0000`) starts the
+CachyOS-signed loader at `/boot/EFI/cachyos-eac/systemd-bootx64.efi`.
+Run `sudo eac-status` to check the boot files, then select both the loader
+and the kernel for a one-time boot:
+
+```sh
+sudo bootctl set-oneshot cachyos-eac.conf && sudo efibootmgr --bootnext 0000
+```
+
+Run `sudo eac-status` again after restarting. Look for `All checks passed`
+to confirm the running boot meets EAC requirements. The normal Arch boot
+remains the default.
+
+Arch updates do not refresh this loader or `linux-cachyos-eac`. Use verified
+packages from CachyOS to update the EAC kernel and replace the EFI binary at
+its separate path. Keep both files out of `sbctl`'s signing list, and keep
+`cachyos-eac-signing-key` installed so its mkinitcpio hook prevents `sbctl`
+from adding a second signature to the EAC kernel. Do not install
+`systemd-boot-cachyos-signed` on this Arch host: `bootctl update` would copy
+its signed binary over the normal and fallback loaders.
+
 ## Nextcloud
 
 On `main` and `laptop`, use the configured `nextcloud:` rclone remote. Home
