@@ -37,11 +37,11 @@ pub(crate) struct Scan {
     /// The newest change, and where; the workspace itself counts.
     pub(crate) newest: SystemTime,
     pub(crate) newest_path: PathBuf,
-    /// Directories holding a `.git` of their own: nested checkouts.
-    pub(crate) checkouts: Vec<PathBuf>,
-    /// Disposable bare repositories that may own linked worktrees.
-    pub(crate) scratch_bare: Vec<PathBuf>,
-    /// Other filesystems and bare repositories.
+    /// Nested checkouts and whether to save their uncommitted changes.
+    pub(crate) checkouts: Vec<(PathBuf, bool)>,
+    /// Bare repositories to verify and save.
+    pub(crate) bare: Vec<PathBuf>,
+    /// Other filesystems and malformed Git entries.
     pub(crate) problems: Vec<String>,
     /// What another user's permissions hide, such as a container's data.
     pub(crate) unreadable: Vec<PathBuf>,
@@ -53,8 +53,8 @@ pub(crate) struct Scan {
 struct Found {
     size: u64,
     newest: Option<(SystemTime, PathBuf)>,
-    checkouts: Vec<PathBuf>,
-    scratch_bare: Vec<PathBuf>,
+    checkouts: Vec<(PathBuf, bool)>,
+    bare: Vec<PathBuf>,
     problems: Vec<String>,
     unreadable: Vec<PathBuf>,
     vanished: bool,
@@ -78,7 +78,7 @@ impl Found {
             self.saw(time, || path);
         }
         self.checkouts.extend(other.checkouts);
-        self.scratch_bare.extend(other.scratch_bare);
+        self.bare.extend(other.bare);
         self.problems.extend(other.problems);
         self.unreadable.extend(other.unreadable);
         self.vanished |= other.vanished;
@@ -88,8 +88,8 @@ impl Found {
     }
 }
 
-/// Package-manager caches: the Git repositories they hold are downloads that
-/// the next build fetches again, not work.
+/// Package cache directories have disposable working files. Their Git refs
+/// can still be the only copy of a commit and need the usual recovery checks.
 const CACHES: &[&[u8]] = &[
     b".build",
     b"node_modules",
@@ -110,11 +110,16 @@ fn cache_tag(path: &Path) -> bool {
         && head == SIGNATURE
 }
 
-/// A directory waiting to be read, and whether to skip Git discovery there.
-type Job = (PathBuf, bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitScan {
+    Save,
+    Cache,
+    Ignore,
+}
+
+type Job = (PathBuf, GitScan);
 
 struct Walk<'a> {
-    root: &'a Path,
     device: u64,
     own_git: Option<&'a Path>,
     stop_at: Option<SystemTime>,
@@ -162,11 +167,11 @@ impl Walk<'_> {
     fn work(&self) -> Found {
         let mut found = Found::default();
         let mut stack = Vec::new();
-        while let Some((directory, skip_git)) = stack.pop().or_else(|| self.take()) {
+        while let Some((directory, git)) = stack.pop().or_else(|| self.take()) {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let children = self.read(&directory, skip_git, &mut found);
+            let children = self.read(&directory, git, &mut found);
             self.pending.fetch_add(children.len(), Ordering::AcqRel);
             stack.extend(children);
             if found.error.is_some()
@@ -211,7 +216,7 @@ impl Walk<'_> {
     }
 
     /// Read one directory; returns its subdirectories to walk.
-    fn read(&self, directory: &Path, skip_git: bool, found: &mut Found) -> Vec<Job> {
+    fn read(&self, directory: &Path, git: GitScan, found: &mut Found) -> Vec<Job> {
         let mut subdirectories = Vec::new();
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
@@ -231,6 +236,8 @@ impl Walk<'_> {
         };
         // A directory holding HEAD, objects and refs is a bare repository.
         let mut bare = [false; 3];
+        let mut checkout = false;
+        let mut registrations = None;
         let mut tagged = false;
         for entry in entries {
             let entry = match entry {
@@ -247,18 +254,21 @@ impl Walk<'_> {
                 found.vanished = true;
                 continue;
             };
-            if kind.is_symlink() {
-                continue;
-            }
             let name = entry.file_name();
-            if !skip_git {
+            if git != GitScan::Ignore {
                 match name.to_str() {
-                    Some("HEAD") if kind.is_file() => bare[0] = true,
-                    Some("objects") if kind.is_dir() => bare[1] = true,
-                    Some("refs") if kind.is_dir() => bare[2] = true,
+                    Some("HEAD") if kind.is_file() || kind.is_symlink() => bare[0] = true,
+                    Some("objects") if kind.is_dir() || kind.is_symlink() => bare[1] = true,
+                    Some("refs") if kind.is_dir() || kind.is_symlink() => bare[2] = true,
                     Some("CACHEDIR.TAG") if kind.is_file() => tagged = cache_tag(&entry.path()),
+                    Some(".git") if kind.is_symlink() => found
+                        .problems
+                        .push(format!("{} is a symlink", entry.path().display())),
                     _ => {}
                 }
+            }
+            if kind.is_symlink() {
+                continue;
             }
             let is_git = name == OsStr::new(".git");
             if is_git {
@@ -269,8 +279,8 @@ impl Walk<'_> {
                             .problems
                             .push("its .git is not a linked worktree's".into());
                     }
-                } else if !skip_git {
-                    found.checkouts.push(directory.to_owned());
+                } else {
+                    checkout = true;
                 }
             }
             // Without sizes, a file's own time is not needed: the directory's
@@ -304,44 +314,51 @@ impl Walk<'_> {
             }
             found.size += info.blocks() * 512;
             if let Ok(time) = info.modified() {
-                found.saw(time, || entry.path());
+                if git != GitScan::Ignore && kind.is_dir() && name == "worktrees" {
+                    registrations = Some((time, entry.path()));
+                } else {
+                    found.saw(time, || entry.path());
+                }
             }
             if kind.is_dir() {
                 if is_git && !self.sizes {
                     self.note_repository(&entry.path(), found);
                 } else {
                     let path = entry.path();
-                    let cache = CACHES.contains(&name.as_encoded_bytes());
-                    let skip = skip_git || is_git || (cache && !self.in_scratch(&path));
-                    subdirectories.push((path, skip));
+                    let child_git = if is_git || git == GitScan::Ignore {
+                        GitScan::Ignore
+                    } else if CACHES.contains(&name.as_encoded_bytes()) {
+                        GitScan::Cache
+                    } else {
+                        git
+                    };
+                    subdirectories.push((path, child_git));
                 }
             }
         }
-        if tagged && !self.in_scratch(directory) {
-            for (_, skip) in &mut subdirectories {
-                *skip = true;
+        if tagged {
+            for (_, git) in &mut subdirectories {
+                if *git != GitScan::Ignore {
+                    *git = GitScan::Cache;
+                }
             }
         }
-        if bare == [true; 3] && directory != self.root {
-            if self.in_scratch(directory) {
-                // Mirrors are disposable; their outside worktrees are not.
-                if !matches!(directory.join("worktrees").try_exists(), Ok(false)) {
-                    found.scratch_bare.push(directory.to_owned());
-                }
-            } else {
-                found
-                    .problems
-                    .push(format!("{} is a bare Git repository", directory.display()));
-            }
+        if checkout && git != GitScan::Ignore {
+            let root_scratch = self
+                .own_git
+                .and_then(Path::parent)
+                .is_some_and(|root| directory.starts_with(root.join(".scratch")));
+            let save_changes = git == GitScan::Save && !tagged && !root_scratch;
+            found.checkouts.push((directory.to_owned(), save_changes));
+        }
+        if bare == [true; 3] {
+            found.bare.push(directory.to_owned());
+            // Removing a Git registration is not new activity in its owner.
+            // The entries inside still count, including newly added worktrees.
+        } else if let Some((time, path)) = registrations {
+            found.saw(time, || path);
         }
         subdirectories
-    }
-
-    fn in_scratch(&self, path: &Path) -> bool {
-        self.own_git.is_some()
-            && path
-                .strip_prefix(self.root)
-                .is_ok_and(|relative| relative.starts_with(".scratch"))
     }
 }
 
@@ -385,12 +402,11 @@ pub(crate) fn scan(
     let _active = Active::enter();
     let info = root.symlink_metadata()?;
     let walk = Walk {
-        root,
         device,
         own_git,
         stop_at,
         sizes,
-        shared: Mutex::new(vec![(root.to_owned(), false)]),
+        shared: Mutex::new(vec![(root.to_owned(), GitScan::Save)]),
         ready: Condvar::new(),
         idle: AtomicUsize::new(0),
         pending: AtomicUsize::new(1),
@@ -411,7 +427,7 @@ pub(crate) fn scan(
     }
     let (newest, newest_path) = found.newest.expect("the root was recorded");
     found.checkouts.sort();
-    found.scratch_bare.sort();
+    found.bare.sort();
     found.problems.sort();
     Ok(Scan {
         own_git: own_git.map(Path::to_owned),
@@ -419,7 +435,7 @@ pub(crate) fn scan(
         newest,
         newest_path,
         checkouts: found.checkouts,
-        scratch_bare: found.scratch_bare,
+        bare: found.bare,
         problems: found.problems,
         unreadable: found.unreadable,
         vanished: found.vanished,
@@ -569,7 +585,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("workspace");
         let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
-        // Package caches hold Git repositories that builds fetch again.
+        // Discover Git repositories even where working files are disposable.
         let caches = [
             "node_modules/dep/.git",
             ".build/repositories/swift/objects",
@@ -655,9 +671,22 @@ mod tests {
         let size = full.size.expect("sizes were asked for");
         assert!(size >= 64 * 1024 && size < 1 << 20, "{size}");
         assert_eq!(full.newest_path, file);
-        assert_eq!(full.checkouts, vec![root.join("clone")]);
-        assert_eq!(full.problems.len(), 1, "{:?}", full.problems);
-        assert!(full.problems[0].contains("bare Git repository"));
+        assert_eq!(
+            full.checkouts,
+            vec![
+                (root.join("clone"), true),
+                (root.join("node_modules/dep"), false)
+            ]
+        );
+        assert_eq!(
+            full.bare,
+            vec![
+                root.join(".build/repositories/swift"),
+                root.join("bare"),
+                root.join("home/git/db/dep"),
+            ]
+        );
+        assert!(full.problems.is_empty(), "{:?}", full.problems);
         assert!(!full.vanished);
 
         // Without sizes only directories, and a nested repository's HEAD, count.
@@ -665,6 +694,7 @@ mod tests {
         assert_eq!(names.size, None);
         assert_eq!(names.newest_path, directory);
         assert_eq!(names.checkouts, full.checkouts);
+        assert_eq!(names.bare, full.bare);
         assert_eq!(names.problems, full.problems);
         age(&root.join("clone/.git/HEAD"), old + Duration::from_secs(90))?;
         let names = scan(&root, device, Some(&own), None, false)?;
@@ -704,12 +734,17 @@ mod tests {
         let sized = complete(&root, device, None, true)?;
         assert!(!Arc::ptr_eq(&names, &sized));
         assert!(Arc::ptr_eq(&sized, &complete(&root, device, None, false)?));
-        assert_eq!(sized.checkouts, vec![root.join(".scratch/clone")]);
-        assert_eq!(sized.problems.len(), 1, "{:?}", sized.problems);
+        assert_eq!(sized.checkouts, vec![(root.join(".scratch/clone"), true)]);
+        assert_eq!(sized.bare, vec![bare]);
+        assert!(sized.problems.is_empty(), "{:?}", sized.problems);
         // A worktree scan cannot reuse plain-folder Git discovery.
         let with_worktree = complete(&root, device, Some(&root.join(".git")), false)?;
-        assert_eq!(with_worktree.checkouts, sized.checkouts);
-        assert!(with_worktree.problems.is_empty());
+        assert!(!Arc::ptr_eq(&with_worktree, &sized));
+        assert_eq!(
+            with_worktree.checkouts,
+            vec![(root.join(".scratch/clone"), false)]
+        );
+        assert_eq!(with_worktree.bare, sized.bare);
         drop(guard);
         assert!(remembered(&root).is_none());
         Ok(())

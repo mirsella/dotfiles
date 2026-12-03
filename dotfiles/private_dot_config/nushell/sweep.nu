@@ -27,5 +27,7 @@ def --wrapped sweep [...args] {
   | from json
   | update size {|row| $row.size | if $in == null { null } else { into filesize } }
   | update due {|row| $row.due | if $in == null { null } else { into datetime } }
-  | select state due size kind branch path reason
+  | upsert eligible_at {|row| $row.eligible_at? | if $in == null { null } else { into datetime } }
+  | upsert retention_days {|row| $row.retention_days? }
+  | select state due eligible_at retention_days size kind branch path reason
 }

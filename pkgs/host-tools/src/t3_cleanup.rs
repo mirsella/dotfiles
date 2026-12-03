@@ -8,7 +8,7 @@
 use crate::{
     t3_settings::Session,
     util,
-    worktree_prune::{self, Fingerprint, keep, keep_unless},
+    worktree_prune::{Kind, keep, keep_unless},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -243,7 +243,8 @@ impl State {
     /// projectless scratch without a thread, or a workspace whose thread T3 no
     /// longer lists. No thread says whether that work settled, so only the
     /// files' age counts, over the longer orphan retention.
-    pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, scratch: bool) -> Result<bool> {
+    pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<bool> {
+        let scratch = matches!(kind, Kind::TaskScratch | Kind::T3Scratch);
         let overlaps =
             |path: &Path| path.starts_with(folder) || (scratch && folder.starts_with(path));
         keep_unless!(self.cataloged, "T3 has no state database to check");
@@ -251,11 +252,7 @@ impl State {
             !self.projects.iter().any(|path| overlaps(path)),
             "overlaps a registered T3 project"
         );
-        if let Some((id, _)) = self
-            .sessions
-            .iter()
-            .find(|(_, path)| path.starts_with(folder))
-        {
+        if let Some((id, _)) = self.sessions.iter().find(|(_, path)| overlaps(path)) {
             return Err(keep(format!("T3 provider session {id} uses it")));
         }
         let bindings: Vec<_> = self
@@ -294,7 +291,8 @@ impl State {
             owners.push((id.as_str(), thread));
         }
         check_threads(threads, &owners, cutoff)?;
-        if scratch {
+        // A task scratch owner may have a branch; Git salvage handles it.
+        if kind == Kind::T3Scratch {
             for (id, thread) in owners {
                 keep_unless!(
                     field(thread, "branch")?.is_null(),
@@ -454,30 +452,6 @@ fn check_idle_thread(
 }
 
 impl State {
-    /// A projectless scratch folder goes once every T3 thread using it
-    /// settled before the cutoff and nothing touched it since; an orphaned
-    /// one once nothing touched it since `orphan` either.
-    pub fn check_scratch(
-        &self,
-        folder: &Path,
-        device: u64,
-        cutoff: SystemTime,
-        orphan: SystemTime,
-    ) -> Result<Fingerprint> {
-        // Most folders are recent; skip scanning them.
-        keep_unless!(
-            folder.symlink_metadata()?.modified()? < cutoff,
-            "changed recently"
-        );
-        let orphaned = self.check(folder, cutoff.into(), true)?;
-        let cutoff = if orphaned { orphan.min(cutoff) } else { cutoff };
-        let mut checked = worktree_prune::inspect_tree(folder, device, cutoff, false)?;
-        checked.orphan = orphaned;
-        Ok(checked)
-    }
-}
-
-impl State {
     /// Newest activity of every thread binding, for estimating when a
     /// workspace becomes idle. Unparseable timestamps are skipped.
     pub fn activity(&self) -> Vec<(PathBuf, SystemTime)> {
@@ -576,7 +550,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worktree_prune::Keep;
+    use crate::worktree_prune::Kept;
     use serde_json::json;
     use std::os::unix::fs::symlink;
 
@@ -622,7 +596,7 @@ mod tests {
     fn kept<T>(result: Result<T>) -> bool {
         match result {
             Ok(_) => false,
-            Err(error) if error.downcast_ref::<Keep>().is_some() => true,
+            Err(error) if error.downcast_ref::<Kept>().is_some() => true,
             Err(error) => panic!("unexpected failure: {error:#}"),
         }
     }
@@ -674,14 +648,14 @@ mod tests {
         });
         let catalog = vec![bound("a", &folder), bound("b", &folder)];
         let state = State::new(base.path(), Some(catalog.clone()), Some(live.clone()))?;
-        assert!(!kept(state.check(&folder, cutoff(), true)));
+        assert!(!kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         let mut scheduled = catalog.clone();
         scheduled.push(CatalogEntry::Schedule { id: "b".into() });
         let state = State::new(base.path(), Some(scheduled), Some(live.clone()))?;
-        assert!(kept(state.check(&folder, cutoff(), true)));
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         live["archivedThreads"][0]["settledAt"] = Value::Null;
         let state = State::new(base.path(), Some(catalog), Some(live))?;
-        assert!(kept(state.check(&folder, cutoff(), true)));
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         Ok(())
     }
 
@@ -701,16 +675,19 @@ mod tests {
             Some(catalog.clone()),
             Some(shell(vec![a.clone(), b.clone()])),
         )?;
-        assert!(!state.check(&folder, cutoff(), false)?);
+        assert!(!state.check(&folder, cutoff(), Kind::T3Worktree)?);
+        assert!(!state.check(&folder, cutoff(), Kind::TaskScratch)?);
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         a["settledAt"] = Value::Null;
         b["status"] = json!("running");
         let state = State::new(base.path(), Some(catalog), Some(shell(vec![a.clone(), b])))?;
-        let result = state.check(&folder, cutoff(), false);
+        let result = state.check(&folder, cutoff(), Kind::T3Worktree);
         assert_eq!(
             format!("{:#}", result.as_ref().unwrap_err()),
             "thread b: is running or has pending work"
         );
         assert!(kept(result));
+        assert!(kept(state.check(&folder, cutoff(), Kind::TaskScratch)));
 
         // A catalog path disagrees with a live binding. Keep both possible
         // workspaces until the next consistent read.
@@ -720,7 +697,7 @@ mod tests {
             Some(vec![bound("a", &two)]),
             Some(shell(vec![a])),
         )?;
-        assert!(kept(state.check(&folder, cutoff(), false)));
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Worktree)));
         Ok(())
     }
 
@@ -731,18 +708,18 @@ mod tests {
         symlink(&folder, &alias)?;
         let threads = vec![thread(&folder, "a"), thread(&alias, "b")];
         let state = State::new(base.path(), Some(vec![]), Some(shell(threads)))?;
-        assert!(kept(state.check(&folder, cutoff(), true)));
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         let unknown = folder.with_file_name("unknown");
         // Scratch no thread uses waits for the orphan period; outside scratch
         // an unbound folder is left to the Git checks.
-        assert!(state.check(&unknown, cutoff(), true)?);
-        assert!(!state.check(&unknown, cutoff(), false)?);
+        assert!(state.check(&unknown, cutoff(), Kind::T3Scratch)?);
+        assert!(!state.check(&unknown, cutoff(), Kind::T3Worktree)?);
         // With T3 stopped, a bound folder cannot be checked.
         let offline = State::new(base.path(), Some(vec![bound("a", &folder)]), None)?;
-        assert!(kept(offline.check(&folder, cutoff(), false)));
+        assert!(kept(offline.check(&folder, cutoff(), Kind::T3Worktree)));
         // Without T3's database no binding can be ruled out, even with T3 running.
         let missing = State::new(base.path(), None, Some(shell(vec![])))?;
-        assert!(kept(missing.check(&unknown, cutoff(), false)));
+        assert!(kept(missing.check(&unknown, cutoff(), Kind::T3Worktree)));
         assert!(State::new(base.path(), Some(vec![]), Some(json!({"schemaVersion": 2}))).is_err());
         Ok(())
     }
@@ -755,13 +732,13 @@ mod tests {
         // A thread the shell no longer lists leaves only the files' age.
         let catalog = vec![bound("a", &folder), bound("deleted", &folder)];
         let state = State::new(base.path(), Some(catalog.clone()), Some(live.clone()))?;
-        assert!(state.check(&folder, cutoff(), true)?);
+        assert!(state.check(&folder, cutoff(), Kind::T3Scratch)?);
         let mut scheduled = catalog;
         scheduled.push(CatalogEntry::Schedule {
             id: "deleted".into(),
         });
         let state = State::new(base.path(), Some(scheduled), Some(live.clone()))?;
-        assert!(kept(state.check(&folder, cutoff(), true)));
+        assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         for entry in [
             bound("missing-child", &future),
             CatalogEntry::Project {
@@ -774,7 +751,7 @@ mod tests {
         ] {
             let catalog = vec![bound("a", &folder), entry];
             let state = State::new(base.path(), Some(catalog), Some(live.clone()))?;
-            assert!(kept(state.check(&folder, cutoff(), true)));
+            assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         }
         // The scratch root itself is T3's "No project" project.
         let root = CatalogEntry::Project {
@@ -785,7 +762,7 @@ mod tests {
             Some(vec![bound("a", &folder), root]),
             Some(live),
         )?;
-        assert!(!kept(state.check(&folder, cutoff(), true)));
+        assert!(!kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         Ok(())
     }
 
@@ -870,7 +847,7 @@ mod tests {
             entry[key] = value;
             assert!(
                 check_thread(&threads, &entry, cutoff())
-                    .is_err_and(|error| error.downcast_ref::<Keep>().is_none())
+                    .is_err_and(|error| error.downcast_ref::<Kept>().is_none())
             );
         }
         let mut entry = entry;

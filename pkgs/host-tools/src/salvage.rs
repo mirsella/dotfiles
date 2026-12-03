@@ -7,7 +7,7 @@ use crate::{util, worktree_prune::blocked};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     io::Write as _,
@@ -43,9 +43,25 @@ pub(crate) enum Save {
 }
 
 /// Where bundles go, and what saved commits note about their workspace.
-pub(crate) struct Store {
-    pub(crate) bundles: PathBuf,
+pub(crate) struct Store<'a> {
+    pub(crate) bundles: &'a Path,
     pub(crate) note: String,
+    pub(crate) index: &'a Path,
+}
+
+impl Store<'_> {
+    fn record(&self, saved: Saved) -> Result<()> {
+        let mut entries: Vec<Saved> = util::load_json(self.index)?;
+        entries.push(saved);
+        util::store_json(self.index, &entries)?;
+        fs::File::open(
+            self.index
+                .parent()
+                .context("recovery index has no directory")?,
+        )?
+        .sync_all()?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,7 +74,56 @@ pub(crate) enum Place {
     },
     Bundle {
         file: PathBuf,
+        #[serde(default)]
+        links: RefLinks,
+        #[serde(default)]
+        stash: Vec<StashEntry>,
     },
+}
+
+/// Bundle headers store object IDs; these commands restore ref relationships.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RefLinks {
+    symbolic: Vec<(String, String)>,
+    detached_head: Option<String>,
+}
+
+impl RefLinks {
+    pub(crate) fn commands<'a>(
+        &'a self,
+        stash: &'a [StashEntry],
+    ) -> impl Iterator<Item = Vec<&'a str>> {
+        self.symbolic
+            .iter()
+            .map(|(name, target)| vec!["symbolic-ref", "--", name, target])
+            .chain(
+                self.detached_head
+                    .as_deref()
+                    .map(|head| vec!["update-ref", "--no-deref", "HEAD", head]),
+            )
+            .chain(stash.iter().enumerate().map(|(index, entry)| {
+                let previous = &stash[index.saturating_sub(1)].commit;
+                vec![
+                    "-c",
+                    "user.name=sweep",
+                    "-c",
+                    "user.email=sweep@localhost",
+                    "reflog",
+                    "write",
+                    "--",
+                    "refs/stash",
+                    previous,
+                    &entry.commit,
+                    &entry.message,
+                ]
+            }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StashEntry {
+    commit: String,
+    message: String,
 }
 
 /// Work saved from a removed workspace.
@@ -91,6 +156,14 @@ pub(crate) fn command(cwd: &Path) -> Command {
     command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
         .arg(cwd);
+    command
+}
+
+// Recovery reads a Git directory directly, including submodule metadata
+// whose configured working directory no longer exists.
+fn repository_command(repo: &Path) -> Command {
+    let mut command = command(repo);
+    command.args(["--git-dir=.", "--work-tree=."]);
     command
 }
 
@@ -350,18 +423,298 @@ fn save_wip(
     Ok((branch, commit))
 }
 
-/// Save everything `saves` lists from `workspace`; return what outlives it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refs {
+    tips: BTreeSet<Vec<u8>>,
+    links: RefLinks,
+    stash: Vec<StashEntry>,
+}
+
+impl Refs {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tips.is_empty() && self.stash.is_empty()
+    }
+}
+
+pub(crate) fn refs(repo: &Path) -> Result<Refs> {
+    let output = repository_command(repo)
+        .args(["show-ref", "--head"])
+        .output()?;
+    let no_refs =
+        output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty();
+    ensure!(
+        no_refs || (output.status.success() && output.stderr.is_empty()),
+        "read refs of {}: {}: {}",
+        repo.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Read symbolic refs independently because two branches can have the same
+    // object ID. Follow each link only one hop, including an unborn HEAD.
+    let listed = util::command_output(
+        repository_command(repo).args(["for-each-ref", "--format=%(symref)%00%(refname)"]),
+    )?;
+    let mut symbolic = Vec::new();
+    for record in listed
+        .split(|&byte| byte == b'\n')
+        .filter(|record| !record.is_empty())
+    {
+        let sep = record
+            .iter()
+            .position(|&byte| byte == 0)
+            .context("invalid ref listing")?;
+        if sep != 0 {
+            let name = std::str::from_utf8(&record[sep + 1..])?;
+            let target =
+                run(repository_command(repo).args(["symbolic-ref", "--no-recurse", "--", name]))?;
+            symbolic.push((name.to_owned(), target));
+        }
+    }
+    let head = repository_command(repo)
+        .args(["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
+        .output()?;
+    let detached_head = if head.status.success() && head.stderr.is_empty() {
+        symbolic.push((
+            "HEAD".into(),
+            String::from_utf8(head.stdout)?.trim_end().into(),
+        ));
+        None
+    } else {
+        ensure!(
+            head.status.code() == Some(1) && head.stderr.is_empty(),
+            "cannot read HEAD of {}",
+            repo.display()
+        );
+        Some(run(repository_command(repo).args([
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ]))?)
+    };
+    symbolic.sort();
+    let tips = output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    Ok(Refs {
+        tips,
+        links: RefLinks {
+            symbolic,
+            detached_head,
+        },
+        stash: stash_history(repo)?,
+    })
+}
+
+fn stash_history(repo: &Path) -> Result<Vec<StashEntry>> {
+    match run(repository_command(repo).args(["rev-parse", "--show-ref-format"]))?.as_str() {
+        "files" => file_stashes(repo),
+        "reftable" => reftable_stashes(repo),
+        format => anyhow::bail!("unknown ref storage format {format} in {}", repo.display()),
+    }
+}
+
+fn file_stashes(repo: &Path) -> Result<Vec<StashEntry>> {
+    // Git's reflog listing can succeed with no output when opening the log fails.
+    let path = repo.join("logs/refs/stash");
+    for (name, directory) in [
+        ("logs", true),
+        ("logs/refs", true),
+        ("logs/refs/stash", false),
+    ] {
+        let entry = repo.join(name);
+        match entry.symlink_metadata() {
+            Ok(info) => ensure!(
+                if directory {
+                    info.is_dir()
+                } else {
+                    info.is_file()
+                },
+                "unexpected stash reflog path {}",
+                entry.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", entry.display()));
+            }
+        }
+    }
+    let log = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    log.split_inclusive('\n')
+        .map(|line| {
+            let line = line
+                .strip_suffix('\n')
+                .context("incomplete stash reflog entry")?;
+            let (header, message) = line.split_once('\t').unwrap_or((line, ""));
+            let (old, rest) = header
+                .split_once(' ')
+                .context("invalid stash reflog entry")?;
+            let (commit, identity) = rest.split_once(' ').context("invalid stash reflog entry")?;
+            ensure!(
+                matches!(commit.len(), 40 | 64)
+                    && old.len() == commit.len()
+                    && old
+                        .bytes()
+                        .chain(commit.bytes())
+                        .all(|byte| byte.is_ascii_hexdigit())
+                    && identity.contains("> "),
+                "invalid stash reflog entry in {}",
+                path.display()
+            );
+            Ok(StashEntry {
+                commit: commit.into(),
+                message: message.into(),
+            })
+        })
+        .collect()
+}
+
+fn reftable_stashes(repo: &Path) -> Result<Vec<StashEntry>> {
+    // Open each table explicitly before trusting Git's reading of the stack.
+    // The ref backend can omit data in tables that it cannot open.
+    let tables = repo.join("reftable");
+    let list = fs::read_to_string(tables.join("tables.list"))?;
+    for table in list.lines() {
+        ensure!(
+            table.ends_with(".ref") && !table.contains('/'),
+            "invalid reftable name"
+        );
+        fs::File::open(tables.join(table)).with_context(|| format!("read ref table {table}"))?;
+    }
+    util::command_output(repository_command(repo).args(["refs", "verify", "--strict"]))?;
+    // Unlike `reflog exists`, `reflog list` traverses the log records and
+    // returns an error if Git cannot read a log block.
+    let logs = repository_command(repo).args(["reflog", "list"]).output()?;
+    ensure!(
+        logs.status.success() && logs.stderr.is_empty(),
+        "list reflogs of {}: {}: {}",
+        repo.display(),
+        logs.status,
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    if !logs
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .any(|name| name == b"refs/stash")
+    {
+        return Ok(Vec::new());
+    }
+    let entries = repository_command(repo)
+        .args([
+            "reflog",
+            "show",
+            "--no-show-signature",
+            "--format=%H%x00%gs",
+            "-z",
+            "refs/stash",
+        ])
+        .output()?;
+    ensure!(
+        entries.status.success() && entries.stderr.is_empty(),
+        "read stash reflog of {}: {}: {}",
+        repo.display(),
+        entries.status,
+        String::from_utf8_lossy(&entries.stderr)
+    );
+    let entries = String::from_utf8(entries.stdout)?;
+    let records = entries
+        .strip_suffix('\0')
+        .context("empty or incomplete stash reflog")?;
+    let mut fields = records.split('\0');
+    let mut stash = Vec::new();
+    while let Some(commit) = fields.next() {
+        let message = fields.next().context("missing stash reflog message")?;
+        stash.push(StashEntry {
+            commit: commit.into(),
+            message: message.into(),
+        });
+    }
+    stash.reverse();
+    Ok(stash)
+}
+
+fn check_connectivity(repo: &Path) -> Result<()> {
+    let output = repository_command(repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["fsck", "--connectivity-only", "--no-dangling"])
+        .output()
+        .with_context(|| format!("verify refs of {}", repo.display()))?;
+    ensure!(
+        output.status.success(),
+        "verify refs of {}: {}: {}{}",
+        repo.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+pub(crate) fn verified_refs(repo: &Path) -> Result<Refs> {
+    // Ref and reflog listings can omit entries pointing to missing objects.
+    check_connectivity(repo)?;
+    refs(repo)
+}
+
+/// Start with an empty reflog even if the user's Git configuration logs bare refs.
+pub(crate) const MIRROR_CLONE: [&str; 5] = [
+    "clone",
+    "--mirror",
+    "-c",
+    "core.logAllRefUpdates=false",
+    "--",
+];
+
+/// Publish only bundles that restore every ref without the source repository.
+fn save_bundle(repo: &Path, file: &Path) -> Result<Refs> {
+    let expected = verified_refs(repo)?;
+    let pending = tempfile::tempdir_in(file.parent().context("bundle has no directory")?)?;
+    let bundle = pending.path().join("saved.bundle");
+    let restored = pending.path().join("restored.git");
+    let mut pack = repository_command(repo);
+    pack.env("GIT_NO_LAZY_FETCH", "1")
+        .args(["bundle", "create"])
+        .arg(&bundle)
+        .arg("--all")
+        // Explicit commits add older stash objects without creating bundle refs.
+        .args(expected.stash.iter().map(|entry| &entry.commit));
+    util::command_output(&mut pack)?;
+    util::command_output(
+        Command::new("git")
+            .args(MIRROR_CLONE)
+            .arg(&bundle)
+            .arg(&restored),
+    )?;
+    for args in expected.links.commands(&expected.stash) {
+        git(&restored, &args)?;
+    }
+    check_connectivity(&restored)?;
+    ensure!(
+        refs(&restored)? == expected,
+        "restored bundle has different refs or stash history"
+    );
+    ensure!(refs(repo)? == expected, "refs changed while saving bundle");
+    fs::File::open(&bundle)?.sync_all()?;
+    fs::hard_link(&bundle, file)?;
+    fs::File::open(file.parent().context("bundle has no directory")?)?.sync_all()?;
+    Ok(expected)
+}
+
+/// Record each recovery before the workspace can be removed, and return the
+/// bundled refs so the remover can detect changes after a long save.
 pub(crate) fn apply(
     workspace: &Path,
     saves: &[Save],
-    store: &Store,
+    store: &Store<'_>,
     discard_scratch: bool,
-) -> Result<Vec<Saved>> {
+) -> Result<BTreeMap<PathBuf, Refs>> {
     let at = now();
     let mut saves = saves.to_vec();
     saves.sort();
     saves.dedup();
-    let mut saved = Vec::new();
+    let mut bundled = BTreeMap::new();
     for save in &saves {
         match save {
             Save::Wip {
@@ -379,8 +732,8 @@ pub(crate) fn apply(
                 .with_context(|| format!("save {}", checkout.display()))?;
                 println!("Saved {} as branch {branch}", checkout.display());
                 // A branch in a repository that goes too travels in its bundle.
-                if !repo.starts_with(workspace) {
-                    saved.push(Saved {
+                if !saves.contains(&Save::Bundle { repo: repo.clone() }) {
+                    store.record(Saved {
                         at,
                         workspace: workspace.to_owned(),
                         place: Place::Branch {
@@ -388,12 +741,16 @@ pub(crate) fn apply(
                             branch,
                             commit,
                         },
-                    });
+                    })?;
                 }
             }
             Save::Bundle { repo } => {
-                fs::create_dir_all(&store.bundles)?;
-                let checkout = repo.parent().unwrap_or(repo);
+                fs::create_dir_all(store.bundles)?;
+                let checkout = if repo.file_name() == Some(OsStr::new(".git")) {
+                    repo.parent().context("Git directory has no checkout")?
+                } else {
+                    repo
+                };
                 let stem = label(workspace, checkout);
                 let mut file = store.bundles.join(format!("{stem}.bundle"));
                 let mut number = 2;
@@ -401,25 +758,23 @@ pub(crate) fn apply(
                     file = store.bundles.join(format!("{stem}-{number}.bundle"));
                     number += 1;
                 }
-                util::command_output(
-                    Command::new("git")
-                        .arg("--git-dir")
-                        .arg(repo)
-                        .args(["bundle", "create"])
-                        .arg(&file)
-                        .arg("--all"),
-                )
-                .with_context(|| format!("bundle {}", repo.display()))?;
+                let refs = save_bundle(repo, &file)
+                    .with_context(|| format!("bundle {}", repo.display()))?;
                 println!("Saved {} as bundle {}", checkout.display(), file.display());
-                saved.push(Saved {
+                store.record(Saved {
                     at,
                     workspace: workspace.to_owned(),
-                    place: Place::Bundle { file },
-                });
+                    place: Place::Bundle {
+                        file,
+                        links: refs.links.clone(),
+                        stash: refs.stash.clone(),
+                    },
+                })?;
+                bundled.insert(repo.clone(), refs);
             }
         }
     }
-    Ok(saved)
+    Ok(bundled)
 }
 
 /// sudo without a password, when this account has it.
@@ -441,11 +796,6 @@ fn sudo() -> Option<&'static Path> {
             })
     })
     .as_deref()
-}
-
-/// Whether files another user owns can be removed.
-pub(crate) fn root_available() -> bool {
-    sudo().is_some()
 }
 
 /// `fs::remove_dir_all` over subtrees in parallel. Unlinking dominates on
@@ -621,7 +971,7 @@ pub(crate) fn expire(saved: Vec<Saved>, now: u64) -> Vec<Saved> {
                     }
                     !old
                 }
-                Place::Bundle { file } => {
+                Place::Bundle { file, .. } => {
                     if !file.exists() {
                         return false;
                     }
@@ -710,6 +1060,135 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_bundle_refs_that_git_cannot_list() -> Result<()> {
+        let (_temp, checkout) = clone()?;
+        let repo = checkout.join(".git");
+        let bundle = checkout.with_file_name("saved.bundle");
+        run_git(
+            &repo,
+            &["symbolic-ref", "refs/keep/alias", "refs/heads/unborn"],
+        )?;
+        assert!(run_git(&repo, &["for-each-ref", "refs/keep"]).is_ok_and(|refs| refs.is_empty()));
+        let error = save_bundle(&repo, &bundle).unwrap_err();
+        assert!(format!("{error:#}").contains("refs/keep/alias"));
+        assert!(!bundle.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_restores_older_stashes_in_order() -> Result<()> {
+        for format in ["files", "reftable"] {
+            let (_temp, checkout) = clone()?;
+            if format == "reftable" {
+                run_git(&checkout, &["refs", "migrate", "--ref-format=reftable"])?;
+            }
+            for (content, label) in [("first", "-keep this"), ("second", "keep that")] {
+                fs::write(checkout.join("file.txt"), content)?;
+                let oid = run_git(&checkout, &["stash", "create", "commit message"])?;
+                run_git(&checkout, &["stash", "store", "-m", label, &oid])?;
+            }
+            let repo = checkout.join(".git");
+            let expected = stash_history(&repo)?;
+            let older = run_git(&repo, &["rev-parse", "stash@{1}"])?;
+            assert_eq!(expected[0].message, "-keep this");
+            let file = checkout.with_file_name("saved.bundle");
+            let refs = save_bundle(&repo, &file)?;
+            assert_eq!(stash_history(&repo)?, expected);
+            fs::remove_dir_all(&checkout)?;
+            let base = file.parent().unwrap();
+            let args = MIRROR_CLONE
+                .into_iter()
+                .chain(["saved.bundle", "restored.git"])
+                .collect::<Vec<_>>();
+            run_git(base, &args)?;
+            let restored = base.join("restored.git");
+            for args in refs.links.commands(&refs.stash) {
+                run_git(&restored, &args)?;
+            }
+            assert_eq!(stash_history(&restored)?, expected);
+            assert_eq!(run_git(&restored, &["rev-parse", "stash@{1}"])?, older);
+            assert_eq!(
+                run_git(&restored, &["show", "stash@{1}:file.txt"])?,
+                "first"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_bundle_an_incomplete_stash_log() -> Result<()> {
+        let (_temp, checkout) = clone()?;
+        fs::write(checkout.join("file.txt"), "stash me")?;
+        run_git(&checkout, &["stash", "push"])?;
+        let repo = checkout.join(".git");
+        let log = repo.join("logs/refs/stash");
+        fs::rename(&log, log.with_file_name("original"))?;
+        std::os::unix::fs::symlink("missing", &log)?;
+        let file = checkout.with_file_name("saved.bundle");
+        let error = save_bundle(&repo, &file).unwrap_err();
+        assert!(format!("{error:#}").contains("stash reflog path"));
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_bundle_a_reftable_stash_with_a_missing_commit() -> Result<()> {
+        let (_temp, checkout) = clone()?;
+        run_git(&checkout, &["refs", "migrate", "--ref-format=reftable"])?;
+        for content in ["first", "second"] {
+            fs::write(checkout.join("file.txt"), content)?;
+            run_git(&checkout, &["stash", "push"])?;
+        }
+        let repo = checkout.join(".git");
+        let older = run_git(&repo, &["rev-parse", "stash@{1}"])?;
+        assert_eq!(stash_history(&repo)?.len(), 2);
+        let (prefix, suffix) = older.split_at(2);
+        fs::remove_file(repo.join("objects").join(prefix).join(suffix))?;
+        let file = checkout.with_file_name("saved.bundle");
+        let error = save_bundle(&repo, &file).unwrap_err();
+        assert!(format!("{error:#}").contains(&older));
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_bundle_a_corrupt_reftable_log() -> Result<()> {
+        let (_temp, checkout) = clone()?;
+        run_git(&checkout, &["refs", "migrate", "--ref-format=reftable"])?;
+        for content in ["first", "second"] {
+            fs::write(checkout.join("file.txt"), content)?;
+            run_git(&checkout, &["stash", "push"])?;
+        }
+        let repo = checkout.join(".git");
+        let tables = repo.join("reftable");
+        let list = fs::read_to_string(tables.join("tables.list"))?;
+        let newest = tables.join(list.lines().last().context("missing ref table")?);
+        let mut table = fs::read(&newest)?;
+        // The footer stores the log offset before the log index offset and CRC.
+        let footer_field = table.len() - 20;
+        let offset = u64::from_be_bytes(table[footer_field..footer_field + 8].try_into()?) as usize;
+        // In a log-only table the log block starts immediately after the header.
+        let offset = if offset == 0 {
+            match table[4] {
+                1 => 24,
+                2 => 28,
+                version => anyhow::bail!("unexpected reftable format {version}"),
+            }
+        } else {
+            offset
+        };
+        assert_eq!(table[offset], b'g');
+        table[offset + 4] = 0; // Break zlib without touching refs or the footer.
+        fs::write(&newest, table)?;
+        run_git(&repo, &["refs", "verify", "--strict"])?;
+        let file = checkout.with_file_name("saved.bundle");
+        let error = save_bundle(&repo, &file).unwrap_err();
+        assert!(format!("{error:#}").contains("list reflogs"));
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
     fn edits_already_on_the_default_branch_need_no_saving() -> Result<()> {
         let (_temp, checkout) = clone()?;
         // The same edit landed upstream some other way, such as a squash.
@@ -750,10 +1229,12 @@ mod tests {
             dirty: true,
         }];
         let store = Store {
-            bundles: checkout.with_file_name("bundles"),
+            bundles: &checkout.with_file_name("bundles"),
             note: "T3 threads: none".into(),
+            index: &checkout.with_file_name("saved.json"),
         };
-        let saved = apply(&checkout.with_file_name("workspace"), &saves, &store, false)?;
+        apply(&checkout.with_file_name("workspace"), &saves, &store, false)?;
+        let saved: Vec<Saved> = util::load_json(store.index)?;
         let Place::Branch { branch, .. } = &saved[0].place else {
             panic!("expected a branch");
         };

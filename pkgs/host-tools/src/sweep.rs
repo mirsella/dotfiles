@@ -388,7 +388,9 @@ fn cleanup(
     }
     let candidates = std::mem::take(&mut sources.candidates);
     let mut reports = BTreeMap::new();
-    let mut outcomes = Vec::new();
+    let mut watched = Vec::new();
+    let bundles = salvage::bundles(home);
+    let index = state_dir(home).join("saved.json");
     worktree_prune::confirm(
         &candidates,
         first,
@@ -396,13 +398,16 @@ fn cleanup(
         &|candidate, cutoff| sources.check(candidate, cutoff, policy.orphan),
         dry_run,
         &mut reports,
-        &salvage::bundles(home),
-        &|path| sources.note(path),
-        &mut outcomes,
+        &|path| salvage::Store {
+            bundles: &bundles,
+            note: sources.note(path),
+            index: &index,
+        },
+        &mut watched,
     );
     sources.candidates = candidates;
     let mut failures = std::mem::take(&mut sources.failures);
-    if !dry_run && let Err(error) = upkeep(home, outcomes) {
+    if !dry_run && let Err(error) = upkeep(home, watched) {
         failures.push(format!("saved work: {error:#}"));
     }
     if !dry_run
@@ -424,20 +429,17 @@ fn cleanup(
     (sources, result)
 }
 
-/// Record what removals saved and which branches to watch, drop saved work
+/// Record which branches to watch, drop saved work
 /// past its time, and delete watched branches the default branch contains.
-fn upkeep(home: &Path, outcomes: Vec<worktree_prune::Outcome>) -> Result<()> {
+fn upkeep(home: &Path, removed: Vec<Watched>) -> Result<()> {
     let now = salvage::now();
     let (saved_file, branches_file) = (
         state_dir(home).join("saved.json"),
         state_dir(home).join("branches.json"),
     );
-    let mut saved: Vec<Saved> = load_json(&saved_file)?;
+    let saved: Vec<Saved> = load_json(&saved_file)?;
     let mut watched: Vec<Watched> = load_json(&branches_file)?;
-    for outcome in outcomes {
-        saved.extend(outcome.saved);
-        watched.extend(outcome.watched);
-    }
+    watched.extend(removed);
     store_json(&saved_file, &salvage::expire(saved, now))?;
     store_json(&branches_file, &salvage::prune_branches(watched, now))
 }
@@ -464,9 +466,10 @@ pub(crate) struct Row {
     device: u64,
     when: When,
     size: Option<u64>,
-    due: Option<SystemTime>,
+    eligible_at: Option<SystemTime>,
     /// No T3 thread owns it, so it waits the orphan retention.
-    orphan: bool,
+    orphan: Option<bool>,
+    retention: Option<Duration>,
     branch: Option<String>,
     /// What removing it saves first.
     plan: Option<String>,
@@ -481,37 +484,46 @@ fn classify(
     first: &Decision<Fingerprint>,
     held: bool,
     now: SystemTime,
-) -> (When, Option<String>, bool) {
+) -> (When, Option<String>, Option<bool>) {
     match first {
-        Ok(Ok(checked)) => (When::Now, checked.plan(), checked.orphan),
-        Ok(Err(found)) if found.blocker => (When::Blocked(found.reason.clone()), None, false),
-        Ok(Err(found)) if held => (When::Waiting(found.reason.clone()), None, false),
+        Ok(Ok(checked)) => (When::Now, checked.plan(), Some(checked.orphan)),
+        Ok(Err(found)) if found.blocker => (
+            When::Blocked(found.reason.clone()),
+            None,
+            sources.check_owner(candidate, now).ok(),
+        ),
+        Ok(Err(found)) if held => (When::Waiting(found.reason.clone()), None, None),
         Ok(Err(_)) => match decide_once(sources.check(candidate, now, now)) {
             Ok(Ok(checked)) => (
                 When::Later { blocker: None },
                 checked.plan(),
-                checked.orphan,
+                Some(checked.orphan),
             ),
             Ok(Err(Kept {
                 reason,
                 blocker: true,
+                ..
             })) => (
                 When::Later {
                     blocker: Some(reason),
                 },
                 None,
-                sources.orphaned(candidate, now),
+                sources.check_owner(candidate, now).ok(),
             ),
-            Ok(Err(found)) => (When::Waiting(found.reason), None, false),
-            Err(error) => (When::Failed(format!("{error:#}")), None, false),
+            Ok(Err(found)) => (
+                When::Waiting(found.reason),
+                None,
+                sources.check_owner(candidate, now).ok(),
+            ),
+            Err(error) => (When::Failed(format!("{error:#}")), None, None),
         },
-        Err(error) => (When::Failed(format!("{error:#}")), None, false),
+        Err(error) => (When::Failed(format!("{error:#}")), None, None),
     }
 }
 
 /// When a workspace idle since these signs goes. An owner's activity waits the
 /// kind's retention, like its check; an orphan's files wait the orphan one.
-fn due(
+fn eligible_at(
     policy: Policy,
     kind: Kind,
     orphan: bool,
@@ -520,14 +532,24 @@ fn due(
     now: SystemTime,
 ) -> SystemTime {
     let cutoff = policy.cutoff(kind);
-    let retention = |cutoff: SystemTime| now.duration_since(cutoff).unwrap_or_default();
-    let files_retention = retention(if orphan {
+    let files_retention = retention(policy, kind, orphan, now);
+    let owner_retention = if kind == Kind::TaskScratch {
+        files_retention
+    } else {
+        now.duration_since(cutoff).unwrap_or_default()
+    };
+    let by_files = files.unwrap_or(now) + files_retention;
+    owner.map_or(by_files, |time| by_files.max(time + owner_retention))
+}
+
+fn retention(policy: Policy, kind: Kind, orphan: bool, now: SystemTime) -> Duration {
+    let cutoff = policy.cutoff(kind);
+    let cutoff = if orphan {
         policy.orphan.min(cutoff)
     } else {
         cutoff
-    });
-    let by_files = files.unwrap_or(now) + files_retention;
-    owner.map_or(by_files, |time| by_files.max(time + retention(cutoff)))
+    };
+    now.duration_since(cutoff).unwrap_or_default()
 }
 
 /// Sizes from earlier runs, valid while a workspace's activity signal holds.
@@ -577,10 +599,12 @@ fn measure(
             .filter(|(path, _)| path.starts_with(&row.path))
             .map(|(_, time)| *time)
             .max();
-        if matches!(row.when, When::Later { .. }) {
+        if let Some(orphan) = row.orphan
+            && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_))
+        {
             let newest = scan.as_ref().map(|scan| scan.newest);
             let files = [newest, own, git].into_iter().flatten().max();
-            row.due = Some(due(policy, row.kind, row.orphan, owner, files, now));
+            row.eligible_at = Some(eligible_at(policy, row.kind, orphan, owner, files, now));
         }
         let signal = format!("{}:{}:{}", nanos(own), nanos(git), nanos(owner));
         row.size = scan.and_then(|scan| scan.size).or_else(|| {
@@ -640,6 +664,7 @@ type Loading = std::thread::JoinHandle<Result<t3_cleanup::State>>;
 
 /// Every candidate, and the owner state that guards them.
 pub(crate) struct Sources {
+    t3_base: PathBuf,
     database: PathBuf,
     /// T3's state reads in the background: it waits on T3's server.
     loading: Option<Loading>,
@@ -656,10 +681,17 @@ impl Sources {
     /// List every candidate while T3's state starts loading.
     pub(crate) fn list(home: &Path) -> Self {
         let base = home.join(".t3");
-        let loading = base.is_dir().then(|| {
-            let base = base.clone();
-            std::thread::spawn(move || t3_cleanup::State::read(&base))
-        });
+        let (loading, t3_error) = match Self::t3_present(&base) {
+            Ok(false) => (None, None),
+            Ok(true) => {
+                let base = base.clone();
+                (
+                    Some(std::thread::spawn(move || t3_cleanup::State::read(&base))),
+                    None,
+                )
+            }
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
         let database = home.join(".local/share/opencode/opencode.db");
         let sessions =
             worktree_prune::session_activity(&database).map_err(|error| format!("{error:#}"));
@@ -667,14 +699,30 @@ impl Sources {
         // Candidates that need T3 state last, so `first_pass` checks the rest while it loads.
         candidates.sort_by_key(|candidate| candidate.kind.needs_t3());
         Self {
+            t3_base: base,
             sessions,
             database,
             loading,
             t3: None,
-            t3_error: None,
+            t3_error,
             candidates,
             failures,
             prechecked: Default::default(),
+        }
+    }
+
+    fn t3_present(base: &Path) -> Result<bool> {
+        match base.symlink_metadata() {
+            Ok(_) => {
+                ensure!(
+                    base.metadata()?.is_dir(),
+                    "{} is not a directory",
+                    base.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("inspect {}", base.display())),
         }
     }
 
@@ -753,6 +801,7 @@ impl Sources {
                     reason: held(&candidate.path)
                         .unwrap_or_else(|| "T3's state is unreadable".into()),
                     blocker: false,
+                    dependency: None,
                 }))
             }));
         } else {
@@ -778,15 +827,17 @@ impl Sources {
         let Candidate {
             kind, path, device, ..
         } = candidate;
-        let t3 = || match (&self.t3, &self.t3_error) {
-            (_, Some(error)) => bail!("T3 state is unreadable: {error}"),
-            (state, None) => Ok(state.as_ref()),
-        };
         match kind {
-            Kind::TaskScratch => worktree_prune::inspect_tree(path, *device, cutoff, false),
-            Kind::T3Scratch => t3()?
-                .context("T3 state was not read")?
-                .check_scratch(path, *device, cutoff, orphan),
+            Kind::TaskScratch | Kind::T3Scratch => {
+                let orphaned = self.check_owner(candidate, cutoff)?;
+                let cutoff = if orphaned { orphan.min(cutoff) } else { cutoff };
+                if *kind == Kind::TaskScratch {
+                    self.check_sessions(path, cutoff)?;
+                }
+                let mut checked = worktree_prune::inspect_tree(path, *device, cutoff, false)?;
+                checked.orphan = orphaned;
+                Ok(checked)
+            }
             Kind::T3Worktree | Kind::OpenCode | Kind::Dev => {
                 // A precheck holds only for the cutoff it was made against.
                 let precheck = self
@@ -802,23 +853,8 @@ impl Sources {
                     cutoff,
                     orphan,
                     || {
-                        let mut orphaned = false;
-                        if kind.needs_t3() {
-                            match t3()? {
-                                Some(state) => {
-                                    orphaned = state.check(path, cutoff.into(), false)?
-                                }
-                                // Without ~/.t3 no T3 thread can use a ~/dev worktree.
-                                None => ensure!(*kind == Kind::Dev, "T3 state was not read"),
-                            }
-                        }
-                        // T3 runs OpenCode threads as OpenCode sessions in the worktree.
-                        let sessions = self
-                            .sessions
-                            .as_ref()
-                            .map_err(|error| anyhow::anyhow!("read OpenCode sessions: {error}"))?;
-                        worktree_prune::check_sessions(sessions, path, cutoff)?;
-                        Ok(orphaned)
+                        self.check_sessions(path, cutoff)?;
+                        self.check_owner(candidate, cutoff)
                     },
                     precheck,
                 )
@@ -826,26 +862,49 @@ impl Sources {
         }
     }
 
-    /// Whether no T3 thread owns the candidate, for the estimate of one whose
-    /// check stopped at a blocker before saying. An unreadable or busy owner
-    /// counts as owned: that estimate is the shorter one.
-    fn orphaned(&self, candidate: &Candidate, now: SystemTime) -> bool {
-        let scratch = candidate.kind == Kind::T3Scratch;
-        candidate.kind.needs_t3()
-            && self.t3.as_ref().is_some_and(|state| {
-                state
-                    .check(&candidate.path, now.into(), scratch)
-                    .unwrap_or(false)
-            })
+    fn check_sessions(&self, path: &Path, cutoff: SystemTime) -> Result<()> {
+        // A recent OpenCode session keeps the workspace, but its timestamp
+        // alone cannot establish that an owner has settled.
+        let sessions = self
+            .sessions
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("read OpenCode sessions: {error}"))?;
+        worktree_prune::check_sessions(sessions, path, cutoff)
+    }
+
+    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<bool> {
+        let Candidate { kind, path, .. } = candidate;
+        if !kind.needs_t3() {
+            return Ok(false);
+        }
+        if let Some(error) = &self.t3_error {
+            bail!("T3 state is unreadable: {error}");
+        }
+        match (&self.t3, kind) {
+            (Some(state), _) => state.check(path, cutoff.into(), *kind),
+            (None, Kind::TaskScratch) => Ok(true),
+            (None, Kind::Dev) => Ok(false),
+            (None, _) => bail!("T3 state was not read"),
+        }
     }
 
     /// Re-read owner state right before removals.
     pub(crate) fn refresh(&mut self) {
         self.sessions =
             worktree_prune::session_activity(&self.database).map_err(|error| format!("{error:#}"));
-        if let Some(state) = &mut self.t3
-            && let Err(error) = state.refresh()
-        {
+        let refreshed = match &mut self.t3 {
+            Some(state) => state.refresh(),
+            None if self.t3_error.is_none() => {
+                Self::t3_present(&self.t3_base).and_then(|present| {
+                    if present {
+                        self.t3 = Some(t3_cleanup::State::read(&self.t3_base)?);
+                    }
+                    Ok(())
+                })
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = refreshed {
             self.t3 = None;
             self.t3_error = Some(format!("{error:#}"));
         }
@@ -1096,7 +1155,7 @@ fn when_label(row: &Row, now: SystemTime) -> String {
         When::Now => "next run".into(),
         When::Later { blocker } => {
             let span = row
-                .due
+                .eligible_at
                 .map(|due| next_run(due).duration_since(now).unwrap_or_default())
                 .filter(|span| !span.is_zero());
             match (blocker, span) {
@@ -1128,6 +1187,7 @@ fn row_reason(row: &Row, home: &Path) -> Option<String> {
 
 /// The rows as JSON for `sweep status --json`: sizes in bytes, `due` as the
 /// RFC 3339 time of the hourly run that removes it, when there is one.
+/// `eligible_at` estimates when idleness suffices, even if a blocker remains.
 fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
     let rows = rows
         .iter()
@@ -1143,13 +1203,15 @@ fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
             let due = match &row.when {
                 When::Now => Some(next_run(now)),
                 When::Later { blocker: None } => {
-                    row.due.map(|due| next_run(due).max(next_run(now)))
+                    row.eligible_at.map(|time| next_run(time).max(next_run(now)))
                 }
                 _ => None,
             };
             json!({
                 "state": state,
                 "due": due.map(|due| DateTime::<Local>::from(due).to_rfc3339()),
+                "eligible_at": row.eligible_at.map(|time| DateTime::<Local>::from(time).to_rfc3339()),
+                "retention_days": row.retention.map(|span| span.as_secs_f64() / 86_400.0),
                 "size": row.size,
                 "kind": row.kind.label(),
                 "branch": row.branch,
@@ -1174,13 +1236,19 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime) {
         .unwrap_or(0)
         .max("BRANCH".len());
     println!(
-        "{:<16} {:>7}  {:<18} {:<width$}  PATH (from ~)",
-        "GOES", "SIZE", "KIND", "BRANCH"
+        "{:<16} {:<16} {:>5} {:>7}  {:<18} {:<width$}  PATH (from ~)",
+        "GOES", "ELIGIBLE (LOCAL)", "IDLE", "SIZE", "KIND", "BRANCH"
     );
     for (row, branch) in rows.iter().zip(&branches) {
         let size = row.size.map_or("-".into(), human_size);
+        let eligible = row.eligible_at.map_or("-".into(), |time| {
+            DateTime::<Local>::from(time)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+        let retention = row.retention.map_or("-".into(), human_span);
         println!(
-            "{:<16} {size:>7}  {:<18} {branch:<width$}  {}",
+            "{:<16} {eligible:<16} {retention:>5} {size:>7}  {:<18} {branch:<width$}  {}",
             when_label(row, now),
             row.kind.label(),
             relative(&row.path, home)
@@ -1209,7 +1277,7 @@ fn sorted(rows: &[Row]) -> Vec<&Row> {
             When::Waiting(_) => 3,
             When::Failed(_) => 4,
         };
-        (rank, row.due, row.path.clone())
+        (rank, row.eligible_at, row.path.clone())
     });
     rows
 }
@@ -1227,8 +1295,7 @@ fn confirm(question: &str) -> Result<bool> {
 }
 
 /// Classify every candidate under `policy`, sizes and estimates included.
-fn survey(home: &Path, policy: Policy, keeps: &Keeps) -> Result<Vec<Row>> {
-    let now = SystemTime::now();
+fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result<Vec<Row>> {
     // Checks, estimates and sizes share one scan per workspace.
     let _scans = tree_scan::remember();
     let mut sources = Sources::list(home);
@@ -1255,8 +1322,9 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps) -> Result<Vec<Row>> {
             device: candidate.device,
             when,
             size: None,
-            due: None,
+            eligible_at: None,
             orphan,
+            retention: orphan.map(|orphan| retention(policy, candidate.kind, orphan, now)),
             branch: branch(&candidate.path),
             plan,
         })
@@ -1277,7 +1345,7 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps) -> Result<Vec<Row>> {
 fn status(home: &Path, json: bool) -> Result<()> {
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
-    let rows = survey(home, Policy::standard(now)?, &keeps)?;
+    let rows = survey(home, Policy::standard(now)?, &keeps, now)?;
     let rows = sorted(&rows);
     if json {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
@@ -1289,9 +1357,9 @@ fn status(home: &Path, json: bool) -> Result<()> {
             .iter()
             .filter(|row| match (&row.when, within) {
                 (When::Now, _) => true,
-                (When::Later { blocker: None }, Some(within)) => {
-                    row.due.is_some_and(|due| next_run(due) <= now + within)
-                }
+                (When::Later { blocker: None }, Some(within)) => row
+                    .eligible_at
+                    .is_some_and(|time| next_run(time) <= now + within),
                 _ => false,
             })
             .collect();
@@ -1314,8 +1382,8 @@ fn status(home: &Path, json: bool) -> Result<()> {
         count(|when| matches!(when, When::Waiting(_))),
     );
     println!(
-        "Retention: {AGENT_RETENTION_DAYS}d idle for agent workspaces, {DEV_RETENTION_DAYS}d for ~/dev worktrees, \
-         {ORPHAN_RETENTION_DAYS}d for T3 workspaces no thread owns. \
+        "Retention: {AGENT_RETENTION_DAYS}d idle for settled agent workspaces, {DEV_RETENTION_DAYS}d for ~/dev worktrees, \
+         {ORPHAN_RETENTION_DAYS}d for scratch and T3 workspaces no thread owns. \
          Preview with `sweep clean --dry-run`; use `sweep keep PATH` to hold the workspace containing PATH."
     );
     Ok(())
@@ -1330,7 +1398,7 @@ fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()>
     let dir = state_dir(home);
     let _lock = lock(&dir)?;
     let keeps = Keeps::load(&dir)?;
-    let rows = survey(home, policy, &keeps)?;
+    let rows = survey(home, policy, &keeps, now)?;
     let due: Vec<_> = sorted(&rows)
         .into_iter()
         .filter(|row| matches!(row.when, When::Now))
@@ -1420,7 +1488,9 @@ fn keep(home: &Path, path: Option<&Path>, duration: Option<&str>) -> Result<()> 
 
 fn wip(home: &Path) -> Result<()> {
     let now = salvage::now();
-    let file = state_dir(home).join("saved.json");
+    let dir = state_dir(home);
+    let _lock = lock(&dir)?;
+    let file = dir.join("saved.json");
     let saved: Vec<Saved> = load_json(&file)?;
     let saved = salvage::expire(saved, now);
     if saved.is_empty() {
@@ -1442,7 +1512,18 @@ fn wip(home: &Path) -> Result<()> {
                 let checkout = repo.parent().unwrap_or(repo);
                 println!("    git -C {} switch {branch}", relative(checkout, home));
             }
-            Place::Bundle { file } => println!("    git clone {}", file.display()),
+            Place::Bundle { file, links, stash } => {
+                let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+                let path = quote(&file.display().to_string());
+                println!(
+                    "    git {} {path} restored.git",
+                    salvage::MIRROR_CLONE.join(" ")
+                );
+                for args in links.commands(stash) {
+                    let args = args.into_iter().map(quote).collect::<Vec<_>>().join(" ");
+                    println!("    git -C restored.git {args}");
+                }
+            }
         }
     }
     store_json(&file, &saved)
@@ -1541,20 +1622,29 @@ mod tests {
         let kind = Kind::T3Scratch;
         let files = Some(now - 4 * day);
         // Files idle 4 days: an owned workspace is overdue, an orphan has 3 days left.
-        assert_eq!(due(standard, kind, false, None, files, now), now - day);
-        assert_eq!(due(standard, kind, true, None, files, now), now + 3 * day);
+        assert_eq!(
+            eligible_at(standard, kind, false, None, files, now),
+            now - day
+        );
+        assert_eq!(
+            eligible_at(standard, kind, true, None, files, now),
+            now + 3 * day
+        );
         // A settled owner still waits only the kind's retention after its activity.
         let files = Some(now - 6 * day);
         let owner = Some(now - 4 * day);
-        assert_eq!(due(standard, kind, true, owner, files, now), now + day);
         assert_eq!(
-            due(standard, kind, true, Some(now), files, now),
+            eligible_at(standard, kind, true, owner, files, now),
+            now + day
+        );
+        assert_eq!(
+            eligible_at(standard, kind, true, Some(now), files, now),
             now + 3 * day
         );
         // `sweep clean 3d` applies its age to orphans too.
         let manual = Policy::uniform(now - 3 * day);
         assert_eq!(
-            due(manual, kind, true, None, Some(now - 4 * day), now),
+            eligible_at(manual, kind, true, None, Some(now - 4 * day), now),
             now - day
         );
         Ok(())

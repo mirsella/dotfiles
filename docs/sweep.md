@@ -8,7 +8,10 @@ leave T3's worktree cleanup rules unset.
 ## Inspect and keep work
 
 - `sweep` lists workspaces, branch, path, size and expiry or reason to keep
-  them. `sweep status --json` feeds the sortable Nushell table in
+  them. `eligible_at` estimates when the required `retention_days` of
+  idleness are met, even if a Git dependency still blocks removal. `due` is
+  the scheduled cleanup time when no blocker remains.
+  `sweep status --json` feeds the sortable Nushell table in
   `dotfiles/private_dot_config/nushell/sweep.nu`.
 - `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`.
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
@@ -21,25 +24,38 @@ leave T3's worktree cleanup rules unset.
 
 ## Cleanup and recovery
 
-- After three idle days, sweep removes task scratch, T3 scratch folders and
-  worktrees, and OpenCode worktrees. After seven, it removes linked
-  worktrees under `~/dev`, unused T3 scratch, and workspaces whose thread is
-  gone. Plain workspace folders follow scratch rules. Git repositories
-  inside package caches or under `CACHEDIR.TAG` are excluded.
+- After three idle days, sweep removes scratch with a verified settled T3
+  owner, eligible T3 worktrees with an owner, and OpenCode worktrees. After
+  seven, it removes ownerless scratch (including `~/dev/scratch`), T3
+  workspaces whose thread is gone, and linked worktrees under `~/dev`.
+  Active owners and unreadable owner state keep the workspace. An explicit
+  `sweep clean AGE` overrides the idle period; ownership checks still apply.
 - Before removing a workspace, save what Git would lose. Up to 100 MiB of
   uncommitted changes (excluding ignored files) and a detached unreferenced
   `HEAD` go on a never-pushed `sweep/wip/<date>-<name>` branch using a
   scratch index. A nested clone with unpushed commits, a stash, or saved
-  WIP gets a bundle under `$XDG_DATA_HOME/sweep/bundles`. Commits already on
-  the remote default branch need no copy. `sweep wip` lists saved work and
-  restore steps; `saved.json` tracks its 30-day retention.
+  WIP, and a bare repository with refs, get standalone bundles under
+  `$XDG_DATA_HOME/sweep/bundles`. Sweep restores and verifies each bundle
+  before removing the source. The same ref recovery applies to Git repositories
+  inside package caches, directories with `CACHEDIR.TAG`, and a linked worktree's
+  `.scratch/`, where working-file edits are disposable. `sweep wip` lists saved work
+  and restore steps, including commands to restore symbolic refs and replay
+  the full stash stack with its original messages. `saved.json` tracks its
+  30-day retention. Move signed IPAs, APKs, and other artifacts out of scratch
+  or keep the workspace if needed.
+- If a repository still owns an outside linked checkout, sweep keeps it and
+  shows the checkout's path. The checkout must pass the cleanup checks for
+  its own workspace first. The timer drops that exact registration when
+  removing the checkout and rechecks the waiting workspace in the same run.
+  Manual cleanup removes only the workspaces in its confirmed list.
 - Sweep removes worktrees in parallel while holding their Git worktree
   locks, and keeps any tree locked, moved, or changed since inspection.
-  Use `sudo -n` for files owned by another user. Delete a removed
+  Use `sudo -n` for files owned by another user after a complete scan.
+  Unreadable directories block cleanup. Delete a removed
   worktree's branch once the default branch contains it; otherwise forget
   the cleanup record after 60 days (`branches.json`).
 - Preserve anything sweep cannot verify. Too much unsaved data, a
-  broken or bare repository, or a nested worktree outside the workspace
+  broken repository, or a nested worktree outside the workspace
   warrants one notification until its state changes. A change to T3 data
   shape fails with a notification. `$XDG_STATE_HOME/sweep/reported.json`
   tracks notices. The transient `sweep-attention-*` unit keeps actions

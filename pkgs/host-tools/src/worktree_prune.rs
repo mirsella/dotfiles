@@ -11,10 +11,11 @@
 //!
 //! A candidate goes only when nothing uses it and Git work can be preserved.
 //! That includes uncommitted changes and commits, branches or stashes that
-//! would otherwise disappear. A worktree's root `.scratch/` is disposable:
-//! its contents still count as activity but are not saved. The first pass
-//! checks every candidate in parallel; a removal checks again against fresh state.
-use crate::salvage::{self, Save, Saved, Store, Watched};
+//! would otherwise disappear. Changes to working files in a worktree's root
+//! `.scratch/` are disposable and still count as activity.
+//! The first pass checks every candidate in parallel; removal checks again
+//! against fresh state.
+use crate::salvage::{self, Refs, Save, Store, Watched};
 use crate::{tree_scan, util};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -35,32 +36,35 @@ use std::{
 /// unpushed work, found once the candidate is idle past its retention and
 /// nothing uses it. Everything else is waiting: recent activity, an active
 /// owner, a process inside or a deliberate lock.
-#[derive(Debug)]
-pub(crate) struct Keep {
-    reason: String,
-    blocker: bool,
+#[derive(Debug, PartialEq)]
+pub(crate) struct Kept {
+    pub(crate) reason: String,
+    pub(crate) blocker: bool,
+    pub(crate) dependency: Option<PathBuf>,
 }
 
-impl fmt::Display for Keep {
+impl fmt::Display for Kept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.reason)
     }
 }
 
-impl std::error::Error for Keep {}
+impl std::error::Error for Kept {}
 
 pub(crate) fn keep(reason: impl Into<String>) -> anyhow::Error {
-    Keep {
+    Kept {
         reason: reason.into(),
         blocker: false,
+        dependency: None,
     }
     .into()
 }
 
 pub(crate) fn blocked(reason: impl Into<String>) -> anyhow::Error {
-    Keep {
+    Kept {
         reason: reason.into(),
         blocker: true,
+        dependency: None,
     }
     .into()
 }
@@ -82,13 +86,6 @@ macro_rules! block_unless {
     };
 }
 
-/// Why a candidate stays.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Kept {
-    pub(crate) reason: String,
-    pub(crate) blocker: bool,
-}
-
 /// What both passes agreed on, or why to keep the candidate.
 pub(crate) type Decision<T> = Result<std::result::Result<T, Kept>>;
 
@@ -104,10 +101,11 @@ pub(crate) fn agree<T: PartialEq>(first: T, second: Result<T>) -> Decision<T> {
 pub(crate) fn decide_once<T>(result: Result<T>) -> Decision<T> {
     match result {
         Ok(value) => Ok(Ok(value)),
-        Err(error) => match error.downcast_ref::<Keep>().map(|keep| keep.blocker) {
-            Some(blocker) => Ok(Err(Kept {
+        Err(error) => match error.downcast_ref::<Kept>() {
+            Some(keep) => Ok(Err(Kept {
                 reason: format!("{error:#}"),
-                blocker,
+                blocker: keep.blocker,
+                dependency: keep.dependency.clone(),
             })),
             None => Err(error),
         },
@@ -141,7 +139,9 @@ impl Report {
     ) {
         let path_text = path.display();
         match decision {
-            Ok(Err(Kept { reason, blocker })) => {
+            Ok(Err(Kept {
+                reason, blocker, ..
+            })) => {
                 self.kept += 1;
                 if blocker {
                     println!("Kept {label} {path_text}: {reason} [needs attention]");
@@ -231,9 +231,12 @@ pub(crate) fn candidates(root: &Path, depth: usize) -> Result<Option<(u64, Vec<P
 pub(crate) struct Nested {
     path: PathBuf,
     head: Option<String>,
-    /// The repository that keeps its branches, or None when that repository
-    /// goes with the candidate.
-    survivor: Option<PathBuf>,
+    common: PathBuf,
+    admin: PathBuf,
+    common_identity: (u64, u64),
+    save_changes: bool,
+    /// Remove the checkout registration separately when its repository survives.
+    external_registration: bool,
 }
 
 /// What must not change between the two passes over a candidate, and what
@@ -245,10 +248,18 @@ pub(crate) struct Fingerprint {
     modified: Option<SystemTime>,
     head: Option<String>,
     nested: Vec<Nested>,
+    repos: Vec<Repository>,
     /// Work to save before removal.
     saves: Vec<Save>,
     /// No owner is left to wait on, so it waits the orphan retention.
     pub(crate) orphan: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Repository {
+    repo: PathBuf,
+    identity: (u64, u64),
+    refs: Refs,
 }
 
 impl Fingerprint {
@@ -375,27 +386,31 @@ fn recently_changed(checkout: &Path, paths: &[PathBuf], cutoff: SystemTime) -> O
     })
 }
 
-/// The first branch, tag or remote-tracking branch that contains HEAD.
-fn kept_by(checkout: &Path) -> Result<String> {
+/// Whether HEAD is reachable from a ref that survives worktree removal.
+fn head_is_referenced(checkout: &Path) -> Result<bool> {
     // A checked-out branch keeps HEAD itself; only a detached HEAD needs
     // the history walk.
     let head = git(checkout, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
     if head.starts_with("refs/heads/") {
-        return Ok(head);
+        return Ok(true);
     }
-    git(
+    let refs = git_bytes(
         checkout,
         &[
             "for-each-ref",
-            "--count=1",
             "--contains",
             "HEAD",
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
+            "--format=%(refname)%00%(symref)",
+            "--exclude=refs/bisect/*",
+            "--exclude=refs/rewritten/*",
+            "--exclude=refs/worktree/*",
         ],
-    )
+    )?;
+    // Aliases can point to per-worktree refs. A shared target is listed in its
+    // own right, so only direct refs need to count here.
+    Ok(refs
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.ends_with(b"\0")))
 }
 
 fn common_dir(checkout: &Path) -> Result<PathBuf> {
@@ -404,6 +419,11 @@ fn common_dir(checkout: &Path) -> Result<PathBuf> {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?);
     Ok(common.canonicalize().unwrap_or(common))
+}
+
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata = path.symlink_metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 fn admin_dir(checkout: &Path) -> Result<PathBuf> {
@@ -417,6 +437,56 @@ fn locked(checkout: &Path) -> Result<bool> {
     Ok(admin_dir(checkout)?.join("locked").try_exists()?)
 }
 
+fn registered_gitdir(admin: &Path) -> Result<PathBuf> {
+    let pointer = admin.join("gitdir");
+    let target = fs::read(&pointer).with_context(|| format!("read {}", pointer.display()))?;
+    let target = target.strip_suffix(b"\n").unwrap_or(&target);
+    ensure!(
+        !target.contains(&0)
+            && Path::new(OsStr::from_bytes(target)).file_name() == Some(OsStr::new(".git")),
+        "invalid worktree pointer {}",
+        pointer.display()
+    );
+    Ok(admin.join(OsStr::from_bytes(target)))
+}
+
+fn verify_worktree_list(common: &Path, listed: &[&Path]) -> Result<()> {
+    let registrations = common.join("worktrees");
+    match registrations.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    for entry in fs::read_dir(registrations)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            continue;
+        }
+        let target = registered_gitdir(&entry.path())?;
+        let checkout = target
+            .parent()
+            .context("worktree pointer has no checkout")?;
+        ensure!(
+            listed.contains(&checkout)
+                || checkout
+                    .canonicalize()
+                    .is_ok_and(|path| listed.contains(&path.as_path())),
+            "Git omitted the worktree registration {} for {}",
+            entry.path().display(),
+            checkout.display()
+        );
+        ensure!(
+            target.symlink_metadata().is_ok_and(|info| info.is_file())
+                && admin_dir(checkout)?.canonicalize()? == entry.path().canonicalize()?,
+            "worktree registration {} has no matching checkout at {}",
+            entry.path().display(),
+            checkout.display()
+        );
+    }
+    Ok(())
+}
+
 fn check_outside_worktrees(candidate: &Path, repo: &Path, separate_git_dir: bool) -> Result<()> {
     let mut command = salvage::command(if separate_git_dir { candidate } else { repo });
     if separate_git_dir {
@@ -426,41 +496,58 @@ fn check_outside_worktrees(candidate: &Path, repo: &Path, separate_git_dir: bool
             .arg("--work-tree")
             .arg(candidate);
     }
-    let listed = util::command_output(command.args(["worktree", "list", "--porcelain", "-z"]))
-        .map_err(|error| {
-            blocked(format!(
-                "cannot list worktrees for {}: {error:#}",
-                repo.display()
-            ))
-        })?;
-    if let Some(outside) = listed
+    let unreadable = |error: anyhow::Error| {
+        blocked(format!(
+            "cannot verify worktrees for {}: {error:#}",
+            repo.display()
+        ))
+    };
+    let output = util::command_output(command.args(["worktree", "list", "--porcelain", "-z"]))
+        .map_err(unreadable)?;
+    let listed: Vec<_> = output
         .split(|&byte| byte == 0)
         .filter_map(|field| field.strip_prefix(b"worktree "))
         .map(|path| Path::new(OsStr::from_bytes(path)))
-        .find(|path| !path.starts_with(candidate) && !(separate_git_dir && *path == repo))
+        .collect();
+    let common = if separate_git_dir {
+        repo.to_owned()
+    } else {
+        common_dir(repo).map_err(unreadable)?
+    };
+    verify_worktree_list(&common, &listed).map_err(unreadable)?;
+    if let Some(outside) = listed
+        .into_iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_owned()))
+        .find(|path| !path.starts_with(candidate) && !(separate_git_dir && path == repo))
     {
-        return Err(blocked(format!(
-            "nested {} has a worktree outside at {}",
-            repo.display(),
-            outside.display()
-        )));
+        return Err(Kept {
+            reason: format!(
+                "nested {} has a worktree outside at {}",
+                repo.display(),
+                outside.display()
+            ),
+            blocker: true,
+            dependency: Some(outside),
+        }
+        .into());
     }
     Ok(())
 }
 
-/// Hold a checkout nested in `candidate` to the same rule as the candidate,
-/// and plan to save what it still holds unless it is disposable scratch.
+/// Inspect a nested checkout and save Git history; working-file changes
+/// are disposable in caches and a linked worktree's root scratch.
 fn check_nested(
     candidate: &Path,
+    removed_admin: Option<&Path>,
     checkout: &Path,
     cutoff: SystemTime,
-    discard: bool,
+    save_changes: bool,
 ) -> Result<(Nested, Vec<Save>)> {
     let name = checkout.display();
     let unreadable =
         |error: anyhow::Error| blocked(format!("cannot inspect nested {name}: {error:#}"));
     let passing = |error: anyhow::Error| {
-        if error.downcast_ref::<Keep>().is_some() {
+        if error.downcast_ref::<Kept>().is_some() {
             error
         } else {
             unreadable(error)
@@ -486,64 +573,51 @@ fn check_nested(
     }
     let head = git(checkout, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
     let common = common_dir(checkout).map_err(unreadable)?;
-    let local_repo = common.starts_with(candidate);
-    if local_repo {
+    let admin = admin_dir(checkout).map_err(unreadable)?;
+    let in_admin = removed_admin.is_some_and(|path| common.starts_with(path));
+    let local_repo = in_admin || common.starts_with(candidate);
+    if in_admin {
+        check_outside_worktrees(candidate, &common, true)?;
+    } else if local_repo {
         check_outside_worktrees(candidate, checkout, false)?;
     }
-    if discard {
-        let admin = admin_dir(checkout).map_err(unreadable)?;
-        return Ok((
-            Nested {
-                path: checkout.to_owned(),
-                head,
-                // A submodule or separate Git dir is not a linked worktree.
-                survivor: (!local_repo && admin.join("commondir").is_file()).then_some(common),
-            },
-            Vec::new(),
-        ));
-    }
+    let nested = Nested {
+        path: checkout.to_owned(),
+        head: head.clone(),
+        common: common.clone(),
+        // A submodule or separate Git dir is not a linked worktree.
+        external_registration: !local_repo && admin.join("commondir").try_exists()?,
+        admin,
+        common_identity: identity(&common)?,
+        save_changes,
+    };
     let mut saves = Vec::new();
-    if !status.is_empty() {
+    if save_changes && !status.is_empty() {
         saves.extend(salvage::plan_dirty(checkout, &status, &common).map_err(passing)?);
     }
-    if !local_repo {
-        // Its repository stays; only a HEAD on no ref would be lost.
-        if saves.is_empty() && head.is_some() && kept_by(checkout).map_err(unreadable)?.is_empty() {
-            saves.push(Save::Wip {
-                checkout: checkout.to_owned(),
-                repo: common.clone(),
-                dirty: false,
-            });
+    if saves.is_empty() && head.is_some() && !head_is_referenced(checkout).map_err(unreadable)? {
+        saves.push(Save::Wip {
+            checkout: checkout.to_owned(),
+            repo: common.clone(),
+            dirty: false,
+        });
+    }
+    if local_repo {
+        // Its repository goes too, with its branches, tags and stash: bundle it
+        // when any of that exists nowhere else.
+        let mut unpushed = vec!["rev-list", "--count", "--single-worktree", "--all"];
+        if head.is_some() {
+            unpushed.push("HEAD");
         }
-        return Ok((
-            Nested {
-                path: checkout.to_owned(),
-                head,
-                survivor: Some(common),
-            },
-            saves,
-        ));
+        unpushed.extend(["--not", "--remotes"]);
+        let unpushed = git(checkout, &unpushed).map_err(unreadable)?;
+        let stash =
+            git(checkout, &["for-each-ref", "--count=1", "refs/stash"]).map_err(unreadable)?;
+        if !saves.is_empty() || unpushed != "0" || !stash.is_empty() {
+            saves.push(Save::Bundle { repo: common });
+        }
     }
-    // Its repository goes too, with its branches, tags and stash: bundle it
-    // when any of that exists nowhere else.
-    let mut unpushed = vec!["rev-list", "--count", "--branches", "--tags"];
-    if head.is_some() {
-        unpushed.push("HEAD");
-    }
-    unpushed.extend(["--not", "--remotes"]);
-    let unpushed = git(checkout, &unpushed).map_err(unreadable)?;
-    let stash = git(checkout, &["for-each-ref", "--count=1", "refs/stash"]).map_err(unreadable)?;
-    if !saves.is_empty() || unpushed != "0" || !stash.is_empty() {
-        saves.push(Save::Bundle { repo: common });
-    }
-    Ok((
-        Nested {
-            path: checkout.to_owned(),
-            head,
-            survivor: None,
-        },
-        saves,
-    ))
+    Ok((nested, saves))
 }
 
 /// Walk a candidate without following symlinks: nothing modified since
@@ -589,9 +663,7 @@ pub(crate) fn inspect_tree(
             count => format!("{first} (and {} more)", count - 1),
         }));
     }
-    if let Some(first) = scan.unreadable.first()
-        && !salvage::root_available()
-    {
+    if let Some(first) = scan.unreadable.first() {
         return Err(blocked(match scan.unreadable.len() {
             1 => format!("{} is not readable", first.display()),
             count => format!(
@@ -601,17 +673,69 @@ pub(crate) fn inspect_tree(
             ),
         }));
     }
+    let removed_admin = linked.then(|| admin_dir(folder)).transpose()?;
     let mut nested = Vec::new();
     let mut saves = Vec::new();
-    for bare in &scan.scratch_bare {
-        check_outside_worktrees(folder, bare, false)?;
-    }
-    let scratch = folder.join(".scratch");
-    for checkout in &scan.checkouts {
-        let discard = linked && checkout.starts_with(&scratch);
-        let (found, save) = check_nested(folder, checkout, cutoff, discard)?;
+    for (checkout, save_changes) in &scan.checkouts {
+        let (found, save) = check_nested(
+            folder,
+            removed_admin.as_deref(),
+            checkout,
+            cutoff,
+            *save_changes,
+        )?;
         nested.push(found);
         saves.extend(save);
+    }
+
+    for repo in &scan.bare {
+        let identify = (|| {
+            Ok::<_, anyhow::Error>((
+                common_dir(repo)?,
+                git(repo, &["rev-parse", "--is-bare-repository"])?,
+            ))
+        })()
+        .map_err(|error| {
+            blocked(format!(
+                "cannot identify the Git repository at {}: {error:#}",
+                repo.display()
+            ))
+        })?;
+        block_unless!(
+            identify.0 == *repo
+                && (identify.1 == "true"
+                    || nested
+                        .iter()
+                        .any(|checkout| checkout.common == *repo && checkout.admin == *repo)),
+            "cannot identify the Git repository at {}",
+            repo.display()
+        );
+        check_outside_worktrees(folder, repo, false)?;
+    }
+    let mut repositories = scan.bare.clone();
+    if let Some(admin) = removed_admin {
+        repositories.extend(check_scratch_modules(folder, &admin)?);
+    }
+    let mut repos = Vec::new();
+    for repo in repositories {
+        let refs = salvage::refs(&repo).map_err(|error| {
+            blocked(format!(
+                "cannot inspect repository {}: {error:#}",
+                repo.display()
+            ))
+        })?;
+        if !refs.is_empty()
+            || saves
+                .iter()
+                .any(|save| matches!(save, Save::Wip { repo: source, .. } if source == &repo))
+        {
+            saves.push(Save::Bundle { repo: repo.clone() });
+        }
+        repos.push(Repository {
+            identity: identity(&repo)?,
+            repo,
+            refs,
+        });
     }
     saves.sort();
     saves.dedup();
@@ -621,6 +745,7 @@ pub(crate) fn inspect_tree(
         modified: Some(metadata.modified()?),
         head: None,
         nested,
+        repos,
         saves,
         orphan: false,
     })
@@ -637,7 +762,7 @@ pub(crate) struct Verdict {
 /// A worktree Git cannot read is broken, not removable.
 pub(crate) fn check_git(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
     check_git_unchecked(worktree, cutoff).map_err(|error| {
-        if error.downcast_ref::<Keep>().is_some() {
+        if error.downcast_ref::<Kept>().is_some() {
             error
         } else {
             blocked(format!("Git cannot inspect it: {error:#}"))
@@ -698,9 +823,8 @@ fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
     if !status.is_empty() {
         saves.extend(salvage::plan_dirty(worktree, &status, &repo)?);
     }
-    // Branches, tags and remote-tracking branches live in the shared
-    // repository and keep these commits; a HEAD on none of them needs saving.
-    if saves.is_empty() && kept_by(worktree)?.is_empty() {
+    // A detached HEAD that no shared ref can reach needs saving.
+    if saves.is_empty() && !head_is_referenced(worktree)? {
         saves.push(Save::Wip {
             checkout: worktree.to_owned(),
             repo,
@@ -712,8 +836,9 @@ fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
 
 /// Git removes the worktree's admin directory too. It can still hold
 /// submodule repositories after their gitlinks and checkouts were removed.
-fn check_scratch_modules(worktree: &Path, admin: &Path) -> Result<()> {
+fn check_scratch_modules(worktree: &Path, admin: &Path) -> Result<Vec<PathBuf>> {
     let mut modules = vec![admin.join("modules")];
+    let mut repos = Vec::new();
     let scratch = worktree.join(".scratch");
     while let Some(directory) = modules.pop() {
         let info = match directory.symlink_metadata() {
@@ -761,6 +886,7 @@ fn check_scratch_modules(worktree: &Path, admin: &Path) -> Result<()> {
                 check_outside_worktrees(worktree, &directory, true)?;
             }
             modules.push(directory.join("modules"));
+            repos.push(directory);
         } else {
             for entry in directory.read_dir()? {
                 let entry = entry?;
@@ -770,7 +896,8 @@ fn check_scratch_modules(worktree: &Path, admin: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    repos.sort();
+    Ok(repos)
 }
 
 /// What a worktree's check learns without its owner's state, so it can run
@@ -882,120 +1009,211 @@ pub(crate) fn git_activity(worktree: &Path) -> Option<(SystemTime, PathBuf)> {
         .max_by_key(|(time, _)| *time)
 }
 
-/// Drop the administrative entries of nested worktrees that went with a candidate.
-fn prune_nested(checked: &Fingerprint) -> Result<()> {
-    let survivors: BTreeSet<_> = checked
+/// The reason in the `locked` file of a worktree sweep is deleting.
+const REMOVING: &str = "sweep is removing this worktree";
+
+/// Hold an exact registration until its checkout is gone. Git's general
+/// `worktree prune` may leave a recent registration behind.
+struct RemovalLock<'a> {
+    checkout: &'a Path,
+    admin: &'a Path,
+}
+
+impl<'a> RemovalLock<'a> {
+    fn acquire(
+        checkout: &'a Path,
+        admin: &'a Path,
+        common: &Path,
+        head: Option<&str>,
+    ) -> Result<Self> {
+        let still_registered = || {
+            Ok::<_, anyhow::Error>(
+                registered_gitdir(admin)?.canonicalize()? == checkout.join(".git"),
+            )
+        };
+        ensure!(
+            admin.parent() == Some(common.join("worktrees").as_path())
+                && admin_dir(checkout)? == admin
+                && common_dir(checkout)? == common
+                && still_registered()?,
+            "{} is no longer a registered linked worktree",
+            checkout.display()
+        );
+        util::command_output(
+            salvage::command(common)
+                .args(["worktree", "lock", "--reason", REMOVING, "--"])
+                .arg(checkout),
+        )
+        .with_context(|| format!("lock worktree {}", checkout.display()))?;
+        let lock = Self { checkout, admin };
+        ensure!(
+            still_registered()?
+                && git(checkout, &["rev-parse", "--verify", "HEAD"])
+                    .ok()
+                    .as_deref()
+                    == head,
+            "{} changed while sweep locked it",
+            checkout.display()
+        );
+        Ok(lock)
+    }
+
+    fn forget(self) -> Result<()> {
+        ensure!(
+            !self.checkout.try_exists()?,
+            "{} reappeared during cleanup",
+            self.checkout.display()
+        );
+        salvage::remove_tree(self.admin)
+    }
+}
+
+impl Drop for RemovalLock<'_> {
+    fn drop(&mut self) {
+        let lock = self.admin.join("locked");
+        if fs::read_to_string(&lock).is_ok_and(|reason| reason.trim_end() == REMOVING)
+            && let Err(error) = fs::remove_file(&lock)
+        {
+            eprintln!("host-tools: unlock {}: {error}", self.checkout.display());
+        }
+    }
+}
+
+fn remove_checked_tree(
+    workspace: &Path,
+    removed_admin: Option<&Path>,
+    checked: &Fingerprint,
+    bundled: BTreeMap<PathBuf, Refs>,
+) -> Result<()> {
+    let own_git = removed_admin.map(|_| workspace.join(".git"));
+    let scan = tree_scan::scan(workspace, checked.device, own_git.as_deref(), None, false)?;
+    if let Some(path) = scan.unreadable.first() {
+        return Err(blocked(format!("{} is not readable", path.display())));
+    }
+    let mut repositories = scan.bare.clone();
+    if let Some(admin) = removed_admin {
+        repositories.extend(check_scratch_modules(workspace, admin)?);
+    }
+    ensure!(
+        !scan.vanished
+            && scan.problems.is_empty()
+            && scan
+                .checkouts
+                .iter()
+                .map(|(path, save_changes)| (path, *save_changes))
+                .eq(checked
+                    .nested
+                    .iter()
+                    .map(|nested| (&nested.path, nested.save_changes)))
+            && repositories
+                .iter()
+                .eq(checked.repos.iter().map(|repo| &repo.repo)),
+        "{} changed Git layout while sweep saved it",
+        workspace.display()
+    );
+    let locks = checked
         .nested
         .iter()
-        .filter_map(|nested| nested.survivor.as_ref())
-        .collect();
-    for common in survivors {
-        util::command_output(
-            Command::new("git")
-                .arg("-C")
-                .arg(common)
-                .args(["worktree", "prune"]),
-        )?;
+        .filter(|nested| nested.external_registration)
+        .map(|nested| {
+            RemovalLock::acquire(
+                &nested.path,
+                &nested.admin,
+                &nested.common,
+                nested.head.as_deref(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for nested in &checked.nested {
+        ensure!(
+            common_dir(&nested.path)? == nested.common
+                && admin_dir(&nested.path)? == nested.admin
+                && identity(&nested.common)? == nested.common_identity,
+            "{} changed while sweep saved it",
+            nested.path.display()
+        );
+        if removed_admin.is_some_and(|admin| nested.common.starts_with(admin)) {
+            check_outside_worktrees(workspace, &nested.common, true)?;
+        } else if nested.common.starts_with(workspace) {
+            check_outside_worktrees(workspace, &nested.path, false)?;
+        }
+    }
+    for repo in &checked.repos {
+        ensure!(
+            identity(&repo.repo)? == repo.identity,
+            "{} was replaced",
+            repo.repo.display()
+        );
+        if repo.repo.starts_with(workspace) {
+            check_outside_worktrees(workspace, &repo.repo, false)?;
+        }
+        if !bundled.contains_key(&repo.repo) {
+            ensure!(
+                salvage::verified_refs(&repo.repo)?.is_empty(),
+                "{} has unsaved refs",
+                repo.repo.display()
+            );
+        }
+    }
+    for (repo, refs) in bundled {
+        ensure!(
+            salvage::verified_refs(&repo)? == refs,
+            "{} changed after bundling",
+            repo.display()
+        );
+    }
+    ensure!(
+        identity(workspace)? == (checked.device, checked.inode),
+        "{} was moved or replaced while sweep saved it",
+        workspace.display()
+    );
+    check_in_use(workspace)?;
+    salvage::remove_tree(workspace)?;
+    for lock in locks {
+        lock.forget()?;
     }
     Ok(())
 }
 
-/// What removing a workspace left behind on purpose: saved work, and the
-/// branch to delete once merged.
-#[derive(Debug, Default)]
-pub(crate) struct Outcome {
-    pub(crate) saved: Vec<Saved>,
-    pub(crate) watched: Option<Watched>,
-}
-
-/// Remove a checked linked worktree after saving what it holds.
-/// The reason in the `locked` file of a worktree sweep is deleting.
-const REMOVING: &str = "sweep is removing this worktree";
-
 fn remove(
     worktree: &Path,
     checked: Fingerprint,
-    store: &Store,
+    store: &Store<'_>,
     expected_common: Option<&Path>,
-) -> Result<Outcome> {
+) -> Result<Option<Watched>> {
     let common = common_dir(worktree)?;
     ensure!(
         expected_common.is_none_or(|expected| expected == common),
         "{} no longer belongs to the repository that listed it",
         worktree.display()
     );
-    let admin =
-        PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?;
-    let dot_git = worktree.join(".git");
-    let gitdir = fs::read_to_string(admin.join("gitdir")).ok();
-    ensure!(
-        admin.parent() == Some(common.join("worktrees").as_path())
-            && gitdir.as_deref().is_some_and(|gitdir| {
-                admin
-                    .join(gitdir.trim_end_matches('\n'))
-                    .canonicalize()
-                    .is_ok_and(|target| target == dot_git)
-            }),
-        "{} is no longer a registered linked worktree",
-        worktree.display()
-    );
-    let saved = salvage::apply(worktree, &checked.saves, store, true)?;
+    let admin = admin_dir(worktree)?;
+    let lock = RemovalLock::acquire(worktree, &admin, &common, checked.head.as_deref())?;
+    let bundled = salvage::apply(worktree, &checked.saves, store, true)?;
     let watched = salvage::watch(worktree, &common);
-    // What `git worktree remove` does, without its single-threaded delete.
-    // Sweep's own lock fails if anyone locked the worktree meanwhile. While it
-    // holds, Git neither moves the worktree nor prunes or reuses its entry, so
-    // the checks below stay true until both are gone.
-    let path = worktree.to_str().context("worktree path is not UTF-8")?;
-    git(&common, &["worktree", "lock", "--reason", REMOVING, path])
-        .with_context(|| format!("{} was locked while sweep saved it", worktree.display()))?;
-    let removed = (|| {
-        let now = fs::symlink_metadata(worktree)?;
+    // Like Git, a tree inspected clean must still be clean: a late edit
+    // would otherwise go unsaved.
+    let saved_dirty = checked.saves.iter().any(
+        |save| matches!(save, Save::Wip { checkout, dirty: true, .. } if checkout == worktree),
+    );
+    if !saved_dirty {
+        let mut late = changes(worktree)?;
+        late.retain(|path| !path.starts_with(".scratch"));
         ensure!(
-            (now.dev(), now.ino()) == (checked.device, checked.inode)
-                && fs::read_to_string(admin.join("gitdir")).ok() == gitdir,
-            "{} was moved or replaced while sweep saved it",
+            late.is_empty(),
+            "{} changed while sweep saved it",
             worktree.display()
         );
-        // Like Git, a tree inspected clean must still be clean: a late edit
-        // would otherwise go unsaved.
-        let saved_dirty = checked.saves.iter().any(
-            |save| matches!(save, Save::Wip { checkout, dirty: true, .. } if checkout == worktree),
-        );
-        if !saved_dirty {
-            let mut late = changes(worktree)?;
-            late.retain(|path| !path.starts_with(".scratch"));
-            ensure!(
-                late.is_empty(),
-                "{} changed while sweep saved it",
-                worktree.display()
-            );
-        }
-        salvage::remove_tree(worktree)?;
-        salvage::remove_tree(&admin)
-    })();
-    if removed.is_err()
-        && fs::read_to_string(admin.join("locked"))
-            .is_ok_and(|reason| reason.trim_end() == REMOVING)
-    {
-        // Release it so a later run can retry; a failed release only keeps it.
-        if let Err(error) = fs::remove_file(admin.join("locked")) {
-            eprintln!("host-tools: unlock {}: {error}", worktree.display());
-        }
     }
-    removed?;
-    prune_nested(&checked)?;
-    Ok(Outcome { saved, watched })
+    remove_checked_tree(worktree, Some(&admin), &checked, bundled)?;
+    lock.forget()?;
+    Ok(watched)
 }
 
 /// Remove a checked plain folder after saving what it holds.
-pub(crate) fn remove_folder(folder: &Path, checked: Fingerprint, store: &Store) -> Result<Outcome> {
-    let saved = salvage::apply(folder, &checked.saves, store, false)?;
-    salvage::remove_tree(folder)?;
-    prune_nested(&checked)?;
-    Ok(Outcome {
-        saved,
-        watched: None,
-    })
+pub(crate) fn remove_folder(folder: &Path, checked: Fingerprint, store: &Store<'_>) -> Result<()> {
+    let bundled = salvage::apply(folder, &checked.saves, store, false)?;
+    remove_checked_tree(folder, None, &checked, bundled)
 }
 
 /// Keep a folder an OpenCode session used since `since`; `sessions` holds
@@ -1113,7 +1331,7 @@ impl Kind {
 
     /// Whether checking it needs T3's state: T3 threads run in ~/dev too.
     pub(crate) fn needs_t3(self) -> bool {
-        matches!(self, Self::T3Scratch | Self::T3Worktree | Self::Dev)
+        !matches!(self, Self::OpenCode)
     }
 }
 
@@ -1132,7 +1350,11 @@ struct DevRegistration {
     common: Arc<Path>,
 }
 
-fn remove_candidate(candidate: &Candidate, checked: Fingerprint, store: &Store) -> Result<Outcome> {
+fn remove_candidate(
+    candidate: &Candidate,
+    checked: Fingerprint,
+    store: &Store<'_>,
+) -> Result<Option<Watched>> {
     let Candidate {
         kind, path, dev, ..
     } = candidate;
@@ -1155,7 +1377,8 @@ fn remove_candidate(candidate: &Candidate, checked: Fingerprint, store: &Store) 
     } else if kind.linked() && dot_git.is_file() {
         remove(path, checked, store, None)
     } else {
-        remove_folder(path, checked, store)
+        remove_folder(path, checked, store)?;
+        Ok(None)
     }
 }
 
@@ -1209,45 +1432,83 @@ pub(crate) fn first_pass(
         Some(reason) => Ok(Err(Kept {
             reason,
             blocker: false,
+            dependency: None,
         })),
         None => decide_once(check(candidate, cutoff(candidate.kind))),
     })
 }
 
 /// Check each candidate the first pass would remove again, against fresh
-/// state, remove it when both agree, and record every outcome. Saved work
-/// goes to `bundles` and notes `note(path)`.
+/// state, remove it when both agree, and record every outcome. A parent
+/// waiting on an outside checkout can be rechecked once that checkout goes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn confirm(
+pub(crate) fn confirm<'a>(
     candidates: &[Candidate],
     first: Vec<Decision<Fingerprint>>,
     cutoff: &dyn Fn(Kind) -> SystemTime,
     check: &dyn Fn(&Candidate, SystemTime) -> Result<Fingerprint>,
     dry_run: bool,
     reports: &mut BTreeMap<Kind, Report>,
-    bundles: &Path,
-    note: &dyn Fn(&Path) -> String,
-    outcomes: &mut Vec<Outcome>,
+    store: &dyn Fn(&Path) -> Store<'a>,
+    watched: &mut Vec<Watched>,
 ) {
-    for (candidate, decision) in candidates.iter().zip(first) {
-        let decision = match decision {
-            Ok(Ok(checked)) if !dry_run => agree(checked, check(candidate, cutoff(candidate.kind))),
-            other => other,
-        };
+    let mut pending: Vec<_> = candidates.iter().zip(first).collect();
+    let mut dependencies = Vec::new();
+    loop {
+        let mut removed = Vec::new();
+        for (candidate, decision) in pending {
+            let kind = candidate.kind;
+            let decision = match decision {
+                Ok(Ok(checked)) if !dry_run => agree(checked, check(candidate, cutoff(kind))),
+                other => other,
+            };
+            let decision = match decision {
+                Ok(Err(kept)) if !dry_run && kept.dependency.is_some() => {
+                    dependencies.push((candidate, kept));
+                    continue;
+                }
+                other => other,
+            };
+            reports.entry(kind).or_default().settle(
+                kind.label(),
+                &candidate.path,
+                dry_run,
+                decision,
+                |path, checked| {
+                    watched.extend(remove_candidate(candidate, checked, &store(path))?);
+                    removed.push(path.to_owned());
+                    Ok(())
+                },
+            );
+        }
+        let (ready, waiting) = dependencies
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, kept)| {
+                let path = kept.dependency.as_ref().expect("deferred outside worktree");
+                removed.iter().any(|removed| path.starts_with(removed))
+            });
+        dependencies = waiting;
+        pending = ready
+            .into_iter()
+            .map(|(candidate, _)| {
+                (
+                    candidate,
+                    decide_once(check(candidate, cutoff(candidate.kind))),
+                )
+            })
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+    }
+    for (candidate, kept) in dependencies {
         let kind = candidate.kind;
-        reports.entry(kind).or_default().settle(
+        reports.entry(kind).or_default().settle::<Fingerprint>(
             kind.label(),
             &candidate.path,
             dry_run,
-            decision,
-            |path, checked| {
-                let store = Store {
-                    bundles: bundles.to_owned(),
-                    note: note(path),
-                };
-                outcomes.push(remove_candidate(candidate, checked, &store)?);
-                Ok(())
-            },
+            Ok(Err(kept)),
+            |_, _| unreachable!("outside worktree still blocks removal"),
         );
     }
 }
@@ -1390,8 +1651,10 @@ pub(crate) fn dev_candidates(dev: &Path) -> Result<Vec<Candidate>> {
 
 /// Newest session update per OpenCode session directory.
 pub(crate) fn session_activity(database: &Path) -> Result<Vec<(PathBuf, SystemTime)>> {
-    if !database.exists() {
-        return Ok(Vec::new());
+    match database.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     }
     let output = util::command_output(
         Command::new("sqlite3")
@@ -1436,7 +1699,7 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        static OUTCOMES: std::cell::RefCell<Vec<Outcome>> = const { std::cell::RefCell::new(Vec::new()) };
+        static WATCHED: std::cell::RefCell<Vec<Watched>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     fn run(
@@ -1449,7 +1712,8 @@ mod tests {
         let first = first_pass(&candidates, &|_| cutoff, &|_| None, check);
         let mut reports = BTreeMap::new();
         let bundles = BUNDLES.with(|dir| dir.clone());
-        let mut outcomes = Vec::new();
+        let index = bundles.join("saved.json");
+        let mut watched = Vec::new();
         confirm(
             &candidates,
             first,
@@ -1457,11 +1721,14 @@ mod tests {
             check,
             dry_run,
             &mut reports,
-            &bundles,
-            &|path| format!("test of {}", path.display()),
-            &mut outcomes,
+            &|path| Store {
+                bundles: &bundles,
+                note: format!("test of {}", path.display()),
+                index: &index,
+            },
+            &mut watched,
         );
-        OUTCOMES.with(|all| all.borrow_mut().extend(outcomes));
+        WATCHED.with(|all| all.borrow_mut().extend(watched));
         let mut failures = Vec::new();
         for (kind, report) in reports {
             if let Err(error) = report.finish(kind.plural(), dry_run, blocked) {
@@ -1573,7 +1840,17 @@ mod tests {
 
     /// Age a whole tree, as an untouched worktree would be.
     fn age(path: &Path, time: SystemTime) -> Result<()> {
-        if fs::symlink_metadata(path)?.is_dir() {
+        let info = fs::symlink_metadata(path)?;
+        if info.is_symlink() {
+            let seconds = time.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+            util::command_output(
+                Command::new("touch")
+                    .args(["-h", "-m", "-d", &format!("@{seconds}"), "--"])
+                    .arg(path),
+            )?;
+            return Ok(());
+        }
+        if info.is_dir() {
             for entry in fs::read_dir(path)? {
                 age(&entry?.path(), time)?;
             }
@@ -1636,8 +1913,9 @@ mod tests {
             )
         };
         let store = Store {
-            bundles: base.join("bundles"),
+            bundles: &base.join("bundles"),
             note: String::new(),
+            index: &base.join("saved.json"),
         };
 
         let checked = check()?;
@@ -1651,11 +1929,7 @@ mod tests {
         let checked = check()?;
         run_git(&checkout, &["worktree", "lock", worktree.to_str().unwrap()])?;
         let error = remove(&worktree, checked, &store, None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("was locked while sweep saved it")
-        );
+        assert!(error.to_string().contains("lock worktree"));
         assert!(worktree.exists() && admin.join("locked").exists());
         run_git(
             &checkout,
@@ -1817,12 +2091,12 @@ mod tests {
                 .any(|branch| branch.ends_with("-nested-dirty-inner"))
         );
         // The unpushed clone left a bundle with its commit.
-        let outcomes = OUTCOMES.with(|all| std::mem::take(&mut *all.borrow_mut()));
-        let bundle = outcomes
+        let saved: Vec<salvage::Saved> =
+            util::load_json(&BUNDLES.with(|dir| dir.join("saved.json")))?;
+        let bundle = saved
             .iter()
-            .flat_map(|outcome| &outcome.saved)
             .find_map(|saved| match &saved.place {
-                salvage::Place::Bundle { file } => Some(file.clone()),
+                salvage::Place::Bundle { file, .. } => Some(file.clone()),
                 salvage::Place::Branch { .. } => None,
             })
             .context("no bundle for the unpushed clone")?;
@@ -1840,12 +2114,8 @@ mod tests {
         )?;
         assert_eq!(git(&restored, &["log", "-1", "--format=%s"])?, "local");
         // Removing a worktree on a branch watches that branch for deletion.
-        assert!(outcomes.iter().any(|outcome| {
-            outcome
-                .watched
-                .as_ref()
-                .is_some_and(|watched| watched.branch == "feature")
-        }));
+        let watched = WATCHED.with(|all| std::mem::take(&mut *all.borrow_mut()));
+        assert!(watched.iter().any(|entry| entry.branch == "feature"));
         let _ = fs::remove_dir_all(BUNDLES.with(|dir| dir.clone()));
         Ok(())
     }
@@ -1874,8 +2144,8 @@ mod tests {
         add_worktree(&checkout, &worktree, None)?;
         let scratch = worktree.join(".scratch");
         fs::create_dir(&scratch)?;
-        // Reproduce a package manager's bare mirror and a dirty reference
-        // clone, neither ignored by the outer Git repository.
+        // A bare mirror and a dirty reference clone are both recoverable
+        // repositories, even when their working files are disposable.
         run_git(
             &scratch,
             &[
@@ -1885,6 +2155,10 @@ mod tests {
                 remote.to_str().unwrap(),
                 "mirror",
             ],
+        )?;
+        fs::write(
+            scratch.join("mirror/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
         )?;
         run_git(
             &scratch,
@@ -1931,7 +2205,17 @@ mod tests {
         );
         age(&scratch, old)?;
         let checked = check()?;
-        assert!(checked.saves.is_empty(), "{:?}", checked.saves);
+        assert_eq!(
+            checked.saves,
+            [
+                Save::Bundle {
+                    repo: scratch.join("mirror"),
+                },
+                Save::Bundle {
+                    repo: reference.join(".git"),
+                },
+            ]
+        );
         assert!(!checked.orphan);
         // Without an owner the files must predate the orphan cutoff too.
         let orphaned =
@@ -1962,17 +2246,21 @@ mod tests {
         age(&worktree, old)?;
         let checked = check()?;
         let store = Store {
-            bundles: base.join("bundles"),
+            bundles: &base.join("bundles"),
             note: String::new(),
+            index: &base.join("saved.json"),
         };
-        let outcome = remove(&worktree, checked, &store, None)?;
+        remove(&worktree, checked, &store, None)?;
         assert!(!worktree.exists());
-        let [saved] = outcome.saved.as_slice() else {
-            panic!("expected only a WIP branch, got {:?}", outcome.saved);
-        };
-        let salvage::Place::Branch { commit, .. } = &saved.place else {
-            panic!("expected a WIP branch, got {:?}", saved.place);
-        };
+        let entries: Vec<salvage::Saved> = util::load_json(store.index)?;
+        assert_eq!(entries.len(), 3);
+        let commit = entries
+            .iter()
+            .find_map(|saved| match &saved.place {
+                salvage::Place::Branch { commit, .. } => Some(commit),
+                _ => None,
+            })
+            .context("missing outer WIP branch")?;
         let saved_file = |path| git(&checkout, &["show", &format!("{commit}:{path}")]);
         assert_eq!(saved_file("code/notes.txt")?, "save me too");
         // A global `.scratch/` rule ignores nested ones too, like any ignored file.
@@ -1982,7 +2270,7 @@ mod tests {
         );
         assert_eq!(saved_file(".scratch/tracked.txt")?, "committed");
         assert!(saved_file(".scratch/reference").is_err());
-        assert!(!store.bundles.exists());
+        assert_eq!(fs::read_dir(store.bundles)?.count(), 2);
         Ok(())
     }
 
@@ -2050,40 +2338,166 @@ mod tests {
         let device = worktree.metadata()?.dev();
         let cutoff = old + Duration::from_secs(86_400);
         let check = || check_worktree(&worktree, device, cutoff, cutoff, || Ok(false), None);
-        let checked = check()?;
-        assert!(checked.saves.is_empty());
         let module = worktree.join(".scratch/module");
         let repo = admin_dir(&module)?;
+        assert!(
+            check()?
+                .saves
+                .contains(&Save::Bundle { repo: repo.clone() })
+        );
+        run_git(&module, &["checkout", "--detach"])?;
+        fs::write(module.join("checkpoint.txt"), "preserve this checkpoint\n")?;
+        run_git(&module, &["add", "checkpoint.txt"])?;
+        run_git(&module, &["commit", "--quiet", "-m", "preserve module"])?;
+        let head = git(&module, &["rev-parse", "HEAD"])?;
         let outside = base.join("outside");
         add_worktree(&module, &outside, None)?;
+        age(&worktree, old)?;
         age(&checkout.join(".git/worktrees"), old)?;
         let kept = decide_once(check())?.expect_err("the module owns an outside worktree");
-        assert!(kept.blocker && kept.reason.contains("has a worktree outside"));
+        assert!(
+            kept.blocker && kept.reason.contains("has a worktree outside"),
+            "{kept:?}"
+        );
 
         // Removing the gitlink leaves the module repository in the admin directory.
-        run_git(&worktree, &["rm", "--quiet", ".scratch/module"])?;
+        run_git(&worktree, &["rm", "--quiet", "--force", ".scratch/module"])?;
         run_git(&worktree, &["commit", "--quiet", "-m", "remove submodule"])?;
         age(&worktree, old)?;
         age(&checkout.join(".git/worktrees"), old)?;
         let kept = decide_once(check())?.expect_err("the retired module still owns a worktree");
-        assert!(kept.blocker && kept.reason.contains("has a worktree outside"));
+        assert!(
+            kept.blocker && kept.reason.contains("has a worktree outside"),
+            "{kept:?}"
+        );
         util::command_output(
             salvage::command(&worktree)
                 .arg("--git-dir")
-                .arg(repo)
+                .arg(&repo)
                 .arg("--work-tree")
                 .arg(&worktree)
                 .args(["worktree", "remove"])
                 .arg(&outside),
         )?;
         let checked = check()?;
-        assert!(checked.saves.is_empty());
+        assert!(checked.saves.contains(&Save::Bundle { repo: repo.clone() }));
         let store = Store {
-            bundles: base.join("bundles"),
+            bundles: &base.join("bundles"),
             note: String::new(),
+            index: &base.join("saved.json"),
         };
         remove(&worktree, checked, &store, None)?;
         assert!(!worktree.exists());
+        assert!(!repo.exists());
+        let entries: Vec<salvage::Saved> = util::load_json(store.index)?;
+        let [saved] = entries.try_into().expect("expected one bundle");
+        let salvage::Place::Bundle { file, .. } = saved.place else {
+            panic!("expected a bundle");
+        };
+        let restored = base.join("restored.git");
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--mirror",
+                file.to_str().unwrap(),
+                restored.to_str().unwrap(),
+            ],
+        )?;
+        git(
+            &restored,
+            &["cat-file", "-e", &format!("{head}:checkpoint.txt")],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn saves_a_checkout_with_separate_git_metadata_in_a_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = fs::canonicalize(temp.path())?;
+        let workspace = base.join("workspace");
+        let repo = workspace.join("target/checkpoint.git");
+        let checkout = workspace.join("checkout");
+        fs::create_dir_all(repo.parent().unwrap())?;
+        run_git(
+            &base,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                repo.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        )?;
+        fs::write(
+            checkout.join("checkpoint.txt"),
+            "preserve this checkpoint\n",
+        )?;
+        run_git(&checkout, &["add", "checkpoint.txt"])?;
+        run_git(
+            &checkout,
+            &["commit", "--quiet", "-m", "preserve checkpoint"],
+        )?;
+        let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+        age(&workspace, old)?;
+        let checked = inspect_tree(
+            &workspace,
+            workspace.metadata()?.dev(),
+            old + Duration::from_secs(86_400),
+            false,
+        )?;
+        let store = Store {
+            bundles: &base.join("bundles"),
+            note: String::new(),
+            index: &base.join("saved.json"),
+        };
+        remove_folder(&workspace, checked, &store)?;
+        assert!(!workspace.exists());
+        let entries: Vec<salvage::Saved> = util::load_json(store.index)?;
+        assert!(matches!(
+            entries.as_slice(),
+            [salvage::Saved {
+                place: salvage::Place::Bundle { .. },
+                ..
+            }]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_separate_git_metadata_for_an_outside_primary_checkout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = fs::canonicalize(temp.path())?;
+        let workspace = base.join("workspace");
+        let repo = workspace.join("target/checkpoint.git");
+        let primary = base.join("primary");
+        fs::create_dir_all(repo.parent().unwrap())?;
+        run_git(
+            &base,
+            &[
+                "init",
+                "--quiet",
+                "--initial-branch=main",
+                "--separate-git-dir",
+                repo.to_str().unwrap(),
+                primary.to_str().unwrap(),
+            ],
+        )?;
+        run_git(
+            &primary,
+            &["commit", "--quiet", "--allow-empty", "-m", "root"],
+        )?;
+        add_worktree(&primary, &workspace.join("linked"), None)?;
+        let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+        age(&workspace, old)?;
+        let kept = decide_once(inspect_tree(
+            &workspace,
+            workspace.metadata()?.dev(),
+            old + Duration::from_secs(86_400),
+            false,
+        ))?
+        .expect_err("the primary checkout is outside the workspace");
+        assert!(kept.blocker && kept.reason.contains("cannot identify the Git repository"));
         Ok(())
     }
 
@@ -2114,6 +2528,207 @@ mod tests {
             !kept.blocker && kept.reason.contains("changed recently"),
             "{kept:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_repositories_created_during_recovery() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+        age(&workspace, old)?;
+        let checked = inspect_tree(
+            &workspace,
+            identity(&workspace)?.0,
+            SystemTime::now(),
+            false,
+        )?;
+        run_git(&workspace, &["init", "--bare", "new.git"])?;
+        let error = remove_checked_tree(&workspace, None, &checked, BTreeMap::new()).unwrap_err();
+        assert!(error.to_string().contains("changed Git layout"));
+        assert!(workspace.join("new.git/HEAD").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn an_alias_to_a_worktree_ref_does_not_protect_detached_head() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_, source) = repository(&base)?;
+        let checkout = base.join("detached");
+        add_worktree(&source, &checkout, None)?;
+        run_git(&checkout, &["checkout", "--detach"])?;
+        run_git(
+            &checkout,
+            &["commit", "--quiet", "--allow-empty", "-m", "unreferenced"],
+        )?;
+        run_git(&checkout, &["update-ref", "refs/worktree/keep", "HEAD"])?;
+        run_git(
+            &checkout,
+            &["symbolic-ref", "refs/keep/alias", "refs/worktree/keep"],
+        )?;
+        assert!(!head_is_referenced(&checkout)?);
+        run_git(&checkout, &["update-ref", "refs/keep/archive", "HEAD"])?;
+        assert!(head_is_referenced(&checkout)?);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_a_bare_repository_with_an_unreadable_worktree_registration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_, source) = repository(&base)?;
+        let parent = base.join("parent");
+        fs::create_dir(&parent)?;
+        let bare = parent.join("repo.git");
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        )?;
+        let outside = base.join("outside");
+        add_worktree(&bare, &outside, Some("local"))?;
+        run_git(&bare, &["worktree", "lock", outside.to_str().unwrap()])?;
+        let admin = admin_dir(&outside)?;
+        let inside = parent.join("checkout");
+        fs::rename(&outside, &inside)?;
+        fs::write(admin.join("gitdir"), format!("{}/.git\n", inside.display()))?;
+        assert!(check_outside_worktrees(&parent, &bare, false).is_ok());
+        fs::rename(&inside, &outside)?;
+        let error = check_outside_worktrees(&parent, &bare, false).unwrap_err();
+        assert!(error.to_string().contains("has no matching checkout"));
+        fs::remove_file(admin.join("gitdir"))?;
+        assert!(
+            !git(&bare, &["worktree", "list", "--porcelain"])?.contains(outside.to_str().unwrap())
+        );
+        let error = check_outside_worktrees(&parent, &bare, false).unwrap_err();
+        assert!(error.to_string().contains("cannot verify worktrees"));
+        assert!(error.to_string().contains("gitdir"));
+        Ok(())
+    }
+
+    #[test]
+    fn removes_outside_checkout_before_bundling_its_bare_repository() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_, source) = repository(&base)?;
+        let parent = base.join("parent");
+        add_worktree(&source, &parent, None)?;
+        let bare = parent.join(".scratch/.build/redirect.git");
+        fs::create_dir_all(bare.parent().unwrap())?;
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        )?;
+        assert!(bare.join("objects/info/alternates").is_file());
+        let child = base.join("child");
+        let checkout = child.join("checkout");
+        add_worktree(&bare, &checkout, Some("local"))?;
+        run_git(
+            &checkout,
+            &["commit", "--quiet", "--allow-empty", "-m", "preserve me"],
+        )?;
+        run_git(&bare, &["tag", "checkpoint", "local"])?;
+        run_git(&bare, &["branch", "alias-target", "local"])?;
+        fs::remove_file(bare.join("HEAD"))?;
+        std::os::unix::fs::symlink("refs/heads/alias-target", bare.join("HEAD"))?;
+        run_git(
+            &bare,
+            &[
+                "symbolic-ref",
+                "refs/remotes/saved/HEAD",
+                "refs/heads/alias-target",
+            ],
+        )?;
+        run_git(&bare, &["worktree", "lock", checkout.to_str().unwrap()])?;
+
+        let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+        let cutoff = old + Duration::from_secs(86_400);
+        let device = base.metadata()?.dev();
+        let check = |candidate: &Candidate, cutoff| {
+            if candidate.kind == Kind::T3Worktree {
+                check_worktree(&candidate.path, device, cutoff, cutoff, || Ok(false), None)
+            } else {
+                inspect_tree(&candidate.path, device, cutoff, false)
+            }
+        };
+        let candidates = || {
+            vec![
+                Candidate {
+                    kind: Kind::T3Worktree,
+                    path: parent.clone(),
+                    device,
+                    dev: None,
+                },
+                Candidate {
+                    kind: Kind::TaskScratch,
+                    path: child.clone(),
+                    device,
+                    dev: None,
+                },
+            ]
+        };
+        let age_workspaces = || -> Result<()> {
+            age(&parent, old)?;
+            age(&child, old)?;
+            age(&source.join(".git/worktrees"), old)
+        };
+        age_workspaces()?;
+        let mut blocked = Vec::new();
+        run(candidates(), cutoff, &check, false, &mut blocked)?;
+        assert!(parent.exists() && checkout.exists());
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].reason.contains(checkout.to_str().unwrap()));
+
+        run_git(&bare, &["worktree", "unlock", checkout.to_str().unwrap()])?;
+        age_workspaces()?;
+        let expected = salvage::refs(&bare)?;
+        blocked.clear();
+        run(candidates(), cutoff, &check, false, &mut blocked)?;
+        assert!(blocked.is_empty());
+        assert!(!parent.exists() && !child.exists());
+        let bundles = BUNDLES.with(|dir| dir.clone());
+        let saved: Vec<salvage::Saved> = util::load_json(&bundles.join("saved.json"))?;
+        let [
+            salvage::Saved {
+                place: salvage::Place::Bundle { file, links, stash },
+                ..
+            },
+        ] = saved.as_slice()
+        else {
+            panic!("expected only a bundle, got {saved:?}");
+        };
+        fs::remove_dir_all(&source)?;
+        let restored = base.join("restored.git");
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--mirror",
+                file.to_str().unwrap(),
+                restored.to_str().unwrap(),
+            ],
+        )?;
+        for args in links.commands(stash) {
+            run_git(&restored, &args)?;
+        }
+        assert_eq!(salvage::refs(&restored)?, expected);
+        assert_eq!(
+            git(&restored, &["log", "-1", "--format=%s", "local"])?,
+            "preserve me"
+        );
+        fs::remove_dir_all(bundles)?;
         Ok(())
     }
 
@@ -2216,8 +2831,9 @@ mod tests {
             None,
         )?;
         let store = Store {
-            bundles: base.join("bundles"),
+            bundles: &base.join("bundles"),
             note: String::new(),
+            index: &base.join("saved.json"),
         };
         let error = remove(&stale, checked, &store, None).unwrap_err();
         assert!(
@@ -2235,6 +2851,7 @@ mod tests {
             Err(Kept {
                 reason: reason.to_owned(),
                 blocker: false,
+                dependency: None,
             })
         }
         assert_eq!(agree(1, Ok(1)).unwrap(), Ok(1));
@@ -2250,7 +2867,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_directories_need_root() -> Result<()> {
+    fn unreadable_directories_block_inspection_and_removal() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         // Root reads through permission bits, so there is nothing to test.
         if unsafe { libc::geteuid() } == 0 {
@@ -2260,25 +2877,23 @@ mod tests {
         let folder = root.path().join("candidate");
         let locked = folder.join("locked");
         fs::create_dir_all(&locked)?;
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        run_git(&locked, &["init", "--bare", "hidden.git"])?;
         let device = folder.metadata()?.dev();
         let later = SystemTime::now() + Duration::from_secs(60);
-        let result = inspect_tree(&folder, device, later, false);
+        let checked = inspect_tree(&folder, device, later, false)?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        let inspection = inspect_tree(&folder, device, later, false);
+        let removal = remove_checked_tree(&folder, None, &checked, BTreeMap::new());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
-        // With passwordless sudo the folder goes through it; else it needs you.
-        if salvage::root_available() {
-            result?;
-        } else {
-            let error = result
-                .err()
-                .context("an unreadable folder passed inspection")?;
+        for error in [inspection.unwrap_err(), removal.unwrap_err()] {
             assert!(
                 error
-                    .downcast_ref::<Keep>()
-                    .is_some_and(|keep| keep.blocker),
+                    .downcast_ref::<Kept>()
+                    .is_some_and(|keep| keep.blocker && keep.reason.contains("not readable")),
                 "{error:#}"
             );
         }
+        assert!(locked.join("hidden.git/HEAD").exists());
         Ok(())
     }
 

@@ -90,3 +90,179 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn ownerless_scratch_waits_seven_days_and_reports_eligibility() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let workspace = home.join("dev/scratch/job");
+    fs::create_dir_all(&workspace)?;
+    let age = |days: u64| {
+        fs::File::open(&workspace)?
+            .set_modified(SystemTime::now() - Duration::from_secs(days * 86_400))
+    };
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    };
+
+    age(4)?;
+    let rows: Vec<Value> = serde_json::from_slice(&run(&["status", "--json"])?)?;
+    let [row] = rows.as_slice() else {
+        panic!("expected one workspace, got {rows:?}");
+    };
+    assert_eq!(row["state"], "later");
+    assert_eq!(row["retention_days"], 7.0);
+    assert!(row["eligible_at"].is_string());
+    run(&["auto"])?;
+    assert!(workspace.is_dir());
+    age(8)?;
+    let database = home.join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(database.parent().unwrap())?;
+    symlink(home.join("missing.db"), &database)?;
+    let rows: Vec<Value> = serde_json::from_slice(&run(&["status", "--json"])?)?;
+    assert_ne!(rows[0]["state"], "due");
+    assert!(rows[0]["reason"].as_str().unwrap().contains("OpenCode"));
+    fs::remove_file(database)?;
+    run(&["auto"])?;
+    assert!(!workspace.exists());
+    Ok(())
+}
+
+#[test]
+fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let scratch = home.join("dev/scratch");
+    fs::create_dir_all(&scratch)?;
+    let git = |cwd: &Path, args: &[&str]| -> Result<()> {
+        let output = Command::new("git").current_dir(cwd).args(args).output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("STATE_DIRECTORY", home.join("state"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    };
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    fn age(path: &Path, old: SystemTime) -> Result<()> {
+        if path.is_dir() {
+            for entry in fs::read_dir(path)? {
+                age(&entry?.path(), old)?;
+            }
+        }
+        fs::File::open(path)?.set_modified(old)?;
+        Ok(())
+    }
+
+    for (name, args) in [
+        ("manual", &["clean", "--yes"][..]),
+        ("automatic", &["auto"][..]),
+        ("native", &["auto"][..]),
+    ] {
+        let parent = scratch.join(name);
+        let child = scratch.join(format!("{name}-dependent"));
+        let bare = parent.join("target/source.git");
+        fs::create_dir_all(&bare)?;
+        git(&bare, &["init", "--bare", "--quiet"])?;
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--orphan",
+                child.to_str().unwrap(),
+            ],
+        )?;
+        fs::write(child.join("checkpoint.txt"), "preserve this checkpoint\n")?;
+        git(&child, &["add", "checkpoint.txt"])?;
+        git(
+            &child,
+            &[
+                "-c",
+                "user.name=sweep",
+                "-c",
+                "user.email=sweep@example.invalid",
+                "-c",
+                "maintenance.auto=false",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "checkpoint",
+            ],
+        )?;
+        age(&parent, old)?;
+        age(&child, old)?;
+        if name == "native" {
+            git(&bare, &["worktree", "remove", child.to_str().unwrap()])?;
+            assert!(!bare.join("worktrees").exists());
+            age(&parent, old)?;
+        }
+        let output = run(args)?;
+        assert!(
+            !child.exists(),
+            "{name}: dependent should be removed\n{output}"
+        );
+        assert_eq!(
+            parent.exists(),
+            name == "manual",
+            "{name}: only automatic cleanup may reconsider a blocked parent\n{output}"
+        );
+        if name != "manual" {
+            let entries: Vec<Value> =
+                serde_json::from_slice(&fs::read(home.join("state/saved.json"))?)?;
+            let bundle = entries
+                .iter()
+                .find(|entry| entry["workspace"].as_str() == parent.to_str())
+                .and_then(|entry| entry["place"]["file"].as_str())
+                .expect("missing recovery bundle");
+            let restored = home.join(format!("{name}-restored.git"));
+            git(
+                &home,
+                &["clone", "--mirror", bundle, restored.to_str().unwrap()],
+            )?;
+            git(
+                &restored,
+                &[
+                    "cat-file",
+                    "-e",
+                    &format!("{name}-dependent:checkpoint.txt"),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
