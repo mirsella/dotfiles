@@ -46,6 +46,7 @@ update-system-backup.sh
 .config/opencode/credit-routing/
 .config/opencode/credit-routing/**
 .config/opencode/compact-skill-catalog.path
+.config/opencode/mcp-on-demand.path
 .local/bin/opencode-idle-watchdog
 .local/bin/t3-idle-watchdog
 .local/bin/context7-account-broker

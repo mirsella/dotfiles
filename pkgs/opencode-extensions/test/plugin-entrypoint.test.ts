@@ -3,6 +3,7 @@ for (const name of [
   "claude-promotional-credits",
   "compact-skill-catalog",
   "git-no-ext-diff",
+  "mcp-on-demand",
   "opencode-limit-retry",
   "subagent-model-policy",
 ]) {

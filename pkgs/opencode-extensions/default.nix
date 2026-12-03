@@ -60,6 +60,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     installPlugin claude-promotional-credits credit-routing-claude
     installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin inkling-compaction inkling-compaction
+    installPlugin mcp-on-demand mcp-on-demand
     installPlugin opencode-limit-retry limit-retry
     runHook postInstall
   '';

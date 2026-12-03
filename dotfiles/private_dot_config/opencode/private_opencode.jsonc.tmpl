@@ -1,5 +1,6 @@
 {{- $mcp := include "private_dot_config/agent-tools/mcp.json" | fromJson -}}
 {{- $servers := dict -}}
+{{- $launcher := joinPath .chezmoi.homeDir ".local/bin/agent-mcp" -}}
 {{- /* OpenCode's Context7 plugin registers its own server. */ -}}
 {{- range $name, $server := omit $mcp.servers "context7-broker" -}}
   {{- $entry := dict "disabled" (not $server.enabled) -}}
@@ -20,8 +21,12 @@
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
 {{- range $name, $server := $mcp.direct -}}
-  {{- $command := joinPath $.chezmoi.homeDir ".local/bin/agent-mcp" -}}
-  {{- $entry := dict "type" "local" "command" (list $command $name) -}}
+  {{- $entry := dict "type" "local" "command" (list $launcher $name) -}}
+  {{- /* URL-backed bridges are independent of the project and can share a connection. */ -}}
+  {{- if hasKey $server "url" -}}
+    {{- $_ := set $entry "cwd" "~" -}}
+    {{- $_ := set $entry "pool" true -}}
+  {{- end -}}
   {{- if hasKey $server "enabled" -}}
     {{- $_ := set $entry "disabled" (not $server.enabled) -}}
   {{- end -}}
@@ -55,7 +60,14 @@
     {
       "package": "{{ $mcp.computerUse.package }}",
       "options": { "enabled": true }
-    }{{ end }}
+    }{{ if stat (joinPath .chezmoi.homeDir ".config/opencode/mcp-on-demand.path") }},
+    {
+      "package": "{file:~/.config/opencode/mcp-on-demand.path}",
+      "options": {
+        "launcher": {{ $launcher | toJson }},
+        "pluginServers": ["browser", "computer_use", "context7-broker"]
+      }
+    }{{ end }}{{ end }}
   ],
   "update": "disable",
   "formatter": {},

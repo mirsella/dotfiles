@@ -98,6 +98,7 @@
       "opencode/compact-skill-catalog.path".text = "${pkgs.opencode-extensions}/share/opencode/compact-skill-catalog";
       "opencode/inkling-compaction.path".text = "${pkgs.opencode-extensions}/share/opencode/inkling-compaction";
       "opencode/limit-retry.path".text = "${pkgs.opencode-extensions}/share/opencode/limit-retry";
+      "opencode/mcp-on-demand.path".text = "${pkgs.opencode-extensions}/share/opencode/mcp-on-demand";
 
       # KMail, calendars and contacts are unused. Mask D-Bus activation too so
       # an installed PIM dependency cannot start Akonadi's private database.

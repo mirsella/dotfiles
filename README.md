@@ -956,9 +956,17 @@ PlanetScale, Resend and Google Workspace connect directly to their vendor MCPs
 through `mcp-remote`. Predator's Hermes calls the same launcher from the Nix
 store. All clients use the `slack` server name.
 
-OpenCode discovers the tools in Code Mode. Gmail, Calendar, Docs, Drive,
-Sheets and Notion have separate `-personal` and `-voxride` servers. Chat,
-People, Slides and Tasks are configured but disabled for both Google accounts.
+On the workstations, OpenCode connects to these apps, Browser (`browser`),
+Computer Use (`computer_use`), and Context7 (`context7-broker`) on demand.
+Call `tools.mcp.open({ server: "linear" })` in Code Mode, then use the
+server's tools on the next step. Connections last until disconnected in
+`/mcps` or the workspace is unloaded. URL-backed app connectors can share a
+connection across workspaces in the same OpenCode process when they negotiate
+MCP protocol `2026-07-28`.
+
+Gmail, Calendar, Docs, Drive, Sheets and Notion have separate `-personal` and
+`-voxride` servers. Chat, People, Slides and Tasks are configured but disabled
+for both Google accounts.
 Both PostHog connections use CLI mode: `exec` discovers and runs commands on
 demand. `posthog` uses the Le Média Positif key; `posthog-voxride` uses a
 separate OAuth grant per host, scoped to Mighty Minions. The bridge keeps its
