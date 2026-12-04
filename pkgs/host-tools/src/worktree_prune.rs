@@ -270,7 +270,7 @@ impl Fingerprint {
             .iter()
             .filter(|save| matches!(save, Save::Wip { .. }))
             .count();
-        let bundles = self.saves.len() - branches;
+        let repositories = self.saves.len() - branches;
         let mut parts = Vec::new();
         if branches > 0 {
             parts.push(format!(
@@ -278,10 +278,14 @@ impl Fingerprint {
                 if branches == 1 { "" } else { "es" }
             ));
         }
-        if bundles > 0 {
+        if repositories > 0 {
             parts.push(format!(
-                "{bundles} bundle{}",
-                if bundles == 1 { "" } else { "s" }
+                "{repositories} {}",
+                if repositories == 1 {
+                    "Git repository"
+                } else {
+                    "Git repositories"
+                }
             ));
         }
         (!parts.is_empty()).then(|| format!("saves {} first", parts.join(" and ")))
@@ -603,7 +607,7 @@ fn check_nested(
         });
     }
     if local_repo {
-        // Its repository goes too, with its branches, tags and stash: bundle it
+        // Its repository goes too, with its branches, tags and stash: save it
         // when any of that exists nowhere else.
         let mut unpushed = vec!["rev-list", "--count", "--single-worktree", "--all"];
         if head.is_some() {
@@ -614,7 +618,7 @@ fn check_nested(
         let stash =
             git(checkout, &["for-each-ref", "--count=1", "refs/stash"]).map_err(unreadable)?;
         if !saves.is_empty() || unpushed != "0" || !stash.is_empty() {
-            saves.push(Save::Bundle { repo: common });
+            saves.push(Save::Repository { repo: common });
         }
     }
     Ok((nested, saves))
@@ -729,7 +733,7 @@ pub(crate) fn inspect_tree(
                 .iter()
                 .any(|save| matches!(save, Save::Wip { repo: source, .. } if source == &repo))
         {
-            saves.push(Save::Bundle { repo: repo.clone() });
+            saves.push(Save::Repository { repo: repo.clone() });
         }
         repos.push(Repository {
             identity: identity(&repo)?,
@@ -1083,7 +1087,7 @@ fn remove_checked_tree(
     workspace: &Path,
     removed_admin: Option<&Path>,
     checked: &Fingerprint,
-    bundled: BTreeMap<PathBuf, Refs>,
+    saved_refs: BTreeMap<PathBuf, Refs>,
 ) -> Result<()> {
     let own_git = removed_admin.map(|_| workspace.join(".git"));
     let scan = tree_scan::scan(workspace, checked.device, own_git.as_deref(), None, false)?;
@@ -1147,7 +1151,7 @@ fn remove_checked_tree(
         if repo.repo.starts_with(workspace) {
             check_outside_worktrees(workspace, &repo.repo, false)?;
         }
-        if !bundled.contains_key(&repo.repo) {
+        if !saved_refs.contains_key(&repo.repo) {
             ensure!(
                 salvage::verified_refs(&repo.repo)?.is_empty(),
                 "{} has unsaved refs",
@@ -1155,10 +1159,10 @@ fn remove_checked_tree(
             );
         }
     }
-    for (repo, refs) in bundled {
+    for (repo, refs) in saved_refs {
         ensure!(
             salvage::verified_refs(&repo)? == refs,
-            "{} changed after bundling",
+            "{} changed after saving its refs",
             repo.display()
         );
     }
@@ -1189,7 +1193,7 @@ fn remove(
     );
     let admin = admin_dir(worktree)?;
     let lock = RemovalLock::acquire(worktree, &admin, &common, checked.head.as_deref())?;
-    let bundled = salvage::apply(worktree, &checked.saves, store, true)?;
+    let saved_refs = salvage::apply(worktree, &checked.saves, store, true)?;
     let watched = salvage::watch(worktree, &common);
     // Like Git, a tree inspected clean must still be clean: a late edit
     // would otherwise go unsaved.
@@ -1205,15 +1209,15 @@ fn remove(
             worktree.display()
         );
     }
-    remove_checked_tree(worktree, Some(&admin), &checked, bundled)?;
+    remove_checked_tree(worktree, Some(&admin), &checked, saved_refs)?;
     lock.forget()?;
     Ok(watched)
 }
 
 /// Remove a checked plain folder after saving what it holds.
 pub(crate) fn remove_folder(folder: &Path, checked: Fingerprint, store: &Store<'_>) -> Result<()> {
-    let bundled = salvage::apply(folder, &checked.saves, store, false)?;
-    remove_checked_tree(folder, None, &checked, bundled)
+    let saved_refs = salvage::apply(folder, &checked.saves, store, false)?;
+    remove_checked_tree(folder, None, &checked, saved_refs)
 }
 
 /// Keep a folder an OpenCode session used since `since`; `sessions` holds
@@ -2097,7 +2101,7 @@ mod tests {
             .iter()
             .find_map(|saved| match &saved.place {
                 salvage::Place::Bundle { file, .. } => Some(file.clone()),
-                salvage::Place::Branch { .. } => None,
+                _ => None,
             })
             .context("no bundle for the unpushed clone")?;
         let heads = util::output("git", &["bundle", "list-heads", bundle.to_str().unwrap()])?;
@@ -2208,10 +2212,10 @@ mod tests {
         assert_eq!(
             checked.saves,
             [
-                Save::Bundle {
+                Save::Repository {
                     repo: scratch.join("mirror"),
                 },
-                Save::Bundle {
+                Save::Repository {
                     repo: reference.join(".git"),
                 },
             ]
@@ -2343,7 +2347,7 @@ mod tests {
         assert!(
             check()?
                 .saves
-                .contains(&Save::Bundle { repo: repo.clone() })
+                .contains(&Save::Repository { repo: repo.clone() })
         );
         run_git(&module, &["checkout", "--detach"])?;
         fs::write(module.join("checkpoint.txt"), "preserve this checkpoint\n")?;
@@ -2380,7 +2384,11 @@ mod tests {
                 .arg(&outside),
         )?;
         let checked = check()?;
-        assert!(checked.saves.contains(&Save::Bundle { repo: repo.clone() }));
+        assert!(
+            checked
+                .saves
+                .contains(&Save::Repository { repo: repo.clone() })
+        );
         let store = Store {
             bundles: &base.join("bundles"),
             note: String::new(),

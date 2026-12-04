@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     fs,
@@ -7,6 +7,16 @@ use std::{
     process::Command,
     time::{Duration, SystemTime},
 };
+
+fn age(path: &Path, old: SystemTime) -> Result<()> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            age(&entry?.path(), old)?;
+        }
+    }
+    fs::File::open(path)?.set_modified(old)?;
+    Ok(())
+}
 
 #[test]
 fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
@@ -177,15 +187,6 @@ fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
         ))
     };
     let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
-    fn age(path: &Path, old: SystemTime) -> Result<()> {
-        if path.is_dir() {
-            for entry in fs::read_dir(path)? {
-                age(&entry?.path(), old)?;
-            }
-        }
-        fs::File::open(path)?.set_modified(old)?;
-        Ok(())
-    }
 
     for (name, args) in [
         ("manual", &["clean", "--yes"][..]),
@@ -264,5 +265,90 @@ fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn shallow_recovery_ignores_the_calling_repository_object_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let upstream = home.join("upstream");
+    let workspace = home.join("dev/scratch/job");
+    let source = workspace.join("shallow");
+    fs::create_dir_all(&upstream)?;
+    fs::create_dir_all(&workspace)?;
+    let run = |command: &mut Command| -> Result<Vec<u8>> {
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "{command:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    };
+    run(Command::new("git")
+        .current_dir(&upstream)
+        .args(["init", "-b", "main"]))?;
+    for message in ["parent", "tip"] {
+        run(Command::new("git").current_dir(&upstream).args([
+            "-c",
+            "user.name=sweep",
+            "-c",
+            "user.email=sweep@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            message,
+        ]))?;
+    }
+    run(Command::new("git")
+        .current_dir(&workspace)
+        .args(["clone", "--depth=1", "--revision=refs/heads/main"])
+        .arg(format!("file://{}", upstream.display()))
+        .arg(&source))?;
+    let head = run(Command::new("git")
+        .current_dir(&source)
+        .args(["rev-parse", "HEAD"]))?;
+    let shallow = fs::read(source.join(".git/shallow"))?;
+    age(
+        &workspace,
+        SystemTime::now() - Duration::from_secs(2 * 86_400),
+    )?;
+    run(Command::new(env!("CARGO_BIN_EXE_host-tools"))
+        .args(["sweep", "clean", "1d", "--yes"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("STATE_DIRECTORY", home.join("state"))
+        .env("GIT_OBJECT_DIRECTORY", source.join(".git/objects")))?;
+    assert!(!workspace.exists());
+
+    let entries: Vec<Value> = serde_json::from_slice(&fs::read(home.join("state/saved.json"))?)?;
+    let [entry] = entries.as_slice() else {
+        anyhow::bail!("expected one saved repository, got {entries:?}");
+    };
+    assert_eq!(entry["place"]["kind"], "shallow_archive");
+    let archive = entry["place"]["file"]
+        .as_str()
+        .context("saved recovery archive path")?;
+    run(Command::new("tar").current_dir(&home).args([
+        "--extract",
+        "--keep-old-files",
+        "--file",
+        archive,
+    ]))?;
+    let restored = home.join("restored.git");
+    run(Command::new("git")
+        .current_dir(&restored)
+        .args(["fsck", "--full", "--no-dangling"]))?;
+    assert_eq!(
+        run(Command::new("git")
+            .current_dir(&restored)
+            .args(["rev-parse", "HEAD"]))?,
+        head
+    );
+    assert_eq!(fs::read(restored.join("shallow"))?, shallow);
     Ok(())
 }

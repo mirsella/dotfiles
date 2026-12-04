@@ -1077,9 +1077,10 @@ Examples:
     },
     /// List recoverable Git work saved during cleanup.
     ///
-    /// Lists local Git branches and bundles saved by sweep, with commands to
-    /// recover them. It also drops expired copies after 30 days. This command
-    /// cannot recover ignored files or ordinary scratch artifacts.
+    /// Lists local Git branches, bundles, and shallow repository archives saved
+    /// by sweep, with commands to recover them. It also drops expired copies
+    /// after 30 days. This command cannot recover ignored files or ordinary
+    /// scratch artifacts.
     #[command(verbatim_doc_comment)]
     Wip,
     /// Run the same cleanup as the hourly timer, without prompting.
@@ -1521,6 +1522,7 @@ fn wip(home: &Path) -> Result<()> {
         println!("No saved work. Removals save uncommitted changes here first.");
         return Ok(());
     }
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     for entry in &saved {
         let age = Duration::from_secs(now.saturating_sub(entry.at));
         let left =
@@ -1537,7 +1539,6 @@ fn wip(home: &Path) -> Result<()> {
                 println!("    git -C {} switch {branch}", relative(checkout, home));
             }
             Place::Bundle { file, links, stash } => {
-                let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
                 let path = quote(&file.display().to_string());
                 println!(
                     "    git {} {path} restored.git",
@@ -1547,6 +1548,10 @@ fn wip(home: &Path) -> Result<()> {
                     let args = args.into_iter().map(quote).collect::<Vec<_>>().join(" ");
                     println!("    git -C restored.git {args}");
                 }
+            }
+            Place::ShallowArchive { file } => {
+                let path = quote(&file.display().to_string());
+                println!("    tar --extract --keep-old-files --file {path}");
             }
         }
     }

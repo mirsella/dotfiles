@@ -34,15 +34,18 @@ leave T3's worktree cleanup rules unset.
   uncommitted changes (excluding ignored files) and a detached unreferenced
   `HEAD` go on a never-pushed `sweep/wip/<date>-<name>` branch using a
   scratch index. A nested clone with unpushed commits, a stash, or saved
-  WIP, and a bare repository with refs, get standalone bundles under
-  `$XDG_DATA_HOME/sweep/bundles`. Sweep restores and verifies each bundle
-  before removing the source. The same ref recovery applies to Git repositories
-  inside package caches, directories with `CACHEDIR.TAG`, and a linked worktree's
-  `.scratch/`, where working-file edits are disposable. `sweep wip` lists saved work
-  and restore steps, including commands to restore symbolic refs and replay
-  the full stash stack with its original messages. `saved.json` tracks its
-  30-day retention. Move signed IPAs, APKs, and other artifacts out of scratch
-  or keep the workspace if needed.
+  WIP, and a bare repository with refs, get standalone recovery files under
+  `$XDG_DATA_HOME/sweep/bundles`. Sweep restores and verifies each repository
+  before removing the source. It saves ordinary repositories as Git bundles
+  and shallow repositories as `.tar` archives of the verified bare repository,
+  preserving the history boundaries that Git bundles cannot carry. The same ref
+  recovery applies to Git repositories inside package caches, directories with
+  `CACHEDIR.TAG`, and a linked worktree's `.scratch/`, where working-file edits
+  are disposable. `sweep wip` lists saved work and restore steps, including
+  commands to restore symbolic refs and replay the full stash stack with its
+  original messages. Run the archive extraction in an empty directory.
+  `saved.json` tracks the 30-day retention. Move signed IPAs, APKs, and other
+  artifacts out of scratch or keep the workspace if needed.
 - If a repository still owns an outside linked checkout, sweep keeps it and
   shows the checkout's path. The checkout must pass the cleanup checks for
   its own workspace first. The timer drops that exact registration when

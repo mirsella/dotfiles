@@ -6,6 +6,7 @@
   runtimeShell,
   sqlite,
   git,
+  gnutar,
   gtrash,
   dbus,
   pkg-config,
@@ -42,6 +43,7 @@ rustPlatform.buildRustPackage {
     openssl
     sqlite
     git
+    gnutar
     util-linux
   ];
   postInstall = ''

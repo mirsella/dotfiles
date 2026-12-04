@@ -1,8 +1,8 @@
 //! Saving what a workspace still holds before the cleanup removes it, and the
 //! upkeep of what was saved. Uncommitted changes become a local
 //! `sweep/wip/...` branch that is never pushed; a nested clone with unsaved
-//! work becomes a Git bundle. Edits that already match the default branch
-//! landed some other way and need no saving.
+//! work becomes a Git bundle or shallow repository archive. Edits that
+//! already match the default branch landed some other way and need no saving.
 use crate::{util, worktree_prune::blocked};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ const WATCH_BRANCH_DAYS: u64 = 60;
 const DAY: u64 = 86_400;
 
 /// What to save from a checkout before its workspace goes. Branches come
-/// before bundles, so a bundle carries the WIP branches made in its repository.
+/// before repository recovery, so it carries the WIP branches made there.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Save {
     /// Commit the checkout's uncommitted state, or only its HEAD, to a
@@ -38,11 +38,11 @@ pub(crate) enum Save {
         repo: PathBuf,
         dirty: bool,
     },
-    /// Bundle every ref of a repository that goes with the workspace.
-    Bundle { repo: PathBuf },
+    /// Save every ref of a repository that goes with the workspace.
+    Repository { repo: PathBuf },
 }
 
-/// Where bundles go, and what saved commits note about their workspace.
+/// Where recovery files go, and what saved commits note about their workspace.
 pub(crate) struct Store<'a> {
     pub(crate) bundles: &'a Path,
     pub(crate) note: String,
@@ -78,6 +78,9 @@ pub(crate) enum Place {
         links: RefLinks,
         #[serde(default)]
         stash: Vec<StashEntry>,
+    },
+    ShallowArchive {
+        file: PathBuf,
     },
 }
 
@@ -149,10 +152,37 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+fn unbound_git() -> Command {
+    let mut command = Command::new("git");
+    // Git's `rev-parse --local-env-vars` lists settings for the calling
+    // repository. Sweep targets other repositories, and a recovery must
+    // import and verify objects using its own storage.
+    for key in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 /// Git in `cwd` that never refreshes an index: a nested repository's index
 /// lives in the candidate, and rewriting it would look like activity.
 pub(crate) fn command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = unbound_git();
     command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
         .arg(cwd);
@@ -428,6 +458,7 @@ pub(crate) struct Refs {
     tips: BTreeSet<Vec<u8>>,
     links: RefLinks,
     stash: Vec<StashEntry>,
+    shallow: Option<Vec<u8>>,
 }
 
 impl Refs {
@@ -498,6 +529,12 @@ pub(crate) fn refs(repo: &Path) -> Result<Refs> {
         .filter(|line| !line.is_empty())
         .map(<[u8]>::to_vec)
         .collect();
+    let path = repo.join("shallow");
+    let shallow = match fs::read(&path) {
+        Ok(contents) => Some(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
     Ok(Refs {
         tips,
         links: RefLinks {
@@ -505,6 +542,7 @@ pub(crate) fn refs(repo: &Path) -> Result<Refs> {
             detached_head,
         },
         stash: stash_history(repo)?,
+        shallow,
     })
 }
 
@@ -667,10 +705,47 @@ pub(crate) const MIRROR_CLONE: [&str; 5] = [
     "--",
 ];
 
-/// Publish only bundles that restore every ref without the source repository.
-fn save_bundle(repo: &Path, file: &Path) -> Result<Refs> {
+fn restore_shallow(
+    repo: &Path,
+    bundle: &Path,
+    restored: &Path,
+    shallow: &[u8],
+    has_head: bool,
+) -> Result<()> {
+    let object_format = run(repository_command(repo).args(["rev-parse", "--show-object-format"]))?;
+    util::command_output(
+        unbound_git()
+            .args(["init", "--bare", "--template=", "--ref-format=files"])
+            .arg(format!("--object-format={object_format}"))
+            .arg(restored),
+    )?;
+    git(restored, &["config", "core.logAllRefUpdates", "false"])?;
+    // Bundles do not carry shallow boundaries. Install them before Git
+    // checks the imported pack's connectivity, using only the source's cuts.
+    fs::write(restored.join("shallow"), shallow)?;
+    let mut fetch = repository_command(restored);
+    fetch
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--",
+        ])
+        .arg(bundle)
+        .arg("+refs/*:refs/*");
+    if has_head {
+        // A detached checkout can advertise HEAD as its only bundle ref.
+        fetch.arg("HEAD");
+    }
+    util::command_output(&mut fetch)?;
+    Ok(())
+}
+
+/// Publish only recoveries that restore every ref without the source repository.
+fn save_repository(repo: &Path, directory: &Path, stem: &str) -> Result<(Refs, Place)> {
     let expected = verified_refs(repo)?;
-    let pending = tempfile::tempdir_in(file.parent().context("bundle has no directory")?)?;
+    let pending = tempfile::tempdir_in(directory)?;
     let bundle = pending.path().join("saved.bundle");
     let restored = pending.path().join("restored.git");
     let mut pack = repository_command(repo);
@@ -681,29 +756,53 @@ fn save_bundle(repo: &Path, file: &Path) -> Result<Refs> {
         // Explicit commits add older stash objects without creating bundle refs.
         .args(expected.stash.iter().map(|entry| &entry.commit));
     util::command_output(&mut pack)?;
-    util::command_output(
-        Command::new("git")
-            .args(MIRROR_CLONE)
-            .arg(&bundle)
-            .arg(&restored),
-    )?;
+    if let Some(shallow) = &expected.shallow {
+        let has_head = expected.tips.iter().any(|tip| tip.ends_with(b" HEAD"));
+        restore_shallow(repo, &bundle, &restored, shallow, has_head)?;
+    } else {
+        util::command_output(unbound_git().args(MIRROR_CLONE).arg(&bundle).arg(&restored))?;
+    }
     for args in expected.links.commands(&expected.stash) {
         git(&restored, &args)?;
     }
-    check_connectivity(&restored)?;
     ensure!(
-        refs(&restored)? == expected,
-        "restored bundle has different refs or stash history"
+        verified_refs(&restored)? == expected,
+        "restored repository has different refs, stash history, or shallow boundaries"
     );
-    ensure!(refs(repo)? == expected, "refs changed while saving bundle");
-    fs::File::open(&bundle)?.sync_all()?;
-    fs::hard_link(&bundle, file)?;
-    fs::File::open(file.parent().context("bundle has no directory")?)?.sync_all()?;
-    Ok(expected)
+    let (artifact, extension) = if expected.shallow.is_some() {
+        let archive = pending.path().join("saved.tar");
+        let mut tar = tar::Builder::new(fs::File::create(&archive)?);
+        tar.follow_symlinks(false);
+        tar.append_dir_all("restored.git", &restored)?;
+        tar.finish()?;
+        (archive, "tar")
+    } else {
+        (bundle, "bundle")
+    };
+    ensure!(refs(repo)? == expected, "repository changed while saving");
+    let mut file = directory.join(format!("{stem}.{extension}"));
+    let mut number = 2;
+    while file.exists() {
+        file = directory.join(format!("{stem}-{number}.{extension}"));
+        number += 1;
+    }
+    fs::File::open(&artifact)?.sync_all()?;
+    fs::hard_link(&artifact, &file)?;
+    fs::File::open(directory)?.sync_all()?;
+    let place = if expected.shallow.is_some() {
+        Place::ShallowArchive { file }
+    } else {
+        Place::Bundle {
+            file,
+            links: expected.links.clone(),
+            stash: expected.stash.clone(),
+        }
+    };
+    Ok((expected, place))
 }
 
 /// Record each recovery before the workspace can be removed, and return the
-/// bundled refs so the remover can detect changes after a long save.
+/// saved refs so the remover can detect changes after a long save.
 pub(crate) fn apply(
     workspace: &Path,
     saves: &[Save],
@@ -714,7 +813,7 @@ pub(crate) fn apply(
     let mut saves = saves.to_vec();
     saves.sort();
     saves.dedup();
-    let mut bundled = BTreeMap::new();
+    let mut saved_refs = BTreeMap::new();
     for save in &saves {
         match save {
             Save::Wip {
@@ -731,8 +830,11 @@ pub(crate) fn apply(
                 )
                 .with_context(|| format!("save {}", checkout.display()))?;
                 println!("Saved {} as branch {branch}", checkout.display());
-                // A branch in a repository that goes too travels in its bundle.
-                if !saves.contains(&Save::Bundle { repo: repo.clone() }) {
+                // A branch in a repository that goes too travels with it.
+                if !saves
+                    .iter()
+                    .any(|save| matches!(save, Save::Repository { repo: saved } if saved == repo))
+                {
                     store.record(Saved {
                         at,
                         workspace: workspace.to_owned(),
@@ -744,7 +846,7 @@ pub(crate) fn apply(
                     })?;
                 }
             }
-            Save::Bundle { repo } => {
+            Save::Repository { repo } => {
                 fs::create_dir_all(store.bundles)?;
                 let checkout = if repo.file_name() == Some(OsStr::new(".git")) {
                     repo.parent().context("Git directory has no checkout")?
@@ -752,29 +854,28 @@ pub(crate) fn apply(
                     repo
                 };
                 let stem = label(workspace, checkout);
-                let mut file = store.bundles.join(format!("{stem}.bundle"));
-                let mut number = 2;
-                while file.exists() {
-                    file = store.bundles.join(format!("{stem}-{number}.bundle"));
-                    number += 1;
-                }
-                let refs = save_bundle(repo, &file)
-                    .with_context(|| format!("bundle {}", repo.display()))?;
-                println!("Saved {} as bundle {}", checkout.display(), file.display());
+                let (refs, place) = save_repository(repo, store.bundles, &stem)
+                    .with_context(|| format!("save Git repository {}", repo.display()))?;
+                let (format, file) = match &place {
+                    Place::Bundle { file, .. } => ("bundle", file),
+                    Place::ShallowArchive { file } => ("shallow recovery archive", file),
+                    Place::Branch { .. } => unreachable!(),
+                };
+                println!(
+                    "Saved {} as {format} {}",
+                    checkout.display(),
+                    file.display()
+                );
                 store.record(Saved {
                     at,
                     workspace: workspace.to_owned(),
-                    place: Place::Bundle {
-                        file,
-                        links: refs.links.clone(),
-                        stash: refs.stash.clone(),
-                    },
+                    place,
                 })?;
-                bundled.insert(repo.clone(), refs);
+                saved_refs.insert(repo.clone(), refs);
             }
         }
     }
-    Ok(bundled)
+    Ok(saved_refs)
 }
 
 /// sudo without a password, when this account has it.
@@ -971,13 +1072,13 @@ pub(crate) fn expire(saved: Vec<Saved>, now: u64) -> Vec<Saved> {
                     }
                     !old
                 }
-                Place::Bundle { file, .. } => {
+                Place::Bundle { file, .. } | Place::ShallowArchive { file } => {
                     if !file.exists() {
                         return false;
                     }
                     if old {
                         match fs::remove_file(file) {
-                            Ok(()) => println!("Dropped saved bundle {}", file.display()),
+                            Ok(()) => println!("Dropped saved recovery file {}", file.display()),
                             Err(error) => eprintln!("drop {}: {error}", file.display()),
                         }
                     }
@@ -988,7 +1089,7 @@ pub(crate) fn expire(saved: Vec<Saved>, now: u64) -> Vec<Saved> {
         .collect()
 }
 
-/// Where bundles of removed clones go.
+/// Where recovery files for removed repositories go.
 pub(crate) fn bundles(home: &Path) -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -1069,7 +1170,7 @@ mod tests {
             &["symbolic-ref", "refs/keep/alias", "refs/heads/unborn"],
         )?;
         assert!(run_git(&repo, &["for-each-ref", "refs/keep"]).is_ok_and(|refs| refs.is_empty()));
-        let error = save_bundle(&repo, &bundle).unwrap_err();
+        let error = save_repository(&repo, bundle.parent().unwrap(), "saved").unwrap_err();
         assert!(format!("{error:#}").contains("refs/keep/alias"));
         assert!(!bundle.exists());
         Ok(())
@@ -1092,7 +1193,7 @@ mod tests {
             let older = run_git(&repo, &["rev-parse", "stash@{1}"])?;
             assert_eq!(expected[0].message, "-keep this");
             let file = checkout.with_file_name("saved.bundle");
-            let refs = save_bundle(&repo, &file)?;
+            let (refs, _) = save_repository(&repo, file.parent().unwrap(), "saved")?;
             assert_eq!(stash_history(&repo)?, expected);
             fs::remove_dir_all(&checkout)?;
             let base = file.parent().unwrap();
@@ -1116,6 +1217,59 @@ mod tests {
     }
 
     #[test]
+    fn shallow_archive_restores_detached_head_and_stash_without_the_source() -> Result<()> {
+        let (_temp, upstream) = clone()?;
+        fs::write(upstream.join("file.txt"), "shallow root")?;
+        run_git(&upstream, &["commit", "--quiet", "-am", "second commit"])?;
+        let base = upstream.parent().unwrap();
+        let source = base.join("shallow");
+        let url = format!("file://{}", upstream.display());
+        run_git(
+            base,
+            &[
+                "clone",
+                "--depth=1",
+                "--revision=refs/heads/main",
+                &url,
+                "shallow",
+            ],
+        )?;
+        let boundary = run_git(&source, &["rev-parse", "HEAD"])?;
+        let missing_parent = run_git(&upstream, &["rev-parse", "HEAD^"])?;
+        assert!(run_git(&source, &["cat-file", "-e", &missing_parent]).is_err());
+        run_git(
+            &source,
+            &["commit", "--quiet", "--allow-empty", "-m", "local work"],
+        )?;
+        for content in ["first stash", "second stash"] {
+            fs::write(source.join("file.txt"), content)?;
+            run_git(&source, &["stash", "push", "-m", content])?;
+        }
+        let repo = source.join(".git");
+        let expected = verified_refs(&repo)?;
+        let (_, place) = save_repository(&repo, base, "saved")?;
+        let Place::ShallowArchive { file } = place else {
+            panic!("expected a shallow recovery archive");
+        };
+        fs::remove_dir_all(&source)?;
+        fs::remove_dir_all(&upstream)?;
+        util::command_output(
+            Command::new("tar")
+                .current_dir(base)
+                .args(["--extract", "--keep-old-files", "--file"])
+                .arg(file),
+        )?;
+        let restored = base.join("restored.git");
+        assert_eq!(verified_refs(&restored)?, expected);
+        assert_eq!(run_git(&restored, &["rev-parse", "HEAD^"])?, boundary);
+        assert_eq!(
+            run_git(&restored, &["show", "stash@{1}:file.txt"])?,
+            "first stash"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn refuses_to_bundle_an_incomplete_stash_log() -> Result<()> {
         let (_temp, checkout) = clone()?;
         fs::write(checkout.join("file.txt"), "stash me")?;
@@ -1125,7 +1279,7 @@ mod tests {
         fs::rename(&log, log.with_file_name("original"))?;
         std::os::unix::fs::symlink("missing", &log)?;
         let file = checkout.with_file_name("saved.bundle");
-        let error = save_bundle(&repo, &file).unwrap_err();
+        let error = save_repository(&repo, file.parent().unwrap(), "saved").unwrap_err();
         assert!(format!("{error:#}").contains("stash reflog path"));
         assert!(!file.exists());
         Ok(())
@@ -1145,7 +1299,7 @@ mod tests {
         let (prefix, suffix) = older.split_at(2);
         fs::remove_file(repo.join("objects").join(prefix).join(suffix))?;
         let file = checkout.with_file_name("saved.bundle");
-        let error = save_bundle(&repo, &file).unwrap_err();
+        let error = save_repository(&repo, file.parent().unwrap(), "saved").unwrap_err();
         assert!(format!("{error:#}").contains(&older));
         assert!(!file.exists());
         Ok(())
@@ -1182,7 +1336,7 @@ mod tests {
         fs::write(&newest, table)?;
         run_git(&repo, &["refs", "verify", "--strict"])?;
         let file = checkout.with_file_name("saved.bundle");
-        let error = save_bundle(&repo, &file).unwrap_err();
+        let error = save_repository(&repo, file.parent().unwrap(), "saved").unwrap_err();
         assert!(format!("{error:#}").contains("list reflogs"));
         assert!(!file.exists());
         Ok(())
