@@ -5,6 +5,7 @@
   writeShellScript,
   runCommand,
   host-tools,
+  opencode-extensions,
   bash,
   coreutils,
   curl,
@@ -51,6 +52,21 @@ let
   # The user manager can inherit a PATH without any NixOS profiles. T3
   # and its provider updaters invoke tools like cp, curl and systemctl by name.
   nixosServicePath = "/run/wrappers/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin";
+  t3DelegationInstructions = writeText "t3-delegation.md" ''
+    When delegation is requested, use T3 Code's `delegate_task` for every
+    subagent in this OpenCode provider, including same-provider workers.
+    This takes precedence over T3's generic guidance to use native subagents.
+  '';
+  t3OpenCodeConfig = writeText "t3-opencode.json" (builtins.toJSON {
+    experimental.codemode_agents = false;
+    instructions = [ "${t3DelegationInstructions}" ];
+    plugins = [
+      "-opencode-queue"
+      "-opencode.tool.automation"
+      "-opencode.tool.subagent"
+      { package = "${opencode-extensions}/share/opencode/t3-tool-filter"; }
+    ];
+  });
   serviceEnvironment = writeText "zz-native-agent-tools.conf" ''
     [Unit]
     Wants=sops-nix.service
@@ -113,5 +129,6 @@ runCommand "agent-tools"
     ln -s ${lib.getExe host-tools} $out/bin/host-tools
     ln -s ${configFile} $out/share/agent-tools/config.json
     ln -s ${desktopEntry} $out/share/agent-tools/t3code.desktop
+    ln -s ${t3OpenCodeConfig} $out/share/agent-tools/t3-opencode.json
     ln -s ${serviceEnvironment} $out/share/agent-tools/zz-native-agent-tools.conf
   ''

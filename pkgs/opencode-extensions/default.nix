@@ -62,6 +62,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     installPlugin inkling-compaction inkling-compaction
     installPlugin mcp-on-demand mcp-on-demand
     installPlugin opencode-limit-retry limit-retry
+    installPlugin t3-tool-filter t3-tool-filter
     runHook postInstall
   '';
   doInstallCheck = true;

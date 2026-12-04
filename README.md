@@ -285,10 +285,17 @@ onboarding state and window geometry. Raw `~/.t3` and Electron profile
 directories are ignored by chezmoi. Conversations and attachments need a
 separate backup.
 T3's OpenCode provider omits `serverUrl` so T3 launches its own server
-and injects its thread-scoped MCP tools. The shared standalone service on
-port 14096 was retired. If an instance uses a local service, sync reads its
-password from `~/.config/opencode/service.json` into local T3 settings; the
-next `chezmoi apply` refreshes it after rotation.
+and injects its thread-scoped MCP tools. In that provider's Environment
+settings, set `OPENCODE_CONFIG` to the absolute path of
+`~/.local/state/agent-tools/installed/share/agent-tools/t3-opencode.json`.
+This hides native scheduling, delegation, and session/worktree tools there.
+Standalone OpenCode keeps those tools and owns the shared queue. Keep a
+separate provider instance for external servers, without this environment
+variable. Changing provider settings can interrupt active turns; apply the
+change once they finish.
+The shared standalone service on port 14096 was retired. If an instance uses a
+local service, sync reads its password from `~/.config/opencode/service.json`
+into local T3 settings; the next `chezmoi apply` refreshes it after rotation.
 The password stays out of portable captures and Git.
 Other endpoints keep their own credentials. GitHub device authorization and
 agent-provider logins remain device-local.
