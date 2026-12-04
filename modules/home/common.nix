@@ -38,9 +38,9 @@ in
     '';
   };
 
-  # On Arch, activation only installs units; running instances are never
-  # started, restarted, or stopped, and take over on next login instead.
-  systemd.user.startServices = isNixOS;
+  # Apply unit changes on every switch, Arch included. Modes without a user
+  # manager (a bare SSH login) skip the reload instead of failing.
+  systemd.user.startServices = true;
 
   nix.nixPath = lib.mkIf (!isNixOS) [ "nixpkgs=${pkgs.path}" ];
   nix.keepOldNixPath = false;
@@ -58,7 +58,11 @@ in
   };
 
   systemd.user.services.lspmux = {
-    Unit.Description = "Language server multiplexer server";
+    Unit = {
+      Description = "Language server multiplexer server";
+      # A restart kills every language server the clients are attached to.
+      X-SwitchMethod = "keep-old";
+    };
     Service = {
       Type = "simple";
       ExecStart = "${lspmuxBin} server";

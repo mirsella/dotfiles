@@ -1016,12 +1016,13 @@ The local overlay imports the committed checkout at `~/.t3/projects/sleev` as a
 switching. The lock records the revision and is portable across `main` and
 `laptop`.
 Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
-without logging request bodies. With `systemd.user.startServices = false` (the
-workstation default), the switch does not start it; run
-`systemctl --user restart sleev-offline-control` once after switching.
+without logging request bodies. A switch starts it through `sd-switch`, like
+any other user unit.
 
 The installer-owned `sleeve-gateway.service` must already exist. Its Home
-Manager drop-in takes effect on the next gateway start. The wrapper reads
+Manager drop-in takes effect on the next gateway start, so restart that unit
+after a switch that changes the module:
+`systemctl --user restart sleeve-gateway`. The wrapper reads
 the installer's `ExecStart` and derives a private gateway config with the
 local control URL, leaving the original config intact.
 

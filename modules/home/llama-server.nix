@@ -49,6 +49,8 @@ in
     Unit = {
       Description = "Local ${alias} inference (Vulkan/RADV)";
       ConditionHost = hostName;
+      # A restart drops the weights an inference request has loaded.
+      X-SwitchMethod = "keep-old";
       # Bound router restart loops; model failures are reported by the inference API.
       StartLimitIntervalSec = "5min";
       StartLimitBurst = 3;
