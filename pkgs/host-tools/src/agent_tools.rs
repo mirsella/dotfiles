@@ -490,6 +490,18 @@ fn install_t3_service(home: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn t3_opencode() -> Result<()> {
+    let home = home()?;
+    let base_dir = crate::t3_settings::resolve_base_dir(&home, None);
+    let path = state_dir(&home).join("installed/share/agent-tools/t3-opencode.json");
+    ensure!(
+        path.is_file(),
+        "Missing packaged OpenCode config at {}",
+        path.display()
+    );
+    crate::t3_settings::configure_owned_opencode(&base_dir, &path)
+}
+
 fn service_path(home: &Path, inherited: &OsStr, prefix: Option<&OsStr>) -> Result<OsString> {
     let mut paths = vec![home.join(".local/bin")];
     // On Arch, keep native tools ahead of the Home Manager profile. The user

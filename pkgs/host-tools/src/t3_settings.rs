@@ -1132,6 +1132,66 @@ fn restore_server(
     Ok(left_absent)
 }
 
+/// Apply the packaged tool filter only to OpenCode instances T3 launches.
+pub(crate) fn configure_owned_opencode(base_dir: &Path, config_path: &Path) -> Result<()> {
+    let variable = json!({"name": "OPENCODE_CONFIG", "value": config_path, "sensitive": false});
+    let mut server = SettingsFile::read(base_dir.join("userdata/settings.json"), object())?;
+    let legacy_opencode = server.value["providers"].get("opencode").is_some();
+    let providers = settings_map(&mut server.value, "providerInstances")?;
+
+    // T3 supplies this default instance implicitly. Leave legacy settings for T3 to migrate.
+    if legacy_opencode && !providers.contains_key("opencode") {
+        eprintln!(
+            "agent-tools: T3 must migrate its legacy OpenCode settings first; the filter will be applied on a subsequent start"
+        );
+    } else {
+        providers
+            .entry("opencode".to_owned())
+            .or_insert_with(|| json!({"driver": "opencode"}));
+    }
+
+    for (id, provider) in providers {
+        if provider["driver"] != "opencode" {
+            continue;
+        }
+        if provider["config"]["serverUrl"]
+            .as_str()
+            .is_some_and(|url| !url.trim().is_empty())
+        {
+            if let Some(environment) = provider
+                .get_mut("environment")
+                .and_then(Value::as_array_mut)
+            {
+                environment.retain(|entry| entry != &variable);
+            }
+            continue;
+        }
+        let environment = provider
+            .as_object_mut()
+            .context("OpenCode provider must be an object")?
+            .entry("environment")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("Environment for T3 provider {id} must be an array"))?;
+        if environment
+            .iter()
+            .any(|entry| entry["name"] == "OPENCODE_CONFIG" && entry != &variable)
+        {
+            eprintln!(
+                "agent-tools: leaving T3 provider {id} unchanged: it already has a different OPENCODE_CONFIG"
+            );
+            continue;
+        }
+        if !environment.contains(&variable) {
+            environment.push(variable.clone());
+        }
+    }
+    if server.write()? {
+        eprintln!("agent-tools: updated T3's OpenCode provider configuration");
+    }
+    Ok(())
+}
+
 fn configure_native_opencode(server: &mut Value, home: &Path) -> Result<()> {
     let Some(providers) = server
         .get_mut("providerInstances")
@@ -2229,6 +2289,46 @@ mod tests {
         assert!(runtime_is_live(&json!({"pid": std::process::id()})));
         assert!(!runtime_is_live(&json!({"pid": 0})));
         assert!(!runtime_is_live(&json!({"pid": i64::MAX})));
+    }
+
+    #[test]
+    fn startup_reapplies_the_tool_filter_only_to_owned_opencode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base_dir = root.path().join(".t3");
+        let path = root.path().join("t3-opencode.json");
+        let settings_path = base_dir.join("userdata/settings.json");
+        let managed = json!({"name": "OPENCODE_CONFIG", "value": path, "sensitive": false});
+
+        configure_owned_opencode(&base_dir, &path)?;
+        let mut settings: Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
+        assert_eq!(
+            settings["providerInstances"]["opencode"],
+            json!({"driver": "opencode", "environment": [managed]})
+        );
+
+        let other_variable = json!({"name": "OTHER", "value": "keep", "sensitive": false});
+        settings["providerInstances"]["opencode"]["config"] =
+            json!({"serverUrl": " http://127.0.0.1:14096 "});
+        settings["providerInstances"]["opencode"]["environment"] = json!([managed, other_variable]);
+        settings["providerInstances"]["custom"] = json!({
+            "driver": "opencode",
+            "config": {"serverPassword": "keep"},
+            "environment": [other_variable],
+        });
+        settings["providerInstances"]["alternate"] = json!({
+            "driver": "opencode",
+            "environment": [{"name": "OPENCODE_CONFIG", "value": "/custom/config.json"}],
+        });
+        fs::write(&settings_path, json_bytes(&settings)?)?;
+        configure_owned_opencode(&base_dir, &path)?;
+        let bytes = fs::read(&settings_path)?;
+        let updated: Value = serde_json::from_slice(&bytes)?;
+        settings["providerInstances"]["opencode"]["environment"] = json!([other_variable]);
+        settings["providerInstances"]["custom"]["environment"] = json!([other_variable, managed]);
+        assert_eq!(updated, settings);
+        configure_owned_opencode(&base_dir, &path)?;
+        assert_eq!(fs::read(&settings_path)?, bytes);
+        Ok(())
     }
 
     #[test]

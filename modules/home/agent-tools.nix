@@ -53,7 +53,7 @@ in
       '')
     ];
     home.sessionPath = lib.mkBefore [ "${config.home.homeDirectory}/.local/bin" ];
-    home.activation.agentTools = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    home.activation.agentTools = lib.hm.dag.entryBetween [ "reloadSystemd" ] [ "writeBoundary" ] ''
       run ${lib.getExe config.programs.agent-tools.package}
     '';
     home.activation.agentToolsTimers = lib.hm.dag.entryAfter [ "reloadSystemd" ] ''

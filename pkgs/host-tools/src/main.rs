@@ -126,6 +126,7 @@ enum Commands {
         #[arg(long)]
         path_prefix: Option<std::ffi::OsString>,
     },
+    AgentToolsT3Opencode,
     ArchUki {
         config: PathBuf,
     },
@@ -311,6 +312,7 @@ fn run() -> Result<()> {
         Commands::AgentToolsEnvironment { file, path_prefix } => {
             agent_tools::environment(&file, path_prefix.as_deref())
         }
+        Commands::AgentToolsT3Opencode => agent_tools::t3_opencode(),
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
         Commands::PredatorUpgradeReady { user } => predator_upgrade::wait_until_idle(&user),

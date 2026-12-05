@@ -79,6 +79,8 @@ let
     EnvironmentFile=-%h/.config/environment.d/55-secrets.conf
     # Run after any shell-environment loader and retain its other exports.
     ExecStartPre=%h/.local/state/agent-tools/installed/bin/host-tools agent-tools-environment %t/t3code-service-environment.env${lib.optionalString isNixOS " --path-prefix ${nixosServicePath}"}
+    # Apply before T3 watches its settings; a bad local setting must not stop T3.
+    ExecStartPre=-%h/.local/state/agent-tools/installed/bin/host-tools agent-tools-t3-opencode
   '';
   configFile = writeText "agent-tools.json" (
     builtins.toJSON {

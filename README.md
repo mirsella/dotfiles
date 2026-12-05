@@ -284,15 +284,16 @@ saved connections, microphone devices, extra tracked project folders,
 onboarding state and window geometry. Raw `~/.t3` and Electron profile
 directories are ignored by chezmoi. Conversations and attachments need a
 separate backup.
-T3's OpenCode provider omits `serverUrl` so T3 launches its own server
-and injects its thread-scoped MCP tools. In that provider's Environment
-settings, set `OPENCODE_CONFIG` to the absolute path of
-`~/.local/state/agent-tools/installed/share/agent-tools/t3-opencode.json`.
-This hides native scheduling, delegation, and session/worktree tools there.
-Standalone OpenCode keeps those tools and owns the shared queue. Keep a
-separate provider instance for external servers, without this environment
-variable. Changing provider settings can interrupt active turns; apply the
-change once they finish.
+T3 launches its own OpenCode server for providers without `serverUrl`.
+The drop-in installed by `bootstrap-agent-tools` sets their `OPENCODE_CONFIG`
+to the packaged config before every T3 service start. It hides native
+scheduling, delegation, and session/worktree tools in T3. Standalone OpenCode
+keeps those tools and owns the shared queue. Use a separate provider instance
+for external servers. After manually running bootstrap, run
+`systemctl --user daemon-reload`. The first activation needs a full T3 service
+restart when work is idle; an in-app update alone does not run the hook.
+Once applied, the provider setting persists across updates. A provider with a
+custom `OPENCODE_CONFIG` keeps it, and legacy settings must first be migrated by T3.
 The shared standalone service on port 14096 was retired. If an instance uses a
 local service, sync reads its password from `~/.config/opencode/service.json`
 into local T3 settings; the next `chezmoi apply` refreshes it after rotation.
