@@ -19,7 +19,11 @@ rustPlatform.buildRustPackage rec {
     hash = "sha256-nYZXAqpcitanRuD4uKcNzjrB03wWE4x9VGoiZTVyER4=";
   };
   cargoLock.lockFile = "${src}/Cargo.lock";
-  patches = [ ./build-id-telemetry.patch ];
+  patches = [
+    ./build-id-telemetry.patch
+    ./host-memory-pressure.patch
+    ./exec-lease.patch
+  ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \
       --replace-fail '/bin/cat' '${coreutils}/bin/cat'

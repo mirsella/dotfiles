@@ -1,0 +1,53 @@
+diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
+--- a/src/scheduler/pressure.rs
++++ b/src/scheduler/pressure.rs
+@@ -19,5 +19,4 @@
+ //!   [`PSI_AVG10`] percent of the last ten seconds is a warning; every task
+-//!   stalled that long is critical. The cgroup's own `memory.pressure` is
+-//!   read when there is one, so a container sees its limit rather than the
+-//!   host's.
++//!   stalled that long is critical. Use the stronger of host memory pressure
++//!   and the cgroup's own `memory.pressure` when available.
+ //! - Elsewhere, and when nothing can be read: unknown, which leaves the
+@@ -359,3 +358,2 @@
+-/// The cgroup's own PSI reading when `cgroup` names a readable one, else the
+-/// host's; unknown when neither can be read.
++/// The strongest readable PSI level, or unknown when neither can be read.
+ #[cfg(any(test, target_os = "linux"))]
+@@ -367,6 +365,8 @@
+     };
+-    cgroup
+-        .and_then(read)
+-        .or_else(|| read(host))
+-        .unwrap_or(Level::Unknown)
++    match (cgroup.and_then(read), read(host)) {
++        (Some(Level::Critical), _) | (_, Some(Level::Critical)) => Level::Critical,
++        (Some(Level::Warning), _) | (_, Some(Level::Warning)) => Level::Warning,
++        (Some(Level::Calm), _) | (_, Some(Level::Calm)) => Level::Calm,
++        _ => Level::Unknown,
++    }
+ }
+@@ -761,3 +761,3 @@
+     #[test]
+-    fn prefers_the_cgroup_reading_then_the_host() {
++    fn uses_the_strongest_readable_pressure() {
+         let dir = tempfile::tempdir().unwrap();
+@@ -779,10 +779,14 @@
+             Level::Warning,
+-            "the cgroup's own reading wins"
++            "cgroup pressure cannot be masked by a calm host"
+         );
+         assert_eq!(
+             level_from(Some(&calm), &busy),
+-            Level::Calm,
+-            "even when calm"
++            Level::Warning,
++            "host pressure cannot be masked by a calm cgroup"
+         );
+-        assert_eq!(level_from(Some(&stalled), &calm), Level::Critical);
++        assert_eq!(level_from(Some(&stalled), &busy), Level::Critical);
++        assert_eq!(level_from(Some(&busy), &stalled), Level::Critical);
++        assert_eq!(level_from(Some(&busy), &missing), Level::Warning);
++        assert_eq!(level_from(Some(&calm), &calm), Level::Calm);
++        assert_eq!(level_from(Some(&calm), &bad), Level::Calm);
+         assert_eq!(

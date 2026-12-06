@@ -7,7 +7,7 @@
 Cargo-bin aliases. The previous 2.1.1 package and patches remain in Git history
 for rollback.
 
-The only active local source patch is `build-id-telemetry.patch`. It records an
+`build-id-telemetry.patch` records an
 optional caller-supplied `KACHE_BUILD_ID` in schema 30 event rows.
 `kache telemetry build ID --since 2h` selects the exact 32-hex-character ID from
 this store's retained events without exposing compiler arguments, cache keys,
@@ -15,6 +15,21 @@ environment values or raw diagnostics. Missing tags and separate stores are
 coverage gaps, not misses. The patch does not change keys, lookup, scheduling
 or retention. v2.4.0 still uses key schema 35; individual upstream key recipes
 can change even when the schema stays the same.
+
+`host-memory-pressure.patch` makes Linux compiler admission use the stronger of
+host and cgroup memory PSI. The shared cache's scheduler can lower its weighted
+limit when other workloads are stalling the host, even if the build's cgroup is
+calm. It leaves running compiles alone.
+
+`exec-lease.patch` adds `kache exec [--label NAME] -- CMD...` for heavy tools
+that are not rustc, such as wasm-opt and Gradle. The command holds a lease
+sized from the peak RSS learned for `exec:NAME`, taken from the slots above the
+compile reserve as a test binary's is. It waits at most 30 seconds, like a
+daemon compile, then runs without one. Compiles it starts take their own
+permits. `kache exec --scheduler-dir` prints the scheduler directory, so a build
+with a separate store, such as Mighty Minions' Linux container, can bind-mount
+it and share admission. Compiler admission itself is unchanged: incremental
+lanes and uncached links stay outside the queue, as upstream has them.
 
 Both hosts keep 150 GiB, executable caching off, and no remote. There is no
 local shadow eviction policy. Compare same-host build lanes with matched

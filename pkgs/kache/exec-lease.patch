@@ -1,0 +1,346 @@
+diff --git a/src/exec.rs b/src/exec.rs
+new file mode 100644
+index 00000000..dd220600
+--- /dev/null
++++ b/src/exec.rs
+@@ -0,0 +1,281 @@
++//! `kache exec`: run a memory-heavy command that is not a compiler, such as
++//! `wasm-opt` or Gradle, inside the machine-wide scheduler.
++//!
++//! `kache exec [--label NAME] -- COMMAND [ARGS]...` waits for the slots the
++//! label's last peak RSS takes (one with no sample), holds them while the
++//! command runs, then records the command's peak RSS under `exec:<label>`.
++//! The label defaults to the command's file name. It waits at most
++//! [`LEASE_WAIT`], then runs without a lease, so a busy machine delays the
++//! command by no more than a daemon compile waits for capacity.
++//!
++//! The command holds slots above the compile reserve, as a test binary does
++//! (see [`scheduler::acquire_test_lease`]). Unlike a test, it does not hand
++//! its lease to its children: a compile it starts takes a permit of its own,
++//! so a build tool that compiles adds its compiles to its own memory. With
++//! the scheduler off, or inside a test lease, the command runs unchanged.
++//!
++//! `kache exec --scheduler-dir` prints the scheduler directory instead, so a
++//! launcher can bind-mount it into a container whose kache keeps a separate
++//! store: the container's compiles then share this machine's budget.
++
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::time::Duration;
++
++use crate::scheduler::{self, TestWant};
++use crate::test_runner::{exit_disposition, finish, signals};
++
++/// The longest the command waits for its lease, matching a daemon compile's
++/// capacity wait.
++const LEASE_WAIT: Duration = Duration::from_secs(30);
++
++/// Exit code when the command cannot be run, as a shell reports it.
++const RUN_FAILED: i32 = 127;
++
++/// Exit code for a bad command line.
++const USAGE_ERROR: i32 = 2;
++
++const HELP: &str = "Run a memory-heavy command inside the machine-wide build budget";
++
++const USAGE: &str = "Usage: kache exec [--label <NAME>] [--] <COMMAND> [ARGS]...\n       kache exec --scheduler-dir";
++
++/// What the command line asks for.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Request<'a> {
++    Help,
++    /// Print the scheduler directory.
++    SchedulerDir,
++    /// Run `command` (the program, then its arguments) under `label`.
++    Run {
++        label: String,
++        command: &'a [OsString],
++    },
++}
++
++/// Parse the arguments after `exec`. Options end at `--` or at the first
++/// argument that is not one.
++pub(crate) fn parse(args: &[OsString]) -> Result<Request<'_>, String> {
++    let mut label = None;
++    let mut at = 0;
++    while let Some(arg) = args.get(at) {
++        let text = arg.to_str();
++        match text {
++            Some("--help" | "-h") => return Ok(Request::Help),
++            Some("--scheduler-dir") if at == 0 && args.len() == 1 => {
++                return Ok(Request::SchedulerDir);
++            }
++            Some("--") => {
++                at += 1;
++                break;
++            }
++            Some("--label") => {
++                let value = args
++                    .get(at + 1)
++                    .and_then(|value| value.to_str())
++                    .ok_or("--label needs a name")?;
++                label = Some(value.to_owned());
++                at += 2;
++            }
++            Some(text) if text.starts_with("--label=") => {
++                label = Some(text["--label=".len()..].to_owned());
++                at += 1;
++            }
++            Some(text) if text.starts_with('-') => {
++                return Err(format!("unknown option {text}"));
++            }
++            _ => break,
++        }
++    }
++    let command = &args[at..];
++    let program = command.first().ok_or("expected a command to run")?;
++    let label = match label {
++        Some(label) => label,
++        None => Path::new(program)
++            .file_name()
++            .map(|name| name.to_string_lossy().into_owned())
++            .unwrap_or_default(),
++    };
++    if label.is_empty() || label.contains(['/', '\\']) {
++        return Err(format!("invalid label {label:?}"));
++    }
++    Ok(Request::Run { label, command })
++}
++
++/// The key the command's peak RSS is kept under.
++pub(crate) fn weight_key(label: &str) -> String {
++    format!("exec:{label}")
++}
++
++/// Run `kache exec` with the arguments after `exec`, and return the exit
++/// code. A command killed by a signal kills `kache exec` with it.
++pub fn run(args: &[OsString]) -> i32 {
++    let (label, command) = match parse(args) {
++        Ok(Request::Help) => {
++            println!("{HELP}\n\n{USAGE}");
++            return 0;
++        }
++        Ok(Request::SchedulerDir) => return print_scheduler_dir(),
++        Ok(Request::Run { label, command }) => (label, command),
++        Err(error) => {
++            eprintln!(
++                "{} {error}\n\n{USAGE}",
++                crate::term::paint("error:", crate::term::Style::Error)
++            );
++            return USAGE_ERROR;
++        }
++    };
++    let config = crate::config::Config::load().ok();
++    let inherited = std::env::var_os(scheduler::TEST_LEASE_ENV).map(PathBuf::from);
++    let cache_dir = config
++        .as_ref()
++        .filter(|config| config.scheduler)
++        .map(|config| config.cache_dir.as_path())
++        .filter(|dir| {
++            !scheduler::lease_covers(inherited.as_deref(), &scheduler::scheduler_root(dir))
++        });
++    match cache_dir {
++        Some(cache_dir) => run_scheduled(command, cache_dir, &weight_key(&label)),
++        None => run_unscheduled(command),
++    }
++}
++
++/// Print the scheduler directory, or fail when the scheduler is off.
++fn print_scheduler_dir() -> i32 {
++    match crate::config::Config::load() {
++        Ok(config) if config.scheduler => {
++            println!("{}", scheduler::scheduler_root(&config.cache_dir).display());
++            0
++        }
++        Ok(_) => {
++            eprintln!("the scheduler is off");
++            1
++        }
++        Err(error) => {
++            eprintln!(
++                "{} {error:#}",
++                crate::term::paint("error:", crate::term::Style::Error)
++            );
++            1
++        }
++    }
++}
++
++/// Run the command under a lease sized by `key`'s history, then record its
++/// peak RSS under `key`. A lease that cannot be had in
++/// [`LEASE_WAIT`] runs the command without one.
++fn run_scheduled(command: &[OsString], cache_dir: &Path, key: &str) -> i32 {
++    let want = TestWant::Fixed(scheduler::test_floor(cache_dir, key));
++    let lease =
++        scheduler::acquire_test_lease(cache_dir, scheduler::default_pool_size(), want, LEASE_WAIT);
++    let mut child = match Command::new(&command[0]).args(&command[1..]).spawn() {
++        Ok(child) => child,
++        Err(error) => return run_failed(&command[0], &error),
++    };
++    signals::forward_to(child.id());
++    let status = match lease {
++        Some(mut lease) => {
++            lease.name_holder(key);
++            child.wait()
++        }
++        None => child.wait(),
++    };
++    scheduler::record_test_rss(cache_dir, key);
++    match status {
++        Ok(status) => finish(exit_disposition(status.code(), signals::of(&status))),
++        Err(error) => run_failed(&command[0], &error),
++    }
++}
++
++/// Run the command as it is. On Unix `kache exec` becomes the command.
++fn run_unscheduled(command: &[OsString]) -> i32 {
++    let mut process = Command::new(&command[0]);
++    process.args(&command[1..]);
++    #[cfg(unix)]
++    {
++        use std::os::unix::process::CommandExt;
++        let error = process.exec();
++        run_failed(&command[0], &error)
++    }
++    #[cfg(not(unix))]
++    {
++        match process.status() {
++            Ok(status) => status.code().unwrap_or(RUN_FAILED),
++            Err(error) => run_failed(&command[0], &error),
++        }
++    }
++}
++
++fn run_failed(program: &OsString, error: &std::io::Error) -> i32 {
++    eprintln!(
++        "kache exec: cannot run {}: {error}",
++        Path::new(program).display()
++    );
++    RUN_FAILED
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn os(args: &[&str]) -> Vec<OsString> {
++        args.iter().map(OsString::from).collect()
++    }
++
++    #[test]
++    fn the_label_defaults_to_the_program_name() {
++        let args = os(&["--", "/usr/bin/wasm-opt", "-Oz", "in.wasm"]);
++        assert_eq!(
++            parse(&args).unwrap(),
++            Request::Run {
++                label: "wasm-opt".into(),
++                command: &args[1..],
++            }
++        );
++        let bare = os(&["gradle", "--label", "x"]);
++        assert_eq!(
++            parse(&bare).unwrap(),
++            Request::Run {
++                label: "gradle".into(),
++                command: &bare[..],
++            },
++            "options end at the command"
++        );
++    }
++
++    #[test]
++    fn a_label_names_the_history() {
++        for args in [
++            os(&["--label", "gradle", "--", "./gradlew", "assemble"]),
++            os(&["--label=gradle", "./gradlew", "assemble"]),
++        ] {
++            let Request::Run { label, command } = parse(&args).unwrap() else {
++                panic!("{args:?} runs a command");
++            };
++            assert_eq!(label, "gradle");
++            assert_eq!(command, &os(&["./gradlew", "assemble"])[..]);
++        }
++        assert_eq!(weight_key("gradle"), "exec:gradle");
++    }
++
++    #[test]
++    fn a_bad_command_line_is_refused() {
++        assert_eq!(parse(&os(&["-h"])).unwrap(), Request::Help);
++        assert_eq!(
++            parse(&os(&["--scheduler-dir"])).unwrap(),
++            Request::SchedulerDir
++        );
++        for args in [
++            os(&[]),
++            os(&["--"]),
++            os(&["--label"]),
++            os(&["--label=", "cmd"]),
++            os(&["--label=a/b", "cmd"]),
++            os(&["--verbose", "cmd"]),
++            os(&["--scheduler-dir", "cmd"]),
++            os(&["--label", "x", "--scheduler-dir"]),
++        ] {
++            assert!(parse(&args).is_err(), "{args:?}");
++        }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 919128a1..38db2beb 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -23,6 +23,7 @@ mod daemon_publish;
+ mod demand;
+ mod disk_recovery;
+ mod events;
++mod exec;
+ mod explain;
+ mod extra_inputs;
+ mod fallback;
+@@ -626,12 +627,22 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
+ }
+ 
+ /// The test binary and its arguments when kache runs as a Cargo target
+-/// runner (`kache test-runner <binary> <args>`). Behind a compiler-name shim
+-/// argv[1] is a compiler argument, so `cc test-runner` stays a compile.
++/// runner (`kache test-runner <binary> <args>`).
+ fn test_runner_args(raw_args: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
++    passthrough_subcommand_args(raw_args, "test-runner")
++}
++
++/// The arguments after `subcommand` when it is argv[1] of kache itself. These
++/// subcommands pass their arguments to another program, so they skip the
++/// CLI parser. Behind a compiler-name shim argv[1] is a compiler argument,
++/// so `cc test-runner` stays a compile.
++fn passthrough_subcommand_args<'a>(
++    raw_args: &'a [std::ffi::OsString],
++    subcommand: &str,
++) -> Option<&'a [std::ffi::OsString]> {
+     match raw_args.get(1) {
+         Some(arg)
+-            if arg == "test-runner"
++            if arg == subcommand
+                 && !raw_args.first().is_some_and(|arg0| {
+                     compiler::shim::invoked_as_compiler(&arg0.to_string_lossy())
+                 }) =>
+@@ -694,6 +705,10 @@ fn run_main() -> Result<()> {
+         init_logging(LogMode::Wrapper);
+         std::process::exit(test_runner::run(args));
+     }
++    if let Some(args) = passthrough_subcommand_args(&raw_args, "exec") {
++        init_logging(LogMode::Wrapper);
++        std::process::exit(exec::run(args));
++    }
+     if std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some() {
+         // Prevent unbounded recursion when a probed wrapper calls back into kache.
+         return Ok(());
+@@ -3914,6 +3929,9 @@ mod tests {
+             None
+         );
+         assert_eq!(test_runner_args(&os(&["kache"])), None);
++        let exec = os(&["kache", "exec", "--", "wasm-opt"]);
++        assert_eq!(passthrough_subcommand_args(&exec, "exec"), Some(&exec[2..]));
++        assert_eq!(test_runner_args(&exec), None);
+         // A compile through a shim whose first input is named `test-runner`.
+         assert_eq!(
+             test_runner_args(&os(&["/x/shims/cc", "test-runner", "-o", "app"])),
