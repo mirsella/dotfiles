@@ -20,6 +20,10 @@
     database.createLocally = true;
     configureRedis = true;
     maxUploadSize = "16G";
+    # rclone sends Nextcloud chunks as application/x-www-form-urlencoded, and
+    # Nextcloud 35 reads such PUT bodies into PHP memory before storing them.
+    # Keep the rclone remote's nextcloud_chunk_size (secrets/webdav.yaml) at
+    # 100M: 1G chunks exhaust this limit and fail with HTTP 500.
     phpOptions.memory_limit = lib.mkForce "512M";
     cli.memoryLimit = "1G";
     poolSettings = {
@@ -32,10 +36,6 @@
     };
     config.dbtype = "pgsql";
     settings = {
-      # Chunk size for chunked WebDAV uploads. The 10 MiB default throttles
-      # rclone to ~50 MB/s in the chunk-merge path; 1 GiB removes that
-      # overhead.
-      max_chunk_size = 1024 * 1024 * 1024;
       # UTC, so expensive jobs run after the 07:00 local wake-up year-round.
       maintenance_window_start = 6;
       default_phone_region = "FR";
