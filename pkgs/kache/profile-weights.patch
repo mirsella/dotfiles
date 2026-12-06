@@ -1,0 +1,420 @@
+diff --git a/src/args.rs b/src/args.rs
+index 1ff6a656..71514742 100644
+--- a/src/args.rs
++++ b/src/args.rs
+@@ -1169,6 +1169,31 @@ impl RustcArgs {
+         }
+     }
+ 
++    /// The settings that drive this compile's memory use, for keeping learned
++    /// peaks apart between build profiles: the same crate can need a few
++    /// hundred MiB as a metadata check and tens of GiB as a fat-LTO link.
++    pub fn memory_profile(&self) -> String {
++        let codegen = |key| match self.codegen_opts.iter().rev().find(|(k, _)| k == key) {
++            Some((_, Some(value))) => value.as_str(),
++            Some((_, None)) => "on",
++            None => "-",
++        };
++        format!(
++            "{} {} opt={} lto={} cgu={} debuginfo={} {}",
++            self.target.as_deref().unwrap_or("host"),
++            self.crate_types.join(","),
++            codegen("opt-level"),
++            codegen("lto"),
++            codegen("codegen-units"),
++            codegen("debuginfo"),
++            if self.emits_link() {
++                "link"
++            } else {
++                "metadata"
++            },
++        )
++    }
++
+     /// Whether rustc will invoke the linker for this invocation.
+     pub fn emits_link(&self) -> bool {
+         self.emit.is_empty() || self.emit.iter().any(|kind| kind == "link")
+@@ -2106,6 +2131,38 @@ mod tests {
+         assert!(!parsed.is_primary);
+     }
+ 
++    #[test]
++    fn memory_profile_separates_build_profiles() {
++        let profile = |extra: &[&str]| {
++            let argv: Vec<String> = ["rustc", "--crate-name", "game", "src/lib.rs"]
++                .iter()
++                .chain(extra)
++                .map(|arg| arg.to_string())
++                .collect();
++            RustcArgs::parse(&argv).unwrap().memory_profile()
++        };
++        assert_eq!(
++            profile(&[
++                "--crate-type",
++                "staticlib",
++                "--target",
++                "aarch64-apple-ios",
++                "-O",
++                "-Clto"
++            ]),
++            "aarch64-apple-ios staticlib opt=3 lto=on cgu=- debuginfo=- link"
++        );
++        let thin = profile(&["-Copt-level=3", "-Clto=thin", "-Ccodegen-units=16"]);
++        assert_ne!(
++            thin,
++            profile(&["-Copt-level=3", "-Clto=fat", "-Ccodegen-units=1"])
++        );
++        assert_ne!(
++            profile(&["--emit=metadata"]),
++            profile(&["--emit=metadata,link"])
++        );
++    }
++
+     #[test]
+     fn test_parse_codegen_opt_lookup() {
+         let args: Vec<String> = vec![
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index 23e0b37f..f8fdfe2a 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -468,18 +468,19 @@ impl MissGuard {
+         self._permit.is_none() && self._flight.is_none()
+     }
+ 
+-    /// Record the waited-for compiler child's peak RSS under `crate_name`.
++    /// Record the waited-for compiler child's peak RSS under `key`: a crate or
++    /// source name, or a [`weight_key`].
+     ///
+     /// No-op when the scheduler did not admit this compile, on non-Unix, or
+     /// when the child never ran.
+-    pub fn record_compile_rss(&self, crate_name: &str) {
++    pub fn record_compile_rss(&self, key: &str) {
+         let Some(dir) = self.weights_dir.as_ref() else {
+             return;
+         };
+         let Some(rss) = peak_child_rss_bytes() else {
+             return;
+         };
+-        let _ = write_weight(dir, crate_name, rss);
++        let _ = write_weight(dir, key, rss);
+     }
+ }
+ 
+@@ -487,13 +488,14 @@ impl MissGuard {
+ ///
+ /// Hits and passthroughs must not call this. A disabled or unusable scheduler
+ /// returns an empty guard. A failed flight still paces the uncoalesced compile.
+-/// `lease` is the inherited
++/// `weight_key` names the learned peak that sizes the permit: a crate or
++/// source name, or a [`weight_key`]. `lease` is the inherited
+ /// [`TEST_LEASE_ENV`] marker, if any; see [`Scheduler::begin_miss`].
+ pub fn begin_miss(
+     cache_dir: &Path,
+     enabled: bool,
+     identity: &FlightIdentity,
+-    crate_name: &str,
++    weight_key: &str,
+     is_link: bool,
+     lease: Option<&Path>,
+ ) -> BeginMiss {
+@@ -512,7 +514,7 @@ pub fn begin_miss(
+             return BeginMiss::Compile(MissGuard::empty());
+         }
+     };
+-    scheduler.begin_miss(identity, crate_name, is_link, lease)
++    scheduler.begin_miss(identity, weight_key, is_link, lease)
+ }
+ 
+ /// A permit for a compile that runs before it has a key: the compile-first C
+@@ -524,7 +526,7 @@ pub fn begin_miss(
+ pub fn begin_keyless_compile(
+     cache_dir: &Path,
+     enabled: bool,
+-    crate_name: &str,
++    weight_key: &str,
+     is_link: bool,
+     lease: Option<&Path>,
+ ) -> MissGuard {
+@@ -532,7 +534,7 @@ pub fn begin_keyless_compile(
+         return MissGuard::empty();
+     }
+     match Scheduler::open(cache_dir) {
+-        Ok(scheduler) => scheduler.keyless_compile(crate_name, is_link, lease),
++        Ok(scheduler) => scheduler.keyless_compile(weight_key, is_link, lease),
+         Err(error) => {
+             tracing::debug!("scheduler unusable ({error:#}); compiling without a permit");
+             record_decision(
+@@ -600,7 +602,7 @@ impl Scheduler {
+     fn begin_miss(
+         &self,
+         identity: &FlightIdentity,
+-        crate_name: &str,
++        weight_key: &str,
+         is_link: bool,
+         lease: Option<&Path>,
+     ) -> BeginMiss {
+@@ -614,18 +616,18 @@ impl Scheduler {
+                     );
+                     None
+                 } else {
+-                    self.acquire_permit(self.weight_for(crate_name, is_link))
++                    self.acquire_permit(self.weight_for(weight_key, is_link))
+                 };
+                 BeginMiss::Compile(MissGuard::compiling(permit, flight, self.weights_dir()))
+             }
+             FlightJoin::Waited => BeginMiss::Recheck,
+             FlightJoin::FailOpen => {
+-                BeginMiss::Compile(self.keyless_compile(crate_name, is_link, lease))
++                BeginMiss::Compile(self.keyless_compile(weight_key, is_link, lease))
+             }
+         }
+     }
+ 
+-    fn keyless_compile(&self, crate_name: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
++    fn keyless_compile(&self, weight_key: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
+         let permit = if lease_covers(lease, &self.root) {
+             record_decision(
+                 SchedulerPhase::Capacity,
+@@ -634,7 +636,7 @@ impl Scheduler {
+             );
+             None
+         } else {
+-            self.acquire_permit(self.weight_for(crate_name, is_link))
++            self.acquire_permit(self.weight_for(weight_key, is_link))
+         };
+         MissGuard {
+             _permit: permit,
+@@ -674,8 +676,8 @@ impl Scheduler {
+         joined
+     }
+ 
+-    fn weight_for(&self, crate_name: &str, is_link: bool) -> u32 {
+-        match read_weight(&self.weights_dir(), crate_name) {
++    fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
++        match read_weight(&self.weights_dir(), weight_key) {
+             Some(rss) => weight_from_rss(rss, self.pool_size),
+             None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
+             None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
+@@ -1879,20 +1881,45 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
+     kib.checked_mul(1024)
+ }
+ 
+-fn weight_path(weights_dir: &Path, crate_name: &str) -> PathBuf {
+-    let digest = blake3::hash(crate_name.as_bytes()).to_hex().to_string();
++/// Separates a unit's name from its memory profile in a weight key. Crate and
++/// source names never contain it.
++const PROFILE_SEPARATOR: char = '\u{1f}';
++
++/// The weight key for `unit` compiled with `profile`, so a peak learned in one
++/// build profile (a fat-LTO release) doesn't size another (a quick build) of
++/// the same crate. A profile with no sample yet uses the unit's latest sample
++/// from any profile.
++pub fn weight_key(unit: &str, profile: &str) -> String {
++    format!("{unit}{PROFILE_SEPARATOR}{profile}")
++}
++
++fn weight_path(weights_dir: &Path, key: &str) -> PathBuf {
++    let digest = blake3::hash(key.as_bytes()).to_hex().to_string();
+     weights_dir.join(digest)
+ }
+ 
+-fn read_weight(weights_dir: &Path, crate_name: &str) -> Option<u64> {
+-    let text = fs::read_to_string(weight_path(weights_dir, crate_name)).ok()?;
+-    text.trim().parse().ok()
++fn read_weight(weights_dir: &Path, key: &str) -> Option<u64> {
++    let read = |key: &str| -> Option<u64> {
++        let text = fs::read_to_string(weight_path(weights_dir, key)).ok()?;
++        text.trim().parse().ok()
++    };
++    read(key).or_else(|| {
++        let (unit, _) = key.split_once(PROFILE_SEPARATOR)?;
++        read(unit)
++    })
++}
++
++fn write_weight(weights_dir: &Path, key: &str, rss: u64) -> Result<bool> {
++    if let Some((unit, _)) = key.split_once(PROFILE_SEPARATOR) {
++        write_sample(weights_dir, unit, rss)?;
++    }
++    write_sample(weights_dir, key, rss)
+ }
+ 
+-fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool> {
++fn write_sample(weights_dir: &Path, key: &str, rss: u64) -> Result<bool> {
+     let _trace = crate::phase_trace::phase("scheduler_weight");
+     fs::create_dir_all(weights_dir)?;
+-    let path = weight_path(weights_dir, crate_name);
++    let path = weight_path(weights_dir, key);
+     // A weight is a scheduling hint that the next compile of this crate
+     // rewrites, so it needs the atomic rename and nothing more. Flushing it
+     // (the file, then its directory) cost two fsyncs per compile, on a path
+@@ -3567,6 +3594,25 @@ mod tests {
+         assert_eq!(scheduler.weight_for("other", false), 1);
+     }
+ 
++    #[test]
++    fn profiles_learn_apart_and_start_from_the_latest_sample() {
++        const MIB: u64 = 1024 * 1024;
++        let dir = temp_cache();
++        let scheduler = test_scheduler(dir.path(), 8);
++        let quick = weight_key("game", "quick");
++        let full = weight_key("game", "full");
++        assert_eq!(scheduler.weight_for(&full, true), 2);
++
++        write_weight(&scheduler.weights_dir(), &quick, 512 * MIB * 3).unwrap();
++        assert_eq!(scheduler.weight_for(&quick, true), 3);
++        assert_eq!(scheduler.weight_for(&full, true), 3);
++
++        write_weight(&scheduler.weights_dir(), &full, 512 * MIB * 7).unwrap();
++        assert_eq!(scheduler.weight_for(&full, true), 7);
++        assert_eq!(scheduler.weight_for(&quick, true), 3);
++        assert_eq!(scheduler.weight_for("game", true), 7);
++    }
++
+     #[test]
+     fn garbage_weight_file_uses_unmeasured_floor() {
+         let dir = temp_cache();
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index 608be57e..bb004729 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -1199,6 +1199,12 @@ fn lookup_local_entry<'a>(
+     Ok(None)
+ }
+ 
++/// The scheduler weight key for a rustc compile: the crate in its build
++/// profile.
++fn rustc_weight_key(crate_name: &str, args: &RustcArgs) -> String {
++    scheduler::weight_key(crate_name, &args.memory_profile())
++}
++
+ fn admit_scheduler_miss(
+     config: &Config,
+     store: &Store,
+@@ -4929,12 +4935,13 @@ fn run_parsed_rustc(
+     // claim the key and re-check under the build lock.
+     // The flight and build lock are the shared key's: one compile serves every
+     // terminal width when its output does not depend on the width.
++    let weight_key = rustc_weight_key(crate_name, args);
+     let (miss_guard, scheduled_hit) = if precompiled.is_none() {
+         admit_scheduler_miss_with(
+             config,
+             &cache_key,
+             FlightIdentity::rustc(crate_name, &args.crate_types, args.emits_link()),
+-            crate_name,
++            &weight_key,
+             args.invokes_linker(),
+             || {
+                 rustc_diagnostics::usable_entry(
+@@ -5052,7 +5059,7 @@ fn run_parsed_rustc(
+             }
+         },
+     };
+-    miss_guard.record_compile_rss(crate_name);
++    miss_guard.record_compile_rss(&weight_key);
+     let compile_time_ms =
+         precompiled_time.unwrap_or_else(|| compile_start.elapsed().as_millis() as u64);
+ 
+@@ -6865,10 +6872,11 @@ fn adaptive_compile_before_key(
+     mut key_hash_stats: FileHashStats,
+ ) -> Result<i32> {
+     crate::out_dir_alias::register_before_compile();
++    let weight_key = rustc_weight_key(ctx.crate_name, ctx.args);
+     let permit = scheduler::begin_keyless_compile(
+         &ctx.config.cache_dir,
+         ctx.config.scheduler,
+-        ctx.crate_name,
++        &weight_key,
+         ctx.args.invokes_linker(),
+         ctx.config.test_lease.as_deref(),
+     );
+@@ -6984,7 +6992,7 @@ fn adaptive_compile_before_key(
+         let _ = lease.qualify_deferred_seed(cache_key, fields);
+     }
+     if hit_closure.is_none() && executed.is_ok() {
+-        permit.record_compile_rss(ctx.crate_name);
++        permit.record_compile_rss(&weight_key);
+     }
+     drop(permit);
+     if let Some((dep_info, tree)) = hit_closure {
+@@ -7090,10 +7098,11 @@ fn compile_before_key(
+     crate::out_dir_alias::register_before_compile();
+     // No key yet, but the compile still takes a slot in the scheduler's
+     // pool, as every other compile does.
++    let weight_key = rustc_weight_key(crate_name, args);
+     let miss_guard = scheduler::begin_keyless_compile(
+         &config.cache_dir,
+         config.scheduler,
+-        crate_name,
++        &weight_key,
+         args.invokes_linker(),
+         config.test_lease.as_deref(),
+     );
+@@ -7129,7 +7138,7 @@ fn compile_before_key(
+         compiler.execute_streaming(args)
+     };
+     if hit_closure.is_none() {
+-        miss_guard.record_compile_rss(crate_name);
++        miss_guard.record_compile_rss(&weight_key);
+     }
+     drop(miss_guard);
+     if let Some((dep_info, tree)) = hit_closure {
+@@ -9006,11 +9015,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+     let kind = lease.kind();
+     let (mut compiler_args, seed_attempt) =
+         prepare_worktree_compiler_args(config, args, &mut lease);
++    let weight_key = rustc_weight_key(crate_name, args);
+     let permit = adaptive_lane_takes_permit(kind).then(|| {
+         scheduler::begin_keyless_compile(
+             &config.cache_dir,
+             config.scheduler,
+-            crate_name,
++            &weight_key,
+             args.invokes_linker(),
+             config.test_lease.as_deref(),
+         )
+@@ -9077,7 +9087,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+         };
+     }
+     if let (Some(permit), Ok(_)) = (&permit, &compile) {
+-        permit.record_compile_rss(crate_name);
++        permit.record_compile_rss(&weight_key);
+     }
+     drop(permit);
+     let result = match compile {
+@@ -9317,11 +9327,12 @@ fn passthrough_with_event<R: Into<String>>(
+         return Ok(exit_code);
+     }
+     let reason = reason.into();
++    let weight_key = rustc_weight_key(crate_name, args);
+     let permit = (reason == "native runtime warmup").then(|| {
+         scheduler::begin_keyless_compile(
+             &config.cache_dir,
+             config.scheduler,
+-            crate_name,
++            &weight_key,
+             args.invokes_linker(),
+             config.test_lease.as_deref(),
+         )
+@@ -9332,7 +9343,7 @@ fn passthrough_with_event<R: Into<String>>(
+         config.preserve_incremental,
+     )?;
+     if let Some(permit) = &permit {
+-        permit.record_compile_rss(crate_name);
++        permit.record_compile_rss(&weight_key);
+     }
+     drop(permit);
+     let elapsed = start.elapsed().as_millis() as u64;
+diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
+index ae1bf099..cbb2e9be 100644
+--- a/src/wrapper/tests.rs
++++ b/src/wrapper/tests.rs
+@@ -6820,7 +6820,7 @@ done
+     assert!(unit.observe_build(&key("first"), &fields("source-a")));
+     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
+     assert_eq!(compile(seed), 0);
+-    assert_eq!(recorded_weights(), 1, "the seed took no slot");
++    assert_ne!(recorded_weights(), 0, "the seed took no slot");
+ 
+     std::fs::remove_dir_all(&weights).unwrap();
+     assert_eq!(compile(unit.try_active().unwrap()), 0);

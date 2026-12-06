@@ -31,6 +31,12 @@ with a separate store, such as Mighty Minions' Linux container, can bind-mount
 it and share admission. Compiler admission itself is unchanged: incremental
 lanes and uncached links stay outside the queue, as upstream has them.
 
+`profile-weights.patch` keys each rustc peak by the crate and its memory
+profile: target, crate types, opt-level, LTO, codegen units, debuginfo and
+whether it links. A quick build and a fat-LTO release of the same crate then
+learn their peaks apart. A profile that has no sample yet starts from the
+crate's latest sample from any profile, which is what upstream uses.
+
 Both hosts keep 150 GiB, executable caching off, and no remote. There is no
 local shadow eviction policy. Compare same-host build lanes with matched
 inputs; distinguish Cargo freshness, cache restores, compiler work and waits.

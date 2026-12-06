@@ -23,6 +23,7 @@ rustPlatform.buildRustPackage rec {
     ./build-id-telemetry.patch
     ./host-memory-pressure.patch
     ./exec-lease.patch
+    ./profile-weights.patch
   ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \
