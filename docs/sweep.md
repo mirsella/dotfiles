@@ -18,9 +18,11 @@ leave T3's worktree cleanup rules unset.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also
   keeps a worktree indefinitely.
 - `sweep clean 1h` (also `30m`, `2d`, `today`) asks before removing work
-  idle that long. Manual and timer runs share a lock. For explicit removal
-  outside sweep, use the normal Git worktree or filesystem command after
-  verifying the target and any unsaved changes.
+  idle that long. It takes the shared lock after confirmation, then rechecks
+  the confirmed workspaces and any new holds. The hourly run skips a busy lock
+  and tries again on its next scheduled run. For explicit removal outside sweep,
+  use the normal Git worktree or filesystem command after verifying the target
+  and any unsaved changes.
 
 ## Cleanup and recovery
 
@@ -45,22 +47,33 @@ leave T3's worktree cleanup rules unset.
   commands to restore symbolic refs and replay the full stash stack with its
   original messages. Run the archive extraction in an empty directory.
   `saved.json` tracks the 30-day retention. Move signed IPAs, APKs, and other
-  artifacts out of scratch or keep the workspace if needed.
+  artifacts out of scratch or keep the workspace if needed. Sweep stages and
+  verifies up to three Git recoveries at a time, then publishes them and
+  updates `saved.json` serially.
 - If a repository still owns an outside linked checkout, sweep keeps it and
   shows the checkout's path. The checkout must pass the cleanup checks for
   its own workspace first. The timer drops that exact registration when
   removing the checkout and rechecks the waiting workspace in the same run.
-  Manual cleanup removes only the workspaces in its confirmed list.
-- Sweep removes worktrees in parallel while holding their Git worktree
-  locks, and keeps any tree locked, moved, or changed since inspection.
+  Manual cleanup removes only the workspaces in its confirmed list. A missing
+  T3 checkout no longer blocks cleanup if the registration is unlocked, its
+   index matches its surviving branch with no saved conflict stages, and shared
+   refs cover its checkout history. Sweep saves the owning repository before
+   removing its registration.
+- Sweep checks candidates in parallel, then rechecks and removes workspaces
+  one at a time. It holds the Git worktree lock during removal and unlinks
+  subtrees in parallel. It keeps any tree locked, moved, or changed since
+  inspection.
   Use `sudo -n` for files owned by another user after a complete scan.
   Unreadable directories block cleanup. Delete a removed
   worktree's branch once the default branch contains it; otherwise forget
   the cleanup record after 60 days (`branches.json`).
 - Preserve anything sweep cannot verify. Too much unsaved data, a
   broken repository, or a nested worktree outside the workspace
-  warrants one notification until its state changes. A change to T3 data
-  shape fails with a notification. `$XDG_STATE_HOME/sweep/reported.json`
+  warrants one notification until its state changes. A generated SwiftPM
+  checkout with a missing object store can go only if an independent local
+  SwiftPM mirror verifies its pin and history, and its index and working
+  files match the pin. A change to T3 data shape fails with a notification.
+  `$XDG_STATE_HOME/sweep/reported.json`
   tracks notices. The transient `sweep-attention-*` unit keeps actions
   available: Copy puts the list and T3 links on the clipboard; Ask T3
   Code opens a thread in `~/dev/dotfiles` on that host with those links.

@@ -191,7 +191,7 @@ pub(crate) fn command(cwd: &Path) -> Command {
 
 // Recovery reads a Git directory directly, including submodule metadata
 // whose configured working directory no longer exists.
-fn repository_command(repo: &Path) -> Command {
+pub(crate) fn repository_command(repo: &Path) -> Command {
     let mut command = command(repo);
     command.args(["--git-dir=.", "--work-tree=."]);
     command
@@ -742,8 +742,14 @@ fn restore_shallow(
     Ok(())
 }
 
-/// Publish only recoveries that restore every ref without the source repository.
-fn save_repository(repo: &Path, directory: &Path, stem: &str) -> Result<(Refs, Place)> {
+struct PendingRepository {
+    directory: tempfile::TempDir,
+    artifact: PathBuf,
+    refs: Refs,
+}
+
+/// Prepare recoveries in private directories so verification can run in parallel.
+fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository> {
     let expected = verified_refs(repo)?;
     let pending = tempfile::tempdir_in(directory)?;
     let bundle = pending.path().join("saved.bundle");
@@ -769,36 +775,54 @@ fn save_repository(repo: &Path, directory: &Path, stem: &str) -> Result<(Refs, P
         verified_refs(&restored)? == expected,
         "restored repository has different refs, stash history, or shallow boundaries"
     );
-    let (artifact, extension) = if expected.shallow.is_some() {
+    let artifact = if expected.shallow.is_some() {
         let archive = pending.path().join("saved.tar");
         let mut tar = tar::Builder::new(fs::File::create(&archive)?);
         tar.follow_symlinks(false);
         tar.append_dir_all("restored.git", &restored)?;
         tar.finish()?;
-        (archive, "tar")
+        archive
     } else {
-        (bundle, "bundle")
+        bundle
     };
     ensure!(refs(repo)? == expected, "repository changed while saving");
-    let mut file = directory.join(format!("{stem}.{extension}"));
-    let mut number = 2;
-    while file.exists() {
-        file = directory.join(format!("{stem}-{number}.{extension}"));
-        number += 1;
-    }
     fs::File::open(&artifact)?.sync_all()?;
-    fs::hard_link(&artifact, &file)?;
-    fs::File::open(directory)?.sync_all()?;
-    let place = if expected.shallow.is_some() {
-        Place::ShallowArchive { file }
-    } else {
-        Place::Bundle {
-            file,
-            links: expected.links.clone(),
-            stash: expected.stash.clone(),
+    Ok(PendingRepository {
+        directory: pending,
+        artifact,
+        refs: expected,
+    })
+}
+
+impl PendingRepository {
+    /// Only the cleanup thread assigns names and publishes artifacts.
+    fn publish(self, stem: &str) -> Result<(Refs, Place)> {
+        let directory = self
+            .directory
+            .path()
+            .parent()
+            .context("recovery staging directory has no parent")?;
+        let shallow = self.refs.shallow.is_some();
+        let extension = if shallow { "tar" } else { "bundle" };
+        let mut file = directory.join(format!("{stem}.{extension}"));
+        let mut number = 2;
+        while file.exists() {
+            file = directory.join(format!("{stem}-{number}.{extension}"));
+            number += 1;
         }
-    };
-    Ok((expected, place))
+        fs::hard_link(&self.artifact, &file)?;
+        fs::File::open(directory)?.sync_all()?;
+        let place = if shallow {
+            Place::ShallowArchive { file }
+        } else {
+            Place::Bundle {
+                file,
+                links: self.refs.links.clone(),
+                stash: self.refs.stash.clone(),
+            }
+        };
+        Ok((self.refs, place))
+    }
 }
 
 /// Record each recovery before the workspace can be removed, and return the
@@ -813,66 +837,89 @@ pub(crate) fn apply(
     let mut saves = saves.to_vec();
     saves.sort();
     saves.dedup();
-    let mut saved_refs = BTreeMap::new();
+    let repositories: Vec<_> = saves
+        .iter()
+        .filter_map(|save| match save {
+            Save::Repository { repo } => Some(repo.as_path()),
+            Save::Wip { .. } => None,
+        })
+        .collect();
     for save in &saves {
-        match save {
-            Save::Wip {
-                checkout,
-                repo,
-                dirty,
-            } => {
-                let (branch, commit) = save_wip(
-                    workspace,
-                    checkout,
-                    *dirty,
-                    &store.note,
-                    discard_scratch && checkout == workspace,
-                )
-                .with_context(|| format!("save {}", checkout.display()))?;
-                println!("Saved {} as branch {branch}", checkout.display());
-                // A branch in a repository that goes too travels with it.
-                if !saves
-                    .iter()
-                    .any(|save| matches!(save, Save::Repository { repo: saved } if saved == repo))
-                {
-                    store.record(Saved {
-                        at,
-                        workspace: workspace.to_owned(),
-                        place: Place::Branch {
-                            repo: repo.clone(),
-                            branch,
-                            commit,
-                        },
-                    })?;
-                }
-            }
-            Save::Repository { repo } => {
-                fs::create_dir_all(store.bundles)?;
-                let checkout = if repo.file_name() == Some(OsStr::new(".git")) {
-                    repo.parent().context("Git directory has no checkout")?
-                } else {
-                    repo
-                };
-                let stem = label(workspace, checkout);
-                let (refs, place) = save_repository(repo, store.bundles, &stem)
-                    .with_context(|| format!("save Git repository {}", repo.display()))?;
-                let (format, file) = match &place {
-                    Place::Bundle { file, .. } => ("bundle", file),
-                    Place::ShallowArchive { file } => ("shallow recovery archive", file),
-                    Place::Branch { .. } => unreachable!(),
-                };
-                println!(
-                    "Saved {} as {format} {}",
-                    checkout.display(),
-                    file.display()
-                );
-                store.record(Saved {
-                    at,
-                    workspace: workspace.to_owned(),
-                    place,
-                })?;
-                saved_refs.insert(repo.clone(), refs);
-            }
+        let Save::Wip {
+            checkout,
+            repo,
+            dirty,
+        } = save
+        else {
+            continue;
+        };
+        println!("Saving WIP from {}", checkout.display());
+        let (branch, commit) = save_wip(
+            workspace,
+            checkout,
+            *dirty,
+            &store.note,
+            discard_scratch && checkout == workspace,
+        )
+        .with_context(|| format!("save {}", checkout.display()))?;
+        println!("Saved {} as branch {branch}", checkout.display());
+        // A branch in a repository that goes too travels with it.
+        if repositories.binary_search(&repo.as_path()).is_err() {
+            store.record(Saved {
+                at,
+                workspace: workspace.to_owned(),
+                place: Place::Branch {
+                    repo: repo.clone(),
+                    branch,
+                    commit,
+                },
+            })?;
+        }
+    }
+    let mut saved_refs = BTreeMap::new();
+    if repositories.is_empty() {
+        return Ok(saved_refs);
+    }
+    fs::create_dir_all(store.bundles)?;
+    // Bound the temporary disk usage and number of concurrent Git processes.
+    let jobs = std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(3));
+    for (batch, repos) in repositories.chunks(jobs).enumerate() {
+        let first = batch * jobs + 1;
+        println!(
+            "Saving Git repositories {first}–{} of {} in {}",
+            first + repos.len() - 1,
+            repositories.len(),
+            workspace.display()
+        );
+        let pending = crate::tree_scan::parallel(repos, |repo| {
+            prepare_repository(repo, store.bundles)
+                .with_context(|| format!("save Git repository {}", repo.display()))
+        });
+        for (&repo, recovery) in repos.iter().zip(pending) {
+            let checkout = if repo.file_name() == Some(OsStr::new(".git")) {
+                repo.parent().context("Git directory has no checkout")?
+            } else {
+                repo
+            };
+            let (refs, place) = recovery?
+                .publish(&label(workspace, checkout))
+                .with_context(|| format!("publish Git recovery for {}", checkout.display()))?;
+            let (format, file) = match &place {
+                Place::Bundle { file, .. } => ("bundle", file),
+                Place::ShallowArchive { file } => ("shallow recovery archive", file),
+                Place::Branch { .. } => unreachable!(),
+            };
+            println!(
+                "Saved {} as {format} {}",
+                checkout.display(),
+                file.display()
+            );
+            store.record(Saved {
+                at,
+                workspace: workspace.to_owned(),
+                place,
+            })?;
+            saved_refs.insert(repo.to_owned(), refs);
         }
     }
     Ok(saved_refs)
@@ -1100,6 +1147,10 @@ pub(crate) fn bundles(home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save_repository(repo: &Path, directory: &Path, stem: &str) -> Result<(Refs, Place)> {
+        prepare_repository(repo, directory)?.publish(stem)
+    }
 
     fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         run(Command::new("git")

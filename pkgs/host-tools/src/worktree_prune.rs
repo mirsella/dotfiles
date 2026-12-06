@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt, fs,
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     process::Command,
@@ -235,6 +236,8 @@ pub(crate) struct Nested {
     admin: PathBuf,
     common_identity: (u64, u64),
     save_changes: bool,
+    /// A clean SwiftPM checkout whose missing object store has a local replica.
+    swiftpm_cache: Option<PathBuf>,
     /// Remove the checkout registration separately when its repository survives.
     external_registration: bool,
 }
@@ -263,6 +266,10 @@ struct Repository {
 }
 
 impl Fingerprint {
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
     /// What removing it saves first, for the status listing.
     pub(crate) fn plan(&self) -> Option<String> {
         let branches = self
@@ -360,6 +367,23 @@ fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     util::command_output(salvage::command(cwd).args(args))
 }
 
+fn index_matches(git: &dyn Fn() -> Command, revision: &str) -> Result<bool> {
+    // A resolved conflict can leave private blobs in the index even when its
+    // staged tree matches HEAD. Ref recovery would not include those blobs.
+    Ok(git()
+        .args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--ignore-submodules=none",
+            revision,
+            "--",
+        ])
+        .status()?
+        .success()
+        && util::command_output(git().args(["ls-files", "--resolve-undo"]))?.is_empty())
+}
+
 /// The paths Git would lose: tracked changes and untracked files.
 fn changes(checkout: &Path) -> Result<Vec<PathBuf>> {
     let output = git_bytes(
@@ -454,13 +478,176 @@ fn registered_gitdir(admin: &Path) -> Result<PathBuf> {
     Ok(admin.join(OsStr::from_bytes(target)))
 }
 
-fn verify_worktree_list(common: &Path, listed: &[&Path]) -> Result<()> {
-    let registrations = common.join("worktrees");
-    match registrations.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        result => {
-            result?;
+pub(crate) const T3_WORKTREES: &str = ".t3/worktrees";
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StaleWorktree {
+    checkout: PathBuf,
+    admin: PathBuf,
+}
+
+impl StaleWorktree {
+    fn common(&self) -> Result<&Path> {
+        self.admin
+            .parent()
+            .and_then(Path::parent)
+            .context("missing Git directory")
+    }
+}
+
+/// A vanished T3 checkout no longer needs its local registration if the
+/// index and checkout-only history contain nothing the shared refs don't.
+fn safe_stale_worktree(
+    root: &Path,
+    common: &Path,
+    stale: &StaleWorktree,
+    removal_lock: bool,
+) -> Result<bool> {
+    let StaleWorktree { checkout, admin } = stale;
+    let Ok(relative) = checkout.strip_prefix(root) else {
+        return Ok(false);
+    };
+    let parts: Vec<_> = relative.components().collect();
+    // T3 discovers project/name. The checkout can also be inside its disposable
+    // .scratch directory, as when a task checks out a fork within its workspace.
+    let t3_checkout = parts.len() == 2
+        || matches!(parts.as_slice(), [_, _, Component::Normal(dir), _, ..] if *dir == ".scratch");
+    if !t3_checkout
+        || parts
+            .iter()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        || registered_gitdir(admin)? != checkout.join(".git")
+        || !admin.symlink_metadata()?.is_dir()
+        || !matches!(checkout.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(false);
+    }
+    // Check the remaining path without following a symlink or a mount into a
+    // different workspace store. Never infer absence on an offline disk.
+    let Some(ancestor) = checkout.ancestors().skip(1).find(|path| {
+        !matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    }) else {
+        return Ok(false);
+    };
+    if !ancestor.starts_with(root)
+        || ancestor.canonicalize()? != ancestor
+        || ancestor.metadata()?.dev() != common.metadata()?.dev()
+        || local_mounts()?
+            .iter()
+            .any(|mount| mount.starts_with(root) && checkout.starts_with(mount))
+    {
+        return Ok(false);
+    }
+    for entry in admin.read_dir()? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let known = match entry.file_name().to_str() {
+            Some("refs") => kind.is_dir() && entry.path().read_dir()?.next().is_none(),
+            Some("logs") => {
+                kind.is_dir()
+                    && entry.path().read_dir()?.all(|log| {
+                        log.is_ok_and(|log| {
+                            log.file_name() == "HEAD"
+                                && log.file_type().is_ok_and(|kind| kind.is_file())
+                        })
+                    })
+            }
+            Some("HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG" | "commondir" | "gitdir" | "index") => {
+                kind.is_file()
+            }
+            Some("locked") if removal_lock => {
+                kind.is_file() && fs::read_to_string(entry.path())? == REMOVING
+            }
+            _ => false, // Locks, in-progress Git operations and private refs.
+        };
+        if !known {
+            return Ok(false);
         }
+    }
+    let command = || {
+        let mut git = salvage::repository_command(common);
+        git.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_GRAFT_FILE", "")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        git
+    };
+    let head = fs::read_to_string(admin.join("HEAD"))?;
+    let Some(branch) = head.trim_end().strip_prefix("ref: refs/heads/") else {
+        return Ok(false);
+    };
+    let branch = format!("refs/heads/{branch}");
+    let index = admin.join("index");
+    if !index.is_file()
+        || fs::read_to_string(admin.join("commondir"))?.trim_end() != "../.."
+        || util::command_output(command().args(["rev-parse", "--show-ref-format"]))? != b"files\n"
+        || !command()
+            .args(["show-ref", "--verify", "--quiet", &branch])
+            .status()?
+            .success()
+        || !index_matches(
+            &|| {
+                let mut git = command();
+                git.env("GIT_INDEX_FILE", &index);
+                git
+            },
+            &branch,
+        )?
+    {
+        return Ok(false);
+    }
+    let mut commits = BTreeSet::new();
+    for (name, reflog) in [("logs/HEAD", true), ("ORIG_HEAD", false)] {
+        let records = match fs::read_to_string(admin.join(name)) {
+            Ok(records) => records,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for line in records.lines() {
+            let mut fields = line.split(' ');
+            for _ in 0..if reflog { 2 } else { 1 } {
+                let Some(commit) = fields.next() else {
+                    return Ok(false);
+                };
+                if !matches!(commit.len(), 40 | 64)
+                    || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Ok(false);
+                }
+                if commit.bytes().any(|byte| byte != b'0') {
+                    commits.insert(commit.to_owned());
+                }
+            }
+        }
+    }
+    for commits in commits.into_iter().collect::<Vec<_>>().chunks(256) {
+        if !util::command_output(
+            command()
+                .args(["rev-list", "--max-count=1"])
+                .args(commits)
+                .args(["--not", "--branches", "--tags", "--remotes"]),
+        )?
+        .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn verify_worktree_list(
+    common: &Path,
+    listed: &[&Path],
+    t3_root: Option<&Path>,
+) -> Result<BTreeSet<StaleWorktree>> {
+    let registrations = common.join("worktrees");
+    let mut stale = BTreeSet::new();
+    match registrations.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stale),
+        result => ensure!(
+            result?.is_dir(),
+            "invalid worktree directory {}",
+            registrations.display()
+        ),
     }
     for entry in fs::read_dir(registrations)? {
         let entry = entry?;
@@ -480,18 +667,37 @@ fn verify_worktree_list(common: &Path, listed: &[&Path]) -> Result<()> {
             entry.path().display(),
             checkout.display()
         );
+        let valid = if target.symlink_metadata().is_ok_and(|info| info.is_file()) {
+            admin_dir(checkout)?.canonicalize()? == entry.path().canonicalize()?
+        } else if let Some(root) = t3_root {
+            let registration = StaleWorktree {
+                checkout: checkout.to_owned(),
+                admin: entry.path(),
+            };
+            safe_stale_worktree(root, common, &registration, false)? && stale.insert(registration)
+        } else {
+            false
+        };
         ensure!(
-            target.symlink_metadata().is_ok_and(|info| info.is_file())
-                && admin_dir(checkout)?.canonicalize()? == entry.path().canonicalize()?,
+            valid,
             "worktree registration {} has no matching checkout at {}",
             entry.path().display(),
             checkout.display()
         );
     }
-    Ok(())
+    Ok(stale)
 }
 
-fn check_outside_worktrees(candidate: &Path, repo: &Path, separate_git_dir: bool) -> Result<()> {
+fn t3_worktree_root() -> Option<PathBuf> {
+    let home = fs::canonicalize(std::env::var_os("HOME")?).ok()?;
+    Some(home.join(T3_WORKTREES))
+}
+
+fn check_outside_worktrees(
+    candidate: &Path,
+    repo: &Path,
+    separate_git_dir: bool,
+) -> Result<BTreeSet<StaleWorktree>> {
     let mut command = salvage::command(if separate_git_dir { candidate } else { repo });
     if separate_git_dir {
         command
@@ -518,11 +724,18 @@ fn check_outside_worktrees(candidate: &Path, repo: &Path, separate_git_dir: bool
     } else {
         common_dir(repo).map_err(unreadable)?
     };
-    verify_worktree_list(&common, &listed).map_err(unreadable)?;
+    let stale = verify_worktree_list(&common, &listed, t3_worktree_root().as_deref())
+        .map_err(unreadable)?;
     if let Some(outside) = listed
         .into_iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_owned()))
-        .find(|path| !path.starts_with(candidate) && !(separate_git_dir && path == repo))
+        .find(|path| {
+            !path.starts_with(candidate)
+                && !(separate_git_dir && path == repo)
+                && !stale
+                    .iter()
+                    .any(|registration| &registration.checkout == path)
+        })
     {
         return Err(Kept {
             reason: format!(
@@ -535,7 +748,376 @@ fn check_outside_worktrees(candidate: &Path, repo: &Path, separate_git_dir: bool
         }
         .into());
     }
-    Ok(())
+    Ok(stale)
+}
+
+/// Compare raw bytes with Git blobs, without relying on cached index stats or
+/// Git attributes that can make different working files appear clean.
+fn matches_swiftpm_files(checkout: &Path, git: &dyn Fn() -> Command, head: &str) -> Result<bool> {
+    let tree = util::command_output(git().args(["ls-tree", "-r", "-z", "--full-tree", head]))?;
+    let mut files = Vec::new();
+    for record in tree
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let mut fields = record.splitn(2, |&byte| byte == b'\t');
+        let (Some(entry), Some(path)) = (fields.next(), fields.next()) else {
+            return Ok(false);
+        };
+        let Some(hash) = entry
+            .strip_prefix(b"100644 blob ")
+            .or_else(|| entry.strip_prefix(b"100755 blob "))
+        else {
+            return Ok(false);
+        };
+        let path = Path::new(OsStr::from_bytes(path));
+        let metadata = checkout.join(path).symlink_metadata()?;
+        if !metadata.is_file() || (metadata.mode() & 0o100 != 0) != entry.starts_with(b"100755 ") {
+            return Ok(false);
+        }
+        files.push((path, hash));
+    }
+    for chunk in files.chunks(128) {
+        let hashes = util::command_output(
+            git()
+                .args(["hash-object", "--no-filters", "--"])
+                .args(chunk.iter().map(|(path, _)| path)),
+        )?;
+        let hashes = hashes.strip_suffix(b"\n").unwrap_or(&hashes);
+        if !hashes
+            .split(|&byte| byte == b'\n')
+            .eq(chunk.iter().map(|(_, hash)| *hash))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A separate path on the same filesystem might be a bind mount of workspace
+/// data. Require a common mount in that case, and no mounts inside the mirror.
+fn independent_mirror_mounts(workspace: &Path, mirror: &Path) -> Result<bool> {
+    let mounts = local_mounts()?;
+    Ok(!mounts.iter().any(|mount| mount.starts_with(mirror))
+        && (workspace.metadata()?.dev() != mirror.metadata()?.dev()
+            || !mounts
+                .iter()
+                .any(|mount| workspace.starts_with(mount) != mirror.starts_with(mount))))
+}
+
+/// An external object store must not read data through an alternate or symlink.
+fn independent_objects(directory: &Path) -> Result<bool> {
+    if !directory.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
+    for entry in directory.read_dir()? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if !independent_objects(&entry.path())? {
+                return Ok(false);
+            }
+        } else if !kind.is_file()
+            || matches!(
+                entry.file_name().to_str(),
+                Some("alternates" | "http-alternates")
+            )
+            || entry.path().extension() == Some(OsStr::new("promisor"))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn swiftpm_clone_metadata(admin: &Path, mirror: &Path) -> Result<bool> {
+    let description = mirror.join("description");
+    if admin.join("description").try_exists()?
+        && (!description.symlink_metadata()?.is_file()
+            || fs::read(admin.join("description"))? != fs::read(description)?)
+    {
+        return Ok(false);
+    }
+    for directory in ["hooks", "info"] {
+        let entries = match admin.join(directory).read_dir() {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let generated = if directory == "hooks" {
+                Path::new(&name).extension() == Some(OsStr::new("sample"))
+            } else {
+                name == "exclude"
+            };
+            let template = mirror.join(directory).join(&name);
+            if !generated
+                || !entry.file_type()?.is_file()
+                || !template.symlink_metadata().is_ok_and(|info| info.is_file())
+                || fs::read(entry.path())? != fs::read(template)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn swiftpm_clone_config(checkout: &Path, origin: &Path, default_name: &str) -> Result<bool> {
+    let config = git_bytes(checkout, &["config", "--local", "--null", "--list"])?;
+    let mut keys = BTreeSet::new();
+    let mut has_origin = false;
+    let branch_remote = format!("branch.{default_name}.remote");
+    let branch_merge = format!("branch.{default_name}.merge");
+    let default_ref = format!("refs/heads/{default_name}");
+    for item in config
+        .split(|&byte| byte == 0)
+        .filter(|item| !item.is_empty())
+    {
+        let mut pair = item.splitn(2, |&byte| byte == b'\n');
+        let (Some(key), Some(value)) = (pair.next(), pair.next()) else {
+            return Ok(false);
+        };
+        let generated = match key {
+            b"core.repositoryformatversion" => matches!(value, b"0" | b"1"),
+            b"extensions.objectformat" => value == b"sha256",
+            b"core.bare" | b"core.fsmonitor" => value == b"false",
+            b"core.filemode" | b"core.logallrefupdates" | b"core.symlinks" | b"core.longpaths" => {
+                matches!(value, b"true" | b"false")
+            }
+            b"remote.origin.url" => {
+                has_origin = value == origin.as_os_str().as_bytes();
+                has_origin
+            }
+            b"remote.origin.fetch" => value == b"+refs/heads/*:refs/remotes/origin/*",
+            key if key == branch_remote.as_bytes() => value == b"origin",
+            key if key == branch_merge.as_bytes() => value == default_ref.as_bytes(),
+            _ => false,
+        };
+        if !generated || !keys.insert(key) {
+            return Ok(false);
+        }
+    }
+    Ok(has_origin)
+}
+
+fn swiftpm_clone_history(
+    mirror: &Path,
+    default_name: &str,
+    git: &dyn Fn() -> Command,
+    head: &str,
+) -> Result<bool> {
+    const REF_FORMAT: &str = "--format=%(refname)%09%(objectname)%09%(symref)";
+    let default = format!("refs/heads/{default_name}");
+    let origin_head = format!("refs/remotes/origin/{default_name}");
+    let mirror_refs = git_bytes(mirror, &["for-each-ref", REF_FORMAT])?;
+    let mirror_refs: BTreeMap<_, _> = std::str::from_utf8(&mirror_refs)?
+        .lines()
+        .map(|line| line.split_once('\t').context("invalid SwiftPM mirror ref"))
+        .collect::<Result<_>>()?;
+    let refs = util::command_output(git().args(["for-each-ref", REF_FORMAT]))?;
+    for line in std::str::from_utf8(&refs)?.lines() {
+        let (name, value) = line
+            .split_once('\t')
+            .context("invalid SwiftPM checkout ref")?;
+        let (source, target) = if name == "refs/remotes/origin/HEAD" {
+            (default.clone(), origin_head.as_str())
+        } else if let Some(branch) = name.strip_prefix("refs/remotes/origin/") {
+            (format!("refs/heads/{branch}"), "")
+        } else if name == default || name.starts_with("refs/tags/") {
+            (name.to_owned(), "")
+        } else {
+            return Ok(false);
+        };
+        let Some((tip, "")) = mirror_refs
+            .get(source.as_str())
+            .and_then(|r| r.split_once('\t'))
+        else {
+            return Ok(false);
+        };
+        if value.split_once('\t') != Some((tip, target)) {
+            return Ok(false);
+        }
+    }
+    let tips = mirror_refs
+        .values()
+        .filter_map(|value| value.split_once('\t').map(|(tip, _)| tip));
+    Ok(util::command_output(
+        git()
+            .args([
+                "rev-list",
+                "--max-count=1",
+                "--single-worktree",
+                "--all",
+                "--reflog",
+                head,
+                "--not",
+            ])
+            .args(tips),
+    )?
+    .is_empty())
+}
+
+/// Return the object store that proves this broken SwiftPM checkout has
+/// nothing to save. Keep other broken repositories for manual repair.
+fn reproducible_swiftpm(
+    workspace: &Path,
+    checkout: &Path,
+    cache: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(checkouts) = checkout.parent().filter(|path| path.ends_with("checkouts")) else {
+        return Ok(None);
+    };
+    let state = checkouts
+        .parent()
+        .context("missing SwiftPM build directory")?;
+    let admin = checkout.join(".git");
+    let objects = admin.join("objects");
+    let alternates = objects.join("info/alternates");
+    if !admin.symlink_metadata()?.is_dir() || !alternates.symlink_metadata()?.is_file() {
+        return Ok(None);
+    }
+    let alternate = fs::read(&alternates)?;
+    let alternate = alternate.strip_suffix(b"\n").unwrap_or(&alternate);
+    let alternate = Path::new(OsStr::from_bytes(alternate));
+    if !alternate.is_absolute()
+        || !alternate.starts_with(workspace)
+        || alternate
+            .components()
+            .any(|part| part == Component::ParentDir)
+        || alternate.file_name() != Some(OsStr::new("objects"))
+        || !matches!(alternate.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let Some(missing_mirror) = alternate.parent().filter(|repo| {
+        repo.parent()
+            .is_some_and(|parent| parent.ends_with("repositories"))
+    }) else {
+        return Ok(None);
+    };
+    // Nothing may be hidden by replacing GIT_OBJECT_DIRECTORY for inspection.
+    for (directory, allowed) in [
+        (&objects, &["info", "pack"][..]),
+        (&objects.join("info"), &["alternates"][..]),
+        (&objects.join("pack"), &[][..]),
+    ] {
+        if !directory.symlink_metadata()?.is_dir() {
+            return Ok(None);
+        }
+        for entry in directory.read_dir()? {
+            if !entry?
+                .file_name()
+                .to_str()
+                .is_some_and(|name| allowed.contains(&name))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    // A pin describes committed files, not a local override, ongoing Git
+    // operation or private worktree. Only an ordinary generated clone qualifies.
+    for entry in admin.read_dir()? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let known = match entry.file_name().to_str() {
+            Some("hooks" | "info" | "logs" | "objects" | "refs") => kind.is_dir(),
+            Some("HEAD" | "config" | "description" | "index" | "packed-refs") => kind.is_file(),
+            _ => false,
+        };
+        if !known {
+            return Ok(None);
+        }
+    }
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("workspace-state.json"))?)?;
+    let dependencies = state["object"]["dependencies"]
+        .as_array()
+        .context("missing SwiftPM dependencies")?;
+    let mut matching = dependencies.iter().filter(|dependency| {
+        dependency["subpath"].as_str().map(OsStr::new) == checkout.file_name()
+    });
+    let Some(dependency) = matching.next().filter(|_| matching.next().is_none()) else {
+        return Ok(None);
+    };
+    let head = fs::read_to_string(admin.join("HEAD"))?;
+    let head = head.trim_end();
+    let Some(url) = dependency["packageRef"]["location"].as_str() else {
+        return Ok(None);
+    };
+    if dependency["basedOn"] != serde_json::Value::Null
+        || dependency["packageRef"]["kind"] != "remoteSourceControl"
+        || dependency["state"]["name"] != "sourceControlCheckout"
+        || dependency["state"]["checkoutState"]["revision"].as_str() != Some(head)
+        || !matches!(head.len(), 40 | 64)
+        || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let mirror = cache
+        .join(
+            missing_mirror
+                .file_name()
+                .context("missing SwiftPM cache name")?,
+        )
+        .canonicalize()?;
+    let replica = mirror.join("objects");
+    if mirror.starts_with(workspace)
+        || workspace.starts_with(&mirror)
+        || !independent_mirror_mounts(workspace, &mirror)?
+        || !independent_objects(&replica)?
+        || admin_dir(&mirror)? != mirror
+        || common_dir(&mirror)? != mirror
+        || git(&mirror, &["rev-parse", "--is-bare-repository"])? != "true"
+        || git(
+            &mirror,
+            &["config", "--local", "--get", "remote.origin.url"],
+        )? != url
+        || !swiftpm_clone_metadata(&admin, &mirror)?
+    {
+        return Ok(None);
+    }
+    let default = salvage::git(&mirror, &["symbolic-ref", "HEAD"])?;
+    let Some(default_name) = default.strip_prefix("refs/heads/") else {
+        return Ok(None);
+    };
+    if !swiftpm_clone_config(checkout, missing_mirror, default_name)? {
+        return Ok(None);
+    }
+    let git = || {
+        let mut git = salvage::command(checkout);
+        git.env("GIT_OBJECT_DIRECTORY", &replica)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_GRAFT_FILE", "")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        git
+    };
+    if !util::command_output(git().args([
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored",
+        "--ignore-submodules=none",
+    ]))?
+    .is_empty()
+        || !index_matches(&git, head)?
+        || admin.join("logs/refs/stash").try_exists()?
+        || !swiftpm_clone_history(&mirror, default_name, &git, head)?
+    {
+        return Ok(None);
+    }
+    util::command_output(git().args(["fsck", "--full", "--no-dangling"]))?;
+    Ok(matches_swiftpm_files(checkout, &git, head)?.then_some(replica))
+}
+
+fn swiftpm_cache() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .map(|path| path.join("org.swift.swiftpm/repositories"))
 }
 
 /// Inspect a nested checkout and save Git history; working-file changes
@@ -571,7 +1153,23 @@ fn check_nested(
     if let Some((_, path)) = git_activity(checkout).filter(|(time, _)| *time >= cutoff) {
         return Err(keep(format!("{} changed recently", path.display())));
     }
-    let status = changes(checkout).map_err(unreadable)?;
+    let (status, swiftpm_cache) = match changes(checkout) {
+        Ok(status) => (status, None),
+        Err(error) => {
+            let Some(cache) = swiftpm_cache() else {
+                return Err(unreadable(error));
+            };
+            match reproducible_swiftpm(candidate, checkout, &cache) {
+                Ok(Some(replica)) => (Vec::new(), Some(replica)),
+                Ok(None) => return Err(unreadable(error)),
+                Err(proof) => {
+                    return Err(unreadable(
+                        error.context(format!("SwiftPM check failed: {proof:#}")),
+                    ));
+                }
+            }
+        }
+    };
     if let Some(path) = recently_changed(checkout, &status, cutoff) {
         return Err(keep(format!("{} changed recently", path.display())));
     }
@@ -580,15 +1178,18 @@ fn check_nested(
     let admin = admin_dir(checkout).map_err(unreadable)?;
     let in_admin = removed_admin.is_some_and(|path| common.starts_with(path));
     let local_repo = in_admin || common.starts_with(candidate);
-    if in_admin {
-        check_outside_worktrees(candidate, &common, true)?;
+    let stale = if in_admin {
+        check_outside_worktrees(candidate, &common, true)?
     } else if local_repo {
-        check_outside_worktrees(candidate, checkout, false)?;
-    }
+        check_outside_worktrees(candidate, checkout, false)?
+    } else {
+        BTreeSet::new()
+    };
     let nested = Nested {
         path: checkout.to_owned(),
         head: head.clone(),
         common: common.clone(),
+        swiftpm_cache,
         // A submodule or separate Git dir is not a linked worktree.
         external_registration: !local_repo && admin.join("commondir").try_exists()?,
         admin,
@@ -596,6 +1197,9 @@ fn check_nested(
         save_changes,
     };
     let mut saves = Vec::new();
+    if nested.swiftpm_cache.is_some() {
+        return Ok((nested, saves));
+    }
     if save_changes && !status.is_empty() {
         saves.extend(salvage::plan_dirty(checkout, &status, &common).map_err(passing)?);
     }
@@ -617,7 +1221,7 @@ fn check_nested(
         let unpushed = git(checkout, &unpushed).map_err(unreadable)?;
         let stash =
             git(checkout, &["for-each-ref", "--count=1", "refs/stash"]).map_err(unreadable)?;
-        if !saves.is_empty() || unpushed != "0" || !stash.is_empty() {
+        if !saves.is_empty() || unpushed != "0" || !stash.is_empty() || !stale.is_empty() {
             saves.push(Save::Repository { repo: common });
         }
     }
@@ -1062,6 +1666,41 @@ impl<'a> RemovalLock<'a> {
         Ok(lock)
     }
 
+    fn acquire_stale(stale: &'a StaleWorktree, root: &Path) -> Result<Self> {
+        let StaleWorktree { checkout, admin } = stale;
+        let common = stale.common()?;
+        ensure!(
+            admin.symlink_metadata()?.is_dir(),
+            "invalid stale worktree directory"
+        );
+        let mut marker = fs::File::create_new(admin.join("locked"))
+            .with_context(|| format!("lock stale worktree {}", checkout.display()))?;
+        let lock = Self { checkout, admin };
+        if let Err(error) = marker.write_all(REMOVING.as_bytes()) {
+            fs::remove_file(admin.join("locked"))
+                .with_context(|| format!("remove incomplete lock for {}", checkout.display()))?;
+            return Err(error.into());
+        }
+        ensure!(
+            safe_stale_worktree(root, common, stale, true)?
+                && fs::read_to_string(admin.join("locked"))? == REMOVING,
+            "{} changed while sweep locked its stale registration",
+            checkout.display()
+        );
+        Ok(lock)
+    }
+
+    fn verify_still_stale(&self) -> Result<()> {
+        ensure!(
+            matches!(self.checkout.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                && fs::read_to_string(self.admin.join("locked"))? == REMOVING
+                && registered_gitdir(self.admin)? == self.checkout.join(".git"),
+            "{} reappeared or its stale registration changed during cleanup",
+            self.checkout.display()
+        );
+        Ok(())
+    }
+
     fn forget(self) -> Result<()> {
         ensure!(
             !self.checkout.try_exists()?,
@@ -1085,10 +1724,11 @@ impl Drop for RemovalLock<'_> {
 
 fn remove_checked_tree(
     workspace: &Path,
-    removed_admin: Option<&Path>,
+    workspace_lock: Option<RemovalLock<'_>>,
     checked: &Fingerprint,
     saved_refs: BTreeMap<PathBuf, Refs>,
 ) -> Result<()> {
+    let removed_admin = workspace_lock.as_ref().map(|lock| lock.admin);
     let own_git = removed_admin.map(|_| workspace.join(".git"));
     let scan = tree_scan::scan(workspace, checked.device, own_git.as_deref(), None, false)?;
     if let Some(path) = scan.unreadable.first() {
@@ -1128,6 +1768,7 @@ fn remove_checked_tree(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut stale_worktrees = BTreeSet::new();
     for nested in &checked.nested {
         ensure!(
             common_dir(&nested.path)? == nested.common
@@ -1136,10 +1777,20 @@ fn remove_checked_tree(
             "{} changed while sweep saved it",
             nested.path.display()
         );
-        if removed_admin.is_some_and(|admin| nested.common.starts_with(admin)) {
-            check_outside_worktrees(workspace, &nested.common, true)?;
-        } else if nested.common.starts_with(workspace) {
-            check_outside_worktrees(workspace, &nested.path, false)?;
+        let in_admin = removed_admin.is_some_and(|admin| nested.common.starts_with(admin));
+        if in_admin || nested.common.starts_with(workspace) {
+            let repo = if in_admin {
+                &nested.common
+            } else {
+                &nested.path
+            };
+            let stale = check_outside_worktrees(workspace, repo, in_admin)?;
+            ensure!(
+                stale.is_empty() || saved_refs.contains_key(&nested.common),
+                "unsaved refs for stale worktree at {}",
+                nested.common.display()
+            );
+            stale_worktrees.extend(stale);
         }
     }
     for repo in &checked.repos {
@@ -1148,9 +1799,6 @@ fn remove_checked_tree(
             "{} was replaced",
             repo.repo.display()
         );
-        if repo.repo.starts_with(workspace) {
-            check_outside_worktrees(workspace, &repo.repo, false)?;
-        }
         if !saved_refs.contains_key(&repo.repo) {
             ensure!(
                 salvage::verified_refs(&repo.repo)?.is_empty(),
@@ -1158,12 +1806,55 @@ fn remove_checked_tree(
                 repo.repo.display()
             );
         }
+        let in_admin = removed_admin.is_some_and(|admin| repo.repo.starts_with(admin));
+        if in_admin || repo.repo.starts_with(workspace) {
+            let stale = check_outside_worktrees(workspace, &repo.repo, in_admin)?;
+            ensure!(
+                stale.is_empty() || saved_refs.contains_key(&repo.repo),
+                "unsaved refs for stale worktree at {}",
+                repo.repo.display()
+            );
+            stale_worktrees.extend(stale);
+        }
     }
-    for (repo, refs) in saved_refs {
+    for (repo, refs) in &saved_refs {
         ensure!(
-            salvage::verified_refs(&repo)? == refs,
+            salvage::verified_refs(repo)? == *refs,
             "{} changed after saving its refs",
             repo.display()
+        );
+    }
+    let root = t3_worktree_root();
+    let stale_locks = stale_worktrees
+        .iter()
+        .map(|stale| {
+            RemovalLock::acquire_stale(stale, root.as_deref().context("missing T3 worktree root")?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for common in stale_worktrees
+        .iter()
+        .map(StaleWorktree::common)
+        .collect::<Result<BTreeSet<_>>>()?
+    {
+        ensure!(
+            saved_refs.get(common) == Some(&salvage::refs(common)?),
+            "{} changed while sweep checked its stale worktrees",
+            common.display()
+        );
+    }
+    for nested in &checked.nested {
+        let Some(replica) = &nested.swiftpm_cache else {
+            continue;
+        };
+        let cache = swiftpm_cache().context("SwiftPM cache location has changed")?;
+        ensure!(
+            reproducible_swiftpm(workspace, &nested.path, &cache)?.as_ref() == Some(replica),
+            "{} is no longer reproducible from the local SwiftPM cache",
+            nested.path.display()
+        );
+        println!(
+            "Verified reproducible SwiftPM checkout {}",
+            nested.path.display()
         );
     }
     ensure!(
@@ -1172,8 +1863,21 @@ fn remove_checked_tree(
         workspace.display()
     );
     check_in_use(workspace)?;
+    for lock in &stale_locks {
+        lock.verify_still_stale()?;
+    }
+    for lock in &stale_locks {
+        println!(
+            "Dropping stale worktree registration for {}",
+            lock.checkout.display()
+        );
+    }
+    println!("Deleting {}", workspace.display());
     salvage::remove_tree(workspace)?;
     for lock in locks {
+        lock.forget()?;
+    }
+    if let Some(lock) = workspace_lock {
         lock.forget()?;
     }
     Ok(())
@@ -1209,8 +1913,7 @@ fn remove(
             worktree.display()
         );
     }
-    remove_checked_tree(worktree, Some(&admin), &checked, saved_refs)?;
-    lock.forget()?;
+    remove_checked_tree(worktree, Some(lock), &checked, saved_refs)?;
     Ok(watched)
 }
 
@@ -1463,7 +2166,10 @@ pub(crate) fn confirm<'a>(
         for (candidate, decision) in pending {
             let kind = candidate.kind;
             let decision = match decision {
-                Ok(Ok(checked)) if !dry_run => agree(checked, check(candidate, cutoff(kind))),
+                Ok(Ok(checked)) if !dry_run => {
+                    println!("Checking {}", candidate.path.display());
+                    agree(checked, check(candidate, cutoff(kind)))
+                }
                 other => other,
             };
             let decision = match decision {
@@ -1895,6 +2601,185 @@ mod tests {
                 &["worktree", "add", "--quiet", "--detach", path, "main"],
             ),
         }
+    }
+
+    #[test]
+    fn vanished_t3_checkout_with_local_history_or_staged_changes_still_blocks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_remote, checkout) = repository(&base)?;
+        let root = base.join(T3_WORKTREES);
+        let worktrees = root.join("main");
+        let missing = worktrees.join("vanished/.scratch/parts/bevy");
+        fs::create_dir_all(missing.parent().unwrap())?;
+        add_worktree(&checkout, &missing, Some("vanished"))?;
+        let admin = admin_dir(&missing)?;
+        let common = common_dir(&checkout)?;
+        fs::remove_dir_all(&missing)?;
+        let registration = StaleWorktree {
+            checkout: missing.clone(),
+            admin: admin.clone(),
+        };
+        assert_eq!(
+            verify_worktree_list(&common, &[&missing], Some(&root))?,
+            BTreeSet::from([StaleWorktree {
+                checkout: missing.clone(),
+                admin: admin.clone()
+            }])
+        );
+        assert!(verify_worktree_list(&common, &[&missing], Some(&root.join("wrong"))).is_err());
+        fs::write(admin.join("locked"), "manual lock")?;
+        assert!(RemovalLock::acquire_stale(&registration, &root).is_err());
+        assert_eq!(fs::read_to_string(admin.join("locked"))?, "manual lock");
+        fs::remove_file(admin.join("locked"))?;
+        let lock = RemovalLock::acquire_stale(&registration, &root)?;
+        assert!(verify_worktree_list(&common, &[&missing], Some(&root)).is_err());
+        lock.verify_still_stale()?;
+        fs::create_dir(&missing)?;
+        assert!(lock.verify_still_stale().is_err());
+        fs::remove_dir(&missing)?;
+        drop(lock);
+        assert!(!admin.join("locked").exists());
+        run_git(&checkout, &["worktree", "prune", "--expire", "now"])?;
+
+        let local = worktrees.join("local");
+        add_worktree(&checkout, &local, Some("local"))?;
+        run_git(&local, &["commit", "--allow-empty", "-m", "private"])?;
+        run_git(&local, &["reset", "--hard", "main"])?;
+        fs::remove_dir_all(&local)?;
+        assert!(verify_worktree_list(&common, &[&local], Some(&root)).is_err());
+        run_git(&checkout, &["worktree", "prune", "--expire", "now"])?;
+
+        let staged = worktrees.join("staged");
+        add_worktree(&checkout, &staged, Some("staged"))?;
+        fs::write(staged.join("new.txt"), "staged work")?;
+        run_git(&staged, &["add", "new.txt"])?;
+        fs::remove_dir_all(&staged)?;
+        assert!(verify_worktree_list(&common, &[&staged], Some(&root)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vanished_t3_checkout_with_conflict_recovery_blobs_still_blocks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_remote, checkout) = repository(&base)?;
+        let root = base.join(T3_WORKTREES);
+        let linked = root.join("main/conflict");
+        fs::create_dir_all(linked.parent().unwrap())?;
+        add_worktree(&checkout, &linked, Some("conflict"))?;
+
+        let file = linked.join("file");
+        fs::write(&file, "original")?;
+        run_git(&linked, &["add", "file"])?;
+        run_git(&linked, &["commit", "-m", "add file"])?;
+        let original = git(&linked, &["rev-parse", "HEAD:file"])?;
+        fs::write(&file, "conflict content")?;
+        let conflict = git(&linked, &["hash-object", "-w", "file"])?;
+        let stages = base.join("conflict-stages");
+        fs::write(
+            &stages,
+            format!(
+                "0 {}\tfile\n100644 {original} 2\tfile\n100644 {conflict} 3\tfile\n",
+                "0".repeat(original.len())
+            ),
+        )?;
+        util::command_output(
+            salvage::command(&linked)
+                .args(["update-index", "--index-info"])
+                .stdin(fs::File::open(stages)?),
+        )?;
+        fs::write(file, "original")?;
+        run_git(&linked, &["add", "file"])?;
+        run_git(&linked, &["diff-index", "--cached", "--quiet", "HEAD"])?;
+        assert!(!git_bytes(&linked, &["ls-files", "--resolve-undo"])?.is_empty());
+        fs::remove_dir_all(&linked)?;
+
+        let common = common_dir(&checkout)?;
+        assert!(verify_worktree_list(&common, &[&linked], Some(&root)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn swiftpm_pin_only_replaces_an_empty_object_store_with_matching_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (remote, checkout) = repository(&base)?;
+        fs::write(checkout.join("file.txt"), "from the mirror\n")?;
+        run_git(&checkout, &["add", "file.txt"])?;
+        run_git(&checkout, &["commit", "-m", "add file"])?;
+        run_git(&checkout, &["push", "origin", "main"])?;
+
+        let url = remote.to_str().context("test origin path")?;
+        let workspace = base.join("workspace");
+        let build = workspace.join(".build");
+        let checkouts = build.join("checkouts");
+        let repositories = build.join("repositories");
+        let cache = base.join("cache");
+        for directory in [&checkouts, &repositories, &cache] {
+            fs::create_dir_all(directory)?;
+        }
+        for directory in [&repositories, &cache] {
+            run_git(directory, &["clone", "--mirror", url, "dependency-id"])?;
+        }
+        let external = cache.join("dependency-id");
+        run_git(&external, &["repack", "-ad"])?;
+        let mirror = repositories.join("dependency-id");
+        run_git(
+            &checkouts,
+            &["clone", "--shared", mirror.to_str().unwrap(), "dependency"],
+        )?;
+        let dependency = checkouts.join("dependency");
+        run_git(&dependency, &["checkout", "--detach"])?;
+        run_git(&dependency, &["branch", "private"])?;
+        let head = git(&dependency, &["rev-parse", "HEAD"])?;
+        fs::write(
+            build.join("workspace-state.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "object": {"dependencies": [{
+                    "packageRef": {"kind": "remoteSourceControl", "location": url},
+                    "state": {"name": "sourceControlCheckout", "checkoutState": {"revision": head}},
+                    "subpath": "dependency"
+                }]}
+            }))?,
+        )?;
+        // Even when Git considers the tracked file clean, sweep must compare
+        // its bytes with the pinned tree before discarding the checkout.
+        run_git(
+            &dependency,
+            &["update-index", "--skip-worktree", "file.txt"],
+        )?;
+        fs::remove_dir_all(&mirror)?;
+        assert!(reproducible_swiftpm(&workspace, &dependency, &cache)?.is_none());
+        fs::remove_file(dependency.join(".git/refs/heads/private"))?;
+        assert_eq!(
+            reproducible_swiftpm(&workspace, &dependency, &cache)?,
+            Some(cache.join("dependency-id/objects"))
+        );
+
+        let hook = dependency.join(".git/hooks/pre-commit");
+        fs::write(&hook, "custom hook\n")?;
+        assert!(reproducible_swiftpm(&workspace, &dependency, &cache)?.is_none());
+        fs::remove_file(hook)?;
+
+        run_git(&dependency, &["config", "remote.backup.url", url])?;
+        assert!(reproducible_swiftpm(&workspace, &dependency, &cache)?.is_none());
+        run_git(
+            &dependency,
+            &["config", "--remove-section", "remote.backup"],
+        )?;
+
+        let pack = external.join("objects/pack");
+        let local_pack = workspace.join("pack");
+        fs::rename(&pack, &local_pack)?;
+        std::os::unix::fs::symlink(&local_pack, &pack)?;
+        assert!(reproducible_swiftpm(&workspace, &dependency, &cache)?.is_none());
+        fs::remove_file(&pack)?;
+        fs::rename(local_pack, pack)?;
+
+        fs::write(dependency.join("file.txt"), "hidden local edit\n")?;
+        assert!(reproducible_swiftpm(&workspace, &dependency, &cache)?.is_none());
+        Ok(())
     }
 
     #[test]

@@ -34,7 +34,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{BufRead, IsTerminal, Write},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -170,14 +169,17 @@ fn report(
 
 /// The hourly run: remove what is due, then notify about what needs attention.
 fn auto(home: &Path) -> Result<()> {
+    let dir = state_dir(home);
+    let Some(_lock) = try_lock(&dir)? else {
+        println!("Sweep skipped: another sweep command holds the lock.");
+        return Ok(());
+    };
     let mut blocked = Vec::new();
     let mut links = BTreeMap::new();
     let result = (|| -> Result<()> {
-        let dir = state_dir(home);
-        // A manual `sweep clean` and the hourly run never remove concurrently.
-        let _lock = lock(&dir)?;
         let keeps = Keeps::load(&dir)?;
         let policy = Policy::standard(SystemTime::now())?;
+        println!("Checking workspaces for cleanup…");
         let (sources, result) = cleanup(home, policy, &keeps, None, false, &mut blocked);
         links = sources.thread_links(&blocked);
         result
@@ -325,7 +327,11 @@ fn discover(home: &Path) -> (Vec<Candidate>, Vec<String>) {
         ),
         (
             "T3 worktrees",
-            worktree_prune::folder_candidates(Kind::T3Worktree, &t3.join("worktrees"), 2),
+            worktree_prune::folder_candidates(
+                Kind::T3Worktree,
+                &home.join(worktree_prune::T3_WORKTREES),
+                2,
+            ),
         ),
         (
             "OpenCode worktrees",
@@ -352,17 +358,30 @@ fn discover(home: &Path) -> (Vec<Candidate>, Vec<String>) {
 
 /// One cleanup at a time: the hourly run and a manual `sweep clean` must not race.
 pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
-    fs::create_dir_all(dir)?;
-    let file = fs::File::create(dir.join("lock"))?;
-    // SAFETY: flock only reads the descriptor, which `file` keeps open.
-    let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    ensure!(
-        status == 0,
-        "lock {}: {}",
-        dir.display(),
-        std::io::Error::last_os_error()
-    );
+    let file = lock_file(dir)?;
+    file.lock()
+        .with_context(|| format!("lock {}", dir.display()))?;
     Ok(file)
+}
+
+fn try_lock(dir: &Path) -> Result<Option<fs::File>> {
+    use std::fs::TryLockError;
+
+    let file = lock_file(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("lock {}", dir.display())),
+    }
+}
+
+fn lock_file(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    Ok(fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))?)
 }
 
 /// Check every candidate (only those in `only`, when given), recheck what
@@ -371,7 +390,7 @@ fn cleanup(
     home: &Path,
     policy: Policy,
     keeps: &Keeps,
-    only: Option<&BTreeSet<PathBuf>>,
+    only: Option<&BTreeMap<PathBuf, (u64, u64)>>,
     dry_run: bool,
     blocked: &mut Vec<Blocked>,
 ) -> (Sources, Result<()>) {
@@ -381,7 +400,7 @@ fn cleanup(
     if let Some(only) = only {
         sources
             .candidates
-            .retain(|candidate| only.contains(&candidate.path));
+            .retain(|candidate| only.contains_key(&candidate.path));
     }
     let cutoff = |kind| policy.cutoff(kind);
     let first = sources.first_pass(&cutoff, policy.orphan, &held);
@@ -397,7 +416,13 @@ fn cleanup(
         &candidates,
         first,
         &cutoff,
-        &|candidate, cutoff| sources.check(candidate, cutoff, policy.orphan),
+        &|candidate, cutoff| {
+            let checked = sources.check(candidate, cutoff, policy.orphan)?;
+            if only.is_some_and(|paths| paths[&candidate.path] != checked.identity()) {
+                return Err(worktree_prune::keep("replaced after preview"));
+            }
+            Ok(checked)
+        },
         dry_run,
         &mut reports,
         &|path| salvage::Store {
@@ -466,6 +491,7 @@ pub(crate) struct Row {
     kind: Kind,
     path: PathBuf,
     device: u64,
+    identity: Option<(u64, u64)>,
     when: When,
     size: Option<u64>,
     eligible_at: Option<SystemTime>,
@@ -1341,10 +1367,15 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result
         .candidates
         .iter()
         .zip(whens)
-        .map(|(candidate, (when, plan, orphan))| Row {
+        .zip(&first)
+        .map(|((candidate, (when, plan, orphan)), decision)| Row {
             kind: candidate.kind,
             path: candidate.path.clone(),
             device: candidate.device,
+            identity: decision
+                .as_ref()
+                .ok()
+                .and_then(|verdict| verdict.as_ref().ok().map(Fingerprint::identity)),
             when,
             size: None,
             eligible_at: None,
@@ -1421,7 +1452,7 @@ fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()>
         None => Policy::standard(now)?,
     };
     let dir = state_dir(home);
-    let _lock = lock(&dir)?;
+    println!("Checking workspaces for cleanup…");
     let keeps = Keeps::load(&dir)?;
     let rows = survey(home, policy, &keeps, now)?;
     let due: Vec<_> = sorted(&rows)
@@ -1447,7 +1478,24 @@ fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()>
         println!("Nothing removed.");
         return Ok(());
     }
-    let paths = due.iter().map(|row| row.path.clone()).collect();
+    let paths = due
+        .iter()
+        .map(|row| {
+            Ok((
+                row.path.clone(),
+                row.identity
+                    .context("removable workspace has no identity")?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let _lock = if let Some(lock) = try_lock(&dir)? {
+        lock
+    } else {
+        println!("Waiting for the current sweep command to finish…");
+        lock(&dir)?
+    };
+    let keeps = Keeps::load(&dir)?;
+    println!("Rechecking {} confirmed workspaces…", paths.len());
     // Remove exactly these, each rechecked under the same policy.
     let mut blocked = Vec::new();
     let (_, result) = cleanup(home, policy, &keeps, Some(&paths), false, &mut blocked);

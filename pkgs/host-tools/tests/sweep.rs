@@ -1,6 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::symlink,
     path::Path,
@@ -151,6 +152,26 @@ fn ownerless_scratch_waits_seven_days_and_reports_eligibility() -> Result<()> {
 }
 
 #[test]
+fn timer_exits_successfully_when_cleanup_holds_the_lock() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    fs::create_dir(&state)?;
+    let lock = fs::File::create(state.join("lock"))?;
+    lock.lock()?;
+    // Keep an implementation that blocks on the lock from hanging the suite.
+    let output = Command::new("timeout")
+        .args(["5s", env!("CARGO_BIN_EXE_host-tools"), "sweep", "auto"])
+        .env("HOME", temp.path())
+        .env("STATE_DIRECTORY", &state)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("another sweep command holds the lock")
+    );
+    Ok(())
+}
+
+#[test]
 fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
@@ -269,12 +290,11 @@ fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
 }
 
 #[test]
-fn shallow_recovery_ignores_the_calling_repository_object_directory() -> Result<()> {
+fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let upstream = home.join("upstream");
     let workspace = home.join("dev/scratch/job");
-    let source = workspace.join("shallow");
     fs::create_dir_all(&upstream)?;
     fs::create_dir_all(&workspace)?;
     let run = |command: &mut Command| -> Result<Vec<u8>> {
@@ -303,15 +323,33 @@ fn shallow_recovery_ignores_the_calling_repository_object_directory() -> Result<
             message,
         ]))?;
     }
-    run(Command::new("git")
-        .current_dir(&workspace)
-        .args(["clone", "--depth=1", "--revision=refs/heads/main"])
-        .arg(format!("file://{}", upstream.display()))
-        .arg(&source))?;
-    let head = run(Command::new("git")
-        .current_dir(&source)
-        .args(["rev-parse", "HEAD"]))?;
-    let shallow = fs::read(source.join(".git/shallow"))?;
+    let mut expected = BTreeMap::new();
+    for name in ["first", "second"] {
+        // Both clones use the same recovery filename stem.
+        let parent = workspace.join(name);
+        fs::create_dir(&parent)?;
+        let source = parent.join("shallow");
+        run(Command::new("git")
+            .current_dir(&parent)
+            .args(["clone", "--depth=1", "--revision=refs/heads/main"])
+            .arg(format!("file://{}", upstream.display()))
+            .arg(&source))?;
+        run(Command::new("git").current_dir(&source).args([
+            "-c",
+            "user.name=sweep",
+            "-c",
+            "user.email=sweep@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            name,
+        ]))?;
+        let head = run(Command::new("git")
+            .current_dir(&source)
+            .args(["rev-parse", "HEAD"]))?;
+        expected.insert(head, fs::read(source.join(".git/shallow"))?);
+    }
     age(
         &workspace,
         SystemTime::now() - Duration::from_secs(2 * 86_400),
@@ -322,33 +360,35 @@ fn shallow_recovery_ignores_the_calling_repository_object_directory() -> Result<
         .env("HOME", &home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("STATE_DIRECTORY", home.join("state"))
-        .env("GIT_OBJECT_DIRECTORY", source.join(".git/objects")))?;
+        .env(
+            "GIT_OBJECT_DIRECTORY",
+            workspace.join("first/shallow/.git/objects"),
+        ))?;
     assert!(!workspace.exists());
 
     let entries: Vec<Value> = serde_json::from_slice(&fs::read(home.join("state/saved.json"))?)?;
-    let [entry] = entries.as_slice() else {
-        anyhow::bail!("expected one saved repository, got {entries:?}");
-    };
-    assert_eq!(entry["place"]["kind"], "shallow_archive");
-    let archive = entry["place"]["file"]
-        .as_str()
-        .context("saved recovery archive path")?;
-    run(Command::new("tar").current_dir(&home).args([
-        "--extract",
-        "--keep-old-files",
-        "--file",
-        archive,
-    ]))?;
-    let restored = home.join("restored.git");
-    run(Command::new("git")
-        .current_dir(&restored)
-        .args(["fsck", "--full", "--no-dangling"]))?;
-    assert_eq!(
+    assert_eq!(entries.len(), expected.len());
+    for entry in &entries {
+        assert_eq!(entry["place"]["kind"], "shallow_archive");
+        let archive = entry["place"]["file"]
+            .as_str()
+            .context("saved recovery archive path")?;
+        let extraction = tempfile::tempdir_in(&home)?;
+        run(Command::new("tar").current_dir(extraction.path()).args([
+            "--extract",
+            "--keep-old-files",
+            "--file",
+            archive,
+        ]))?;
+        let restored = extraction.path().join("restored.git");
         run(Command::new("git")
             .current_dir(&restored)
-            .args(["rev-parse", "HEAD"]))?,
-        head
-    );
-    assert_eq!(fs::read(restored.join("shallow"))?, shallow);
+            .args(["fsck", "--full", "--no-dangling"]))?;
+        let head = run(Command::new("git")
+            .current_dir(&restored)
+            .args(["rev-parse", "HEAD"]))?;
+        let shallow = expected.remove(&head).context("unexpected recovery HEAD")?;
+        assert_eq!(fs::read(restored.join("shallow"))?, shallow);
+    }
     Ok(())
 }
