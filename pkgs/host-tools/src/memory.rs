@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::HashSet,
     ffi::{CString, OsStr},
     fs::{self, File},
     io::{self, Read},
@@ -28,7 +29,7 @@ const LONG_BUILD_FILE: &str = "long-build-score";
 fn desired_score(executable: &OsStr, current: i32) -> i32 {
     let name = executable.as_bytes();
     match name.strip_suffix(b" (deleted)").unwrap_or(name) {
-        b"opencode" | b"opencode.exe" | b"opencode2" | b"rio" | b"wezterm-gui" => INTERACTIVE_SCORE,
+        b"rio" | b"wezterm-gui" => INTERACTIVE_SCORE,
         _ if current == LONG_BUILD_SCORE => current,
         b"rustc" | b"cc1" | b"cc1plus" | b"clang" | b"clang++" | b"gcc" | b"g++" | b"ld"
         | b"ld.lld" | b"lld" | b"rust-lld" | b"wasm-ld" | b"wasm-opt" | b"wasm-bindgen" => {
@@ -51,7 +52,7 @@ fn apply_process(path: &Path, uid: u32) -> Result<()> {
     }
     let mut pinned =
         std::path::PathBuf::from(format!("/proc/self/fd/{}/exe", directory.as_raw_fd()));
-    let executable_path = fs::read_link(&pinned)?;
+    let executable_path = fs::read_link(&pinned).context("read executable")?;
     let executable = executable_path
         .file_name()
         .context("missing executable name")?;
@@ -62,7 +63,7 @@ fn apply_process(path: &Path, uid: u32) -> Result<()> {
         .context("invalid oom_score_adj")?;
     let desired = desired_score(executable, current);
     if desired != current {
-        fs::write(pinned, desired.to_string())?;
+        fs::write(pinned, desired.to_string()).context("write oom_score_adj")?;
         println!(
             "OOM priority: pid={} executable={} {current} -> {desired}",
             path.file_name().context("missing PID")?.display(),
@@ -72,26 +73,49 @@ fn apply_process(path: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn sweep(proc: &Path, uid: u32) -> Result<()> {
+/// `refused` holds the PIDs already logged as refusing access, so each is logged once.
+fn sweep(proc: &Path, uid: u32, refused: &mut HashSet<u32>) -> Result<()> {
+    let mut present = HashSet::new();
     for entry in fs::read_dir(proc)? {
         let entry = entry?;
-        if entry
+        let Some(pid) = entry
             .file_name()
             .to_str()
-            .is_none_or(|name| name.parse::<u32>().is_err())
-        {
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
             continue;
-        }
+        };
+        present.insert(pid);
         if let Err(error) = apply_process(&entry.path(), uid) {
-            // A process can exit at any point during enumeration or /proc reads.
-            if !error.downcast_ref::<io::Error>().is_some_and(|error| {
-                matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
-            }) {
-                return Err(error)
-                    .with_context(|| format!("set OOM priority for {}", entry.path().display()));
+            match error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+            {
+                // A process can exit at any point during enumeration or /proc reads.
+                Some(libc::ENOENT | libc::ESRCH) => {}
+                // Some processes deny even this root policy, such as a game under Easy
+                // Anti-Cheat. Leave that one process at its own score; exiting would stop
+                // the policy for every other process for as long as it runs.
+                Some(libc::EACCES | libc::EPERM) => {
+                    if refused.insert(pid) {
+                        // comm needs no ptrace access, unlike exe, so it names the process.
+                        let name =
+                            fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                        println!(
+                            "OOM priority: pid={pid} name={} refused access, score unchanged: {error:#}",
+                            name.trim()
+                        );
+                    }
+                }
+                _ => {
+                    return Err(error).with_context(|| {
+                        format!("set OOM priority for {}", entry.path().display())
+                    });
+                }
             }
         }
     }
+    refused.retain(|pid| present.contains(pid));
     Ok(())
 }
 
@@ -130,7 +154,7 @@ pub fn run(user: &str) -> Result<()> {
         "OOM policy must target a non-root workstation user"
     );
     println!(
-        "Protecting OpenCode/Rio/WezTerm for {user} (uid={uid}); interactive={INTERACTIVE_SCORE}, compilers=800, Cargo=500, long builds keep {LONG_BUILD_SCORE}; interval=250ms"
+        "Protecting Rio/WezTerm for {user} (uid={uid}); interactive={INTERACTIVE_SCORE}, compilers=800, Cargo=500, long builds keep {LONG_BUILD_SCORE}; interval=250ms"
     );
     match std::env::var_os("RUNTIME_DIRECTORY") {
         Some(directory) => fs::write(
@@ -141,8 +165,9 @@ pub fn run(user: &str) -> Result<()> {
         None => println!("No RUNTIME_DIRECTORY: long builds cannot find their score"),
     }
     let mut timer = ticker()?;
+    let mut refused = HashSet::new();
     loop {
-        sweep(Path::new("/proc"), uid)?;
+        sweep(Path::new("/proc"), uid, &mut refused)?;
         timer.read_exact(&mut [0_u8; 8])?;
     }
 }
@@ -167,25 +192,28 @@ mod tests {
     #[test]
     fn protection_does_not_follow_exec_into_builds_or_browsers() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let parent = process(root.path(), "11", "/usr/bin/opencode", 200)?;
+        let parent = process(root.path(), "11", "/usr/bin/rio", 200)?;
         let compiler = process(root.path(), "12", "/toolchain/bin/rustc", -900)?;
         let browser = process(root.path(), "13", "/usr/bin/helium", -900)?;
         let shell = process(root.path(), "14", "/usr/bin/nu", -900)?;
         let cargo = process(root.path(), "15", "/toolchain/bin/cargo", -900)?;
-        let rio = process(root.path(), "16", "/usr/bin/rio", 200)?;
-        let deleted = process(root.path(), "17", "/usr/bin/opencode (deleted)", 200)?;
-        sweep(root.path(), unsafe { libc::getuid() })?;
+        let wezterm = process(root.path(), "16", "/usr/bin/wezterm-gui", 200)?;
+        let deleted = process(root.path(), "17", "/usr/bin/rio (deleted)", 200)?;
+        // Agent servers get the default treatment, including any -900 an older policy left.
+        let agent = process(root.path(), "18", "/usr/bin/opencode", -900)?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut HashSet::new())?;
         assert_eq!(score(&parent)?, -900);
-        assert_eq!(score(&rio)?, -900);
+        assert_eq!(score(&wezterm)?, -900);
         assert_eq!(score(&deleted)?, -900);
         assert_eq!(score(&compiler)?, 800);
         assert_eq!(score(&cargo)?, 500);
         assert_eq!(score(&browser)?, 200);
         assert_eq!(score(&shell)?, 200);
+        assert_eq!(score(&agent)?, 200);
         // The same process can exec another binary without changing PID.
         fs::remove_file(parent.join("exe"))?;
         symlink("/usr/bin/bash", parent.join("exe"))?;
-        sweep(root.path(), unsafe { libc::getuid() })?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut HashSet::new())?;
         assert_eq!(score(&parent)?, 200);
         Ok(())
     }
@@ -201,10 +229,10 @@ mod tests {
         fs::remove_file(unusual.join("exe"))?;
         symlink(OsStr::from_bytes(b"/usr/bin/tool\xff"), unusual.join("exe"))?;
         let uid = unsafe { libc::getuid() };
-        sweep(root.path(), uid + 1)?;
+        sweep(root.path(), uid + 1, &mut HashSet::new())?;
         assert_eq!(score(&terminal)?, 200);
         assert_eq!(score(&unusual)?, -900);
-        sweep(root.path(), uid)?;
+        sweep(root.path(), uid, &mut HashSet::new())?;
         assert_eq!(score(&unrelated)?, 300);
         assert_eq!(score(&reserved)?, -750);
         assert_eq!(score(&urgent)?, 1000);
@@ -225,7 +253,7 @@ mod tests {
         let check = process(root.path(), "45", "/toolchain/bin/rustc", 200)?;
         // A protected terminal started from a long build is still interactive.
         let terminal = process(root.path(), "46", "/usr/bin/rio", LONG_BUILD_SCORE)?;
-        sweep(root.path(), unsafe { libc::getuid() })?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut HashSet::new())?;
         for process in &release {
             assert_eq!(score(process)?, LONG_BUILD_SCORE);
         }
@@ -235,22 +263,45 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_refuses_access_does_not_stop_the_policy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let guarded = process(root.path(), "51", "/games/protected", -900)?;
+        let compiler = process(root.path(), "52", "/toolchain/bin/rustc", 0)?;
+        let mut permissions = fs::metadata(guarded.join("oom_score_adj"))?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(guarded.join("oom_score_adj"), permissions)?;
+        if fs::write(guarded.join("oom_score_adj"), "-900").is_ok() {
+            // Root ignores the file mode, so it cannot model a refused write.
+            return Ok(());
+        }
+        let mut refused = HashSet::new();
+        sweep(root.path(), unsafe { libc::getuid() }, &mut refused)?;
+        assert_eq!(score(&guarded)?, -900);
+        assert_eq!(score(&compiler)?, 800);
+        assert_eq!(refused, HashSet::from([51]));
+        fs::remove_dir_all(&compiler)?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut refused)?;
+        assert_eq!(refused, HashSet::from([51]));
+        let mut permissions = fs::metadata(guarded.join("oom_score_adj"))?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(guarded.join("oom_score_adj"), permissions)?;
+        fs::remove_dir_all(&guarded)?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut refused)?;
+        assert!(refused.is_empty(), "exited PIDs are forgotten");
+        Ok(())
+    }
+
+    #[test]
     fn exited_processes_are_benign_but_invalid_state_is_an_error() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("31"))?;
-        sweep(root.path(), unsafe { libc::getuid() })?;
+        sweep(root.path(), unsafe { libc::getuid() }, &mut HashSet::new())?;
         let invalid = process(root.path(), "32", "/usr/bin/rio", 200)?;
         fs::write(invalid.join("oom_score_adj"), "invalid")?;
-        assert!(sweep(root.path(), unsafe { libc::getuid() }).is_err());
-        assert_eq!(desired_score(OsStr::new("opencode-helper"), 200), 200);
-        assert_eq!(
-            desired_score(OsStr::new("opencode.exe"), 200),
-            INTERACTIVE_SCORE
-        );
-        assert_eq!(
-            desired_score(OsStr::new("opencode2"), 200),
-            INTERACTIVE_SCORE
-        );
+        assert!(sweep(root.path(), unsafe { libc::getuid() }, &mut HashSet::new()).is_err());
+        assert_eq!(desired_score(OsStr::new("rio-helper"), 200), 200);
+        assert_eq!(desired_score(OsStr::new("opencode"), 200), 200);
         Ok(())
     }
 }

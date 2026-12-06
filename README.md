@@ -773,8 +773,9 @@ laptop does for the FP3.
 
 `workstation-oom-protect.service` runs the root-owned `host-tools oom-protect`
 process policy on the desktops. Every 250 ms it sets `oom_score_adj=-900` for
-mirsella's OpenCode, Rio and WezTerm executables. They remain eligible for kernel
-OOM killing, but are strongly deprioritized. Compilers and WASM build tools get
+mirsella's Rio and WezTerm executables. They remain eligible for kernel
+OOM killing, but are strongly deprioritized. Agent servers such as OpenCode and
+T3 keep the default score. Compilers and WASM build tools get
 `+800`; Cargo gets `+500`. The kernel considers memory usage along with these
 adjustments, so they express a preference rather than a strict kill order.
 While it runs, the policy publishes `300` in `/run/oom-protect/long-build-score`.
@@ -784,15 +785,18 @@ session's short check is killed before a release's link step. Without the file
 such a build changes nothing, so it behaves the same on hosts without the policy.
 The policy uses executable names, so changing a thread's name does not change
 its priority. Newly started processes receive the policy on the next scan.
+A process that refuses the change, such as an anti-cheat game, keeps its score
+and is logged once; the policy carries on with the others. The service never
+hits a start limit: failed restarts back off to five minutes and keep trying.
 
 Linux inherits OOM scores across fork and exec. The policy resets inherited
 `-900` scores to `+200` when a child runs another executable, so browsers,
 shells and build scripts do not retain their parent's protection. This reserves
 `-900` for the listed interactive executables within this user's processes.
 Home Manager sets
-`OOMPolicy=continue` and `ManagedOOMPreference=avoid` on OpenCode's service and
-the Rio/WezTerm application templates. An OOM-killed child must not stop the
-whole service; oomd prefers other cgroups if monitoring is enabled.
+`OOMPolicy=continue` and `ManagedOOMPreference=avoid` on the Rio/WezTerm
+application templates. An OOM-killed child must not stop the whole terminal;
+oomd prefers other cgroups if monitoring is enabled.
 
 On Arch, the maintenance installer installs the policy. To install just this
 service after building `host-tools`, without running storage maintenance:

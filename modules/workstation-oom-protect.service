@@ -1,12 +1,16 @@
 [Unit]
 Description=Protect interactive processes and prefer compiler OOM victims
 Before=graphical.target
+# Never stay off after repeated failures; RestartSteps backs off to five minutes instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/usr/local/libexec/host-tools oom-protect --user mirsella
 Restart=on-failure
 RestartSec=1s
+RestartSteps=8
+RestartMaxDelaySec=5min
 OOMScoreAdjust=-900
 RuntimeDirectory=oom-protect
 CapabilityBoundingSet=CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_OVERRIDE
