@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking that the EFI partition is mounted read-write at /boot...
+When = PreTransaction
+Exec = /usr/bin/findmnt --uniq --mountpoint /boot --source UUID=3613-BAFF --types vfat --options rw,noro --filter 'FSROOT == "/"' --noheadings --output SOURCE,TARGET
+AbortOnFail

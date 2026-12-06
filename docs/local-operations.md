@@ -61,26 +61,82 @@
 
 ### Main's Fortnite boot on Arch
 
-The firmware entry `Arch Linux (CachyOS EAC)` (`0000`) starts the
-CachyOS-signed loader at `/boot/EFI/cachyos-eac/systemd-bootx64.efi`.
-Run `sudo eac-status` to check the boot files, then select both the loader
-and the kernel for a one-time boot:
+Main boots the CachyOS-signed loader by default. Firmware entry `0000`
+(`Arch Linux (CachyOS EAC)`) starts
+`/boot/EFI/cachyos-eac/systemd-bootx64.efi`, and systemd-boot defaults to
+`cachyos-eac.conf`. For the regular kernel, select `Arch Linux (linux-cachyos)`
+in the systemd-boot menu. If the signed loader itself fails, firmware entry
+`0007` (labeled `Windows Boot Manager`) starts the regular loader; select
+the regular kernel there as well.
+
+Keep both `iommu.passthrough=0` and `intel_iommu=on` in `cachyos-eac.conf`.
+Fortnite's launch check asks for both even on `main`'s AMD CPU; Linux's
+AMD IOMMU driver does not use the Intel option.
+
+Run `sudo eac-status` after restarting to check the running boot. Look for
+`All checks passed` for a warning-free result.
+
+Pacman's packaged hooks rebuild initramfs images and update the normal
+systemd-boot loader. `sbctl` signs the normal boot files, and the post hook
+from `cachyos-eac-signing-key` preserves the EAC kernel signature. Install
+main's [EFI mount check](../arch/main-boot/05-require-boot-esp.hook) to stop
+package transactions before they can write boot files to the wrong place:
 
 ```sh
-sudo bootctl set-oneshot cachyos-eac.conf && sudo efibootmgr --bootnext 0000
+sudo install -Dm644 arch/main-boot/05-require-boot-esp.hook /etc/pacman.d/hooks/05-require-boot-esp.hook
 ```
 
-Run `sudo eac-status` again after restarting. Look for `All checks passed`
-to confirm the running boot meets EAC requirements. The normal Arch boot
-remains the default.
+The check requires the root of the EFI partition (`UUID=3613-BAFF`) mounted
+read-write at `/boot`. Mount it before retrying a blocked transaction. If the
+partition is reformatted or replaced, update the UUID in the hook and
+`/etc/fstab`.
 
-Arch updates do not refresh this loader or `linux-cachyos-eac`. Use verified
-packages from CachyOS to update the EAC kernel and replace the EFI binary at
-its separate path. Keep both files out of `sbctl`'s signing list, and keep
-`cachyos-eac-signing-key` installed so its mkinitcpio hook prevents `sbctl`
-from adding a second signature to the EAC kernel. Do not install
-`systemd-boot-cachyos-signed` on this Arch host: `bootctl update` would copy
-its signed binary over the normal and fallback loaders.
+Use `paru -Syu` for system updates. Paru's `Pacman` setting runs
+[`pacman-eac`](../pkgs/host-tools/src/bin/pacman-eac.rs), which starts
+`arch-eac-repo.service` before pacman syncs its repositories. The service uses
+a separate pacman configuration to fetch the official kernel, verifies the
+CachyOS signature, and indexes the original package with `repo-add` in
+`/var/lib/cachyos-eac`. A failed refresh stops the upgrade; see
+`journalctl -u arch-eac-repo.service` for details. Plain `pacman -Syu` uses
+the last published EAC package.
+
+To set up the repository on `main`, install `pacman-contrib` for `paccache`
+and make sure `cachyos-eac-signing-key` is installed before upgrading the
+kernel. From the dotfiles checkout:
+
+```sh
+store=$(nix build .#host-tools --no-link --print-out-paths --no-update-lock-file)
+sudo ln -sfn "$store" /nix/var/nix/gcroots/arch-eac-repo
+gpg --dearmor < arch/main-boot/cachyos-release-key.asc |
+  sudo tee /etc/pacman.d/cachyos-eac.gpg >/dev/null
+sudo pacman-key --add /etc/pacman.d/cachyos-eac.gpg
+sudo pacman-key --lsign-key 882DCFE48E2051D48E2562ABF3B607488DB35A47
+sudo install -m644 arch/main-boot/cachyos-eac{,-upstream}.conf /etc/pacman.d/
+sudo install -m644 arch/main-boot/arch-eac-repo.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start arch-eac-repo.service
+```
+
+Add `Include = /etc/pacman.d/cachyos-eac.conf` once at the end of
+`/etc/pacman.conf` after setup succeeds. Set `Pacman` in the active
+`paru.conf` (`/etc/paru.conf` by default). Leave `LocalRepo` unset or list
+only your AUR build repositories there; paru should not publish packages
+to `cachyos-eac`. Reuse the `[bin]` section if it already exists:
+
+```ini
+[bin]
+Pacman = /nix/var/nix/gcroots/arch-eac-repo/bin/pacman-eac
+```
+
+Then run `paru -Syu`.
+
+The separate signed loader still needs manual updates. Replace the EFI
+binary at its separate path using a verified CachyOS package. Keep both the
+EAC loader and kernel out of `sbctl`'s signing list. Keep
+`cachyos-eac-signing-key` installed so its mkinitcpio hook preserves the EAC
+kernel signature. Do not install `systemd-boot-cachyos-signed` on this Arch
+host: `bootctl update` would copy its signed binary over the normal and
+fallback loaders.
 
 ## Nextcloud
 

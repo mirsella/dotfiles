@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh the local repository for the signed CachyOS EAC kernel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/nix/var/nix/gcroots/arch-eac-repo/bin/host-tools arch-eac-repo /etc/pacman.d/cachyos-eac-upstream.conf /etc/pacman.d/cachyos-eac.gpg /var/lib/cachyos-eac
+ExecStartPost=/usr/bin/paccache --remove --cachedir /var/lib/cachyos-eac --keep 3 --min-mtime "7 days ago" linux-cachyos-eac
+StateDirectory=cachyos-eac
+TimeoutStartSec=10min
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/boot /var/lib/pacman

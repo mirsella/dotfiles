@@ -1,5 +1,6 @@
 mod adb;
 mod agent_tools;
+mod arch_eac_repo;
 mod attention;
 mod backup;
 mod boot_keys;
@@ -127,6 +128,12 @@ enum Commands {
         path_prefix: Option<std::ffi::OsString>,
     },
     AgentToolsT3Opencode,
+    /// Refresh the local repository for the official signed CachyOS EAC kernel.
+    ArchEacRepo {
+        config: PathBuf,
+        keyring: PathBuf,
+        repository: PathBuf,
+    },
     ArchUki {
         config: PathBuf,
     },
@@ -313,6 +320,11 @@ fn run() -> Result<()> {
             agent_tools::environment(&file, path_prefix.as_deref())
         }
         Commands::AgentToolsT3Opencode => agent_tools::t3_opencode(),
+        Commands::ArchEacRepo {
+            config,
+            keyring,
+            repository,
+        } => arch_eac_repo::run(&config, &keyring, &repository),
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
         Commands::PredatorUpgradeReady { user } => predator_upgrade::wait_until_idle(&user),
