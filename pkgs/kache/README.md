@@ -35,7 +35,13 @@ lanes and uncached links stay outside the queue, as upstream has them.
 profile: target, crate types, opt-level, LTO, codegen units, debuginfo and
 whether it links. A quick build and a fat-LTO release of the same crate then
 learn their peaks apart. A profile that has no sample yet starts from the
-crate's latest sample from any profile, which is what upstream uses.
+largest peak the crate has recorded in any profile, kept from its last sample
+before this patch and raised by every later one. A new target or a changed
+release profile of a crate already measured in a fat-LTO build then starts
+from that heavy peak instead of whatever ran last. It can't protect a host's
+first heavy build of a crate measured only in quick builds. Dev builds of
+workspace crates are incremental and take no permit, so the cautious start
+costs them nothing.
 
 Both hosts keep 150 GiB, executable caching off, and no remote. There is no
 local shadow eviction policy. Compare same-host build lanes with matched

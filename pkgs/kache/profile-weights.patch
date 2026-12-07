@@ -74,7 +74,7 @@ index 1ff6a656..71514742 100644
      fn test_parse_codegen_opt_lookup() {
          let args: Vec<String> = vec![
 diff --git a/src/scheduler.rs b/src/scheduler.rs
-index 23e0b37f..f8fdfe2a 100644
+index 23e0b37f..2573841b 100644
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
 @@ -468,18 +468,19 @@ impl MissGuard {
@@ -195,7 +195,7 @@ index 23e0b37f..f8fdfe2a 100644
              Some(rss) => weight_from_rss(rss, self.pool_size),
              None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
              None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
-@@ -1879,20 +1881,45 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
+@@ -1879,20 +1881,49 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
      kib.checked_mul(1024)
  }
  
@@ -207,8 +207,9 @@ index 23e0b37f..f8fdfe2a 100644
 +
 +/// The weight key for `unit` compiled with `profile`, so a peak learned in one
 +/// build profile (a fat-LTO release) doesn't size another (a quick build) of
-+/// the same crate. A profile with no sample yet uses the unit's latest sample
-+/// from any profile.
++/// the same crate. A profile with no sample yet uses the largest peak the
++/// unit has recorded in any profile, so a new or changed profile of a crate
++/// already measured in a heavy build starts from that heavy peak.
 +pub fn weight_key(unit: &str, profile: &str) -> String {
 +    format!("{unit}{PROFILE_SEPARATOR}{profile}")
 +}
@@ -220,26 +221,28 @@ index 23e0b37f..f8fdfe2a 100644
  
 -fn read_weight(weights_dir: &Path, crate_name: &str) -> Option<u64> {
 -    let text = fs::read_to_string(weight_path(weights_dir, crate_name)).ok()?;
--    text.trim().parse().ok()
++fn read_sample(weights_dir: &Path, key: &str) -> Option<u64> {
++    let text = fs::read_to_string(weight_path(weights_dir, key)).ok()?;
+     text.trim().parse().ok()
+ }
+ 
+-fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool> {
 +fn read_weight(weights_dir: &Path, key: &str) -> Option<u64> {
-+    let read = |key: &str| -> Option<u64> {
-+        let text = fs::read_to_string(weight_path(weights_dir, key)).ok()?;
-+        text.trim().parse().ok()
-+    };
-+    read(key).or_else(|| {
++    read_sample(weights_dir, key).or_else(|| {
 +        let (unit, _) = key.split_once(PROFILE_SEPARATOR)?;
-+        read(unit)
++        read_sample(weights_dir, unit)
 +    })
 +}
 +
 +fn write_weight(weights_dir: &Path, key: &str, rss: u64) -> Result<bool> {
-+    if let Some((unit, _)) = key.split_once(PROFILE_SEPARATOR) {
++    if let Some((unit, _)) = key.split_once(PROFILE_SEPARATOR)
++        && read_sample(weights_dir, unit).is_none_or(|peak| rss > peak)
++    {
 +        write_sample(weights_dir, unit, rss)?;
 +    }
 +    write_sample(weights_dir, key, rss)
- }
- 
--fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool> {
++}
++
 +fn write_sample(weights_dir: &Path, key: &str, rss: u64) -> Result<bool> {
      let _trace = crate::phase_trace::phase("scheduler_weight");
      fs::create_dir_all(weights_dir)?;
@@ -248,27 +251,30 @@ index 23e0b37f..f8fdfe2a 100644
      // A weight is a scheduling hint that the next compile of this crate
      // rewrites, so it needs the atomic rename and nothing more. Flushing it
      // (the file, then its directory) cost two fsyncs per compile, on a path
-@@ -3567,6 +3594,25 @@ mod tests {
+@@ -3567,6 +3598,28 @@ mod tests {
          assert_eq!(scheduler.weight_for("other", false), 1);
      }
  
 +    #[test]
-+    fn profiles_learn_apart_and_start_from_the_latest_sample() {
++    fn profiles_learn_apart_and_start_from_the_largest_peak() {
 +        const MIB: u64 = 1024 * 1024;
 +        let dir = temp_cache();
 +        let scheduler = test_scheduler(dir.path(), 8);
++        let weights = scheduler.weights_dir();
 +        let quick = weight_key("game", "quick");
 +        let full = weight_key("game", "full");
++        let check = weight_key("game", "check");
 +        assert_eq!(scheduler.weight_for(&full, true), 2);
 +
-+        write_weight(&scheduler.weights_dir(), &quick, 512 * MIB * 3).unwrap();
++        write_weight(&weights, &quick, 512 * MIB * 3).unwrap();
 +        assert_eq!(scheduler.weight_for(&quick, true), 3);
 +        assert_eq!(scheduler.weight_for(&full, true), 3);
 +
-+        write_weight(&scheduler.weights_dir(), &full, 512 * MIB * 7).unwrap();
++        write_weight(&weights, &full, 512 * MIB * 7).unwrap();
++        write_weight(&weights, &quick, 512 * MIB * 2).unwrap();
 +        assert_eq!(scheduler.weight_for(&full, true), 7);
-+        assert_eq!(scheduler.weight_for(&quick, true), 3);
-+        assert_eq!(scheduler.weight_for("game", true), 7);
++        assert_eq!(scheduler.weight_for(&quick, true), 2);
++        assert_eq!(scheduler.weight_for(&check, true), 7);
 +    }
 +
      #[test]
