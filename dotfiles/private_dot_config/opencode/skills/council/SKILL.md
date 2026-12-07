@@ -10,22 +10,20 @@ relevant checks. Give council the updated implementation; do not defer known
 fixes until reviews return. If the user wants to discard the implementation
 and explore new ideas, skip fixes to code being replaced.
 
-Bring in two delegates to help with the user's request, usually for review
-or feedback. Use one strong model from each of two different providers, at
-high reasoning effort. If the user's instructions name council members, use
-those. Otherwise use Claude Opus from Claude and GPT Sol from OpenAI.
-
-In T3 Code, use `orchestrator_capabilities` to resolve the models, then
-`delegate_task` to start one delegate per model in parallel. Elsewhere, use
-the harness's subagent tools. If you cannot reach two providers, or a named
-member is unavailable, report it instead of substituting.
+Bring in a delegate to help with the user's request, usually for review or
+feedback. By default, council is one native subagent on your own model at high
+reasoning effort. If the user's instructions name council members, use those
+instead: in T3 Code, resolve them with `orchestrator_capabilities` and start
+one `delegate_task` per member in parallel; elsewhere, start one subagent per
+member on that model, in parallel. If a named member is unavailable,
+report it instead of substituting.
 
 Give each delegate the request and relevant context. For review or feedback,
 keep their work read-only. Collect their responses and summarize the useful
 findings, disagreements, and recommended next steps.
 
 Do not wait idle. When a result arrives, check its findings against the code
-at once and decide what to fix while the other delegates run. Do not edit
+at once and decide what to fix while any other delegates run. Do not edit
 files while a delegate still reviews the same checkout. If the user's
 instructions mark a delegate as non-blocking, do not wait for it; treat a
 late result as feedback and do not record its score.
@@ -44,8 +42,7 @@ Rounds: 2
 
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
-| Claude Opus | 7/10 | 9/10 |
-| GPT Sol | 8/10 | 10/10 |
+| <model the delegate ran on> | 7/10 | 9/10 |
 ```
 
 If a delegate gives no score, write `no score`. Do not invent one.
