@@ -42,6 +42,8 @@ pub(crate) struct Kept {
     pub(crate) reason: String,
     pub(crate) blocker: bool,
     pub(crate) dependency: Option<PathBuf>,
+    /// Activity already checked before the recovery plan was blocked.
+    pub(crate) file_activity: Option<SystemTime>,
 }
 
 impl fmt::Display for Kept {
@@ -57,6 +59,7 @@ pub(crate) fn keep(reason: impl Into<String>) -> anyhow::Error {
         reason: reason.into(),
         blocker: false,
         dependency: None,
+        file_activity: None,
     }
     .into()
 }
@@ -66,6 +69,7 @@ pub(crate) fn blocked(reason: impl Into<String>) -> anyhow::Error {
         reason: reason.into(),
         blocker: true,
         dependency: None,
+        file_activity: None,
     }
     .into()
 }
@@ -107,6 +111,7 @@ pub(crate) fn decide_once<T>(result: Result<T>) -> Decision<T> {
                 reason: format!("{error:#}"),
                 blocker: keep.blocker,
                 dependency: keep.dependency.clone(),
+                file_activity: keep.file_activity,
             })),
             None => Err(error),
         },
@@ -236,6 +241,7 @@ pub(crate) struct Nested {
     admin: PathBuf,
     common_identity: (u64, u64),
     save_changes: bool,
+    activity: Option<SystemTime>,
     /// A clean SwiftPM checkout whose missing object store has a local replica.
     swiftpm_cache: Option<PathBuf>,
     /// Remove the checkout registration separately when its repository survives.
@@ -249,6 +255,8 @@ pub(crate) struct Fingerprint {
     device: u64,
     inode: u64,
     modified: Option<SystemTime>,
+    /// In-place edits and Git activity outside the directory scan.
+    pub(crate) file_activity: Option<SystemTime>,
     head: Option<String>,
     nested: Vec<Nested>,
     repos: Vec<Repository>,
@@ -268,6 +276,21 @@ struct Repository {
 impl Fingerprint {
     pub(crate) fn identity(&self) -> (u64, u64) {
         (self.device, self.inode)
+    }
+
+    /// Reject an offline recovery that cannot finish before any WIP is saved.
+    pub(crate) fn check_recovery(self) -> Result<Self> {
+        for save in &self.saves {
+            if let Save::Repository { repo } = save {
+                salvage::check_recovery_objects(repo).map_err(|error| Kept {
+                    reason: format!("cannot save Git repository {}: {error:#}", repo.display()),
+                    blocker: true,
+                    dependency: None,
+                    file_activity: self.file_activity,
+                })?;
+            }
+        }
+        Ok(self)
     }
 
     /// What removing it saves first, for the status listing.
@@ -405,13 +428,16 @@ fn changes(checkout: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// One of `paths` changed since `cutoff`: work in progress, not forgotten work.
-fn recently_changed(checkout: &Path, paths: &[PathBuf], cutoff: SystemTime) -> Option<PathBuf> {
-    paths.iter().map(|path| checkout.join(path)).find(|path| {
-        path.symlink_metadata()
-            .and_then(|info| info.modified())
-            .is_ok_and(|time| time >= cutoff)
-    })
+/// The newest in-place edit to a file Git would lose.
+fn latest_change(checkout: &Path, paths: &[PathBuf]) -> Option<(SystemTime, PathBuf)> {
+    paths
+        .iter()
+        .map(|path| checkout.join(path))
+        .filter_map(|path| {
+            let time = path.symlink_metadata().ok()?.modified().ok()?;
+            Some((time, path))
+        })
+        .max_by_key(|(time, _)| *time)
 }
 
 /// Whether HEAD is reachable from a ref that survives worktree removal.
@@ -745,6 +771,7 @@ fn check_outside_worktrees(
             ),
             blocker: true,
             dependency: Some(outside),
+            file_activity: None,
         }
         .into());
     }
@@ -1150,7 +1177,10 @@ fn check_nested(
         !locked(checkout).map_err(unreadable)?,
         "nested {name} is locked"
     );
-    if let Some((_, path)) = git_activity(checkout).filter(|(time, _)| *time >= cutoff) {
+    let git_activity = git_activity(checkout);
+    if let Some((time, path)) = &git_activity
+        && *time >= cutoff
+    {
         return Err(keep(format!("{} changed recently", path.display())));
     }
     let (status, swiftpm_cache) = match changes(checkout) {
@@ -1170,7 +1200,10 @@ fn check_nested(
             }
         }
     };
-    if let Some(path) = recently_changed(checkout, &status, cutoff) {
+    let file_activity = latest_change(checkout, &status);
+    if let Some((time, path)) = &file_activity
+        && *time >= cutoff
+    {
         return Err(keep(format!("{} changed recently", path.display())));
     }
     let head = git(checkout, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
@@ -1195,6 +1228,9 @@ fn check_nested(
         admin,
         common_identity: identity(&common)?,
         save_changes,
+        activity: file_activity
+            .map(|(time, _)| time)
+            .max(git_activity.map(|(time, _)| time)),
     };
     let mut saves = Vec::new();
     if nested.swiftpm_cache.is_some() {
@@ -1351,6 +1387,7 @@ pub(crate) fn inspect_tree(
         device: metadata.dev(),
         inode: metadata.ino(),
         modified: Some(metadata.modified()?),
+        file_activity: nested.iter().filter_map(|checkout| checkout.activity).max(),
         head: None,
         nested,
         repos,
@@ -1364,6 +1401,7 @@ pub(crate) fn inspect_tree(
 pub(crate) struct Verdict {
     head: String,
     saves: Vec<Save>,
+    file_activity: Option<SystemTime>,
 }
 
 /// What a linked worktree's removal must save, and its HEAD.
@@ -1385,7 +1423,10 @@ fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
         "locked with git worktree lock"
     );
     let mut status = changes(worktree)?;
-    if let Some(path) = recently_changed(worktree, &status, cutoff) {
+    let file_activity = latest_change(worktree, &status);
+    if let Some((time, path)) = &file_activity
+        && *time >= cutoff
+    {
         return Err(keep(format!("{} changed recently", path.display())));
     }
     // Scratch changes still count for activity, but are not saved, and
@@ -1439,7 +1480,11 @@ fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
             dirty: false,
         });
     }
-    Ok(Verdict { head, saves })
+    Ok(Verdict {
+        head,
+        saves,
+        file_activity: file_activity.map(|(time, _)| time),
+    })
 }
 
 /// Git removes the worktree's admin directory too. It can still hold
@@ -1598,6 +1643,7 @@ pub(crate) fn check_worktree(
         head: Some(verdict.head),
         saves,
         orphan: orphaned,
+        file_activity: tree.file_activity.max(verdict.file_activity),
         ..tree
     })
 }
@@ -2140,6 +2186,7 @@ pub(crate) fn first_pass(
             reason,
             blocker: false,
             dependency: None,
+            file_activity: None,
         })),
         None => decide_once(check(candidate, cutoff(candidate.kind))),
     })
@@ -3745,6 +3792,7 @@ mod tests {
                 reason: reason.to_owned(),
                 blocker: false,
                 dependency: None,
+                file_activity: None,
             })
         }
         assert_eq!(agree(1, Ok(1)).unwrap(), Ok(1));

@@ -152,6 +152,249 @@ fn ownerless_scratch_waits_seven_days_and_reports_eligibility() -> Result<()> {
 }
 
 #[test]
+fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let scratch = home.join("dev/scratch");
+    let already_due = scratch.join("already-due");
+    let within = scratch.join("within-window");
+    let outside = scratch.join("outside-window");
+    let held = scratch.join("held");
+    let now = SystemTime::now();
+    for (path, hours) in [
+        (&already_due, 8 * 24),
+        (&within, 4 * 24 + 2),
+        (&outside, 4 * 24 - 2),
+        (&held, 4 * 24 + 2),
+    ] {
+        fs::create_dir_all(path)?;
+        age(path, now - Duration::from_secs(hours * 3_600))?;
+    }
+
+    let sweep = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .output()
+    };
+    let run = |args: &[&str]| -> Result<String> {
+        let output = sweep(args)?;
+        ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    run(&["keep", "dev/scratch/held"])?;
+    let status = run(&["status"])?;
+    assert!(status.contains("Within a day: 1 ("));
+    assert!(status.contains("3 days: 2 ("));
+
+    let preview = run(&["clean", "--within", "3d", "--dry-run"])?;
+    assert!(preview.contains("Remove 2 workspaces ("));
+    assert!(preview.contains("dev/scratch/already-due"));
+    assert!(preview.contains("dev/scratch/within-window"));
+    assert!(!preview.contains("dev/scratch/outside-window"));
+    assert!(!preview.contains("dev/scratch/held"));
+    assert!(within.is_dir());
+    assert!(!sweep(&["clean", "1h", "--within", "3d", "--dry-run"])?
+        .status
+        .success());
+
+    run(&["clean", "--within", "3d", "--yes"])?;
+    assert!(!already_due.exists());
+    assert!(!within.exists());
+    assert!(outside.is_dir());
+    assert!(held.is_dir());
+    Ok(())
+}
+
+#[test]
+fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let upstream = home.join("upstream");
+    let workspace = home.join("dev/scratch/partial");
+    let checkout = workspace.join("checkout");
+    let removable = home.join("dev/scratch/removable");
+    fs::create_dir_all(&upstream)?;
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir(&removable)?;
+    let git = |cwd: &Path, args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=sweep",
+                "-c",
+                "user.email=sweep@example.invalid",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()?;
+        ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    git(&upstream, &["init", "--quiet"])?;
+    git(&upstream, &["config", "uploadpack.allowFilter", "true"])?;
+    fs::write(upstream.join("file"), "historical blob\n")?;
+    git(&upstream, &["add", "file"])?;
+    git(&upstream, &["commit", "-qm", "initial"])?;
+    let historical = git(&upstream, &["rev-parse", "HEAD:file"])?;
+    fs::write(upstream.join("file"), "current blob\n")?;
+    git(&upstream, &["commit", "-qam", "tip"])?;
+    git(
+        &workspace,
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            &format!("file://{}", upstream.display()),
+            "checkout",
+        ],
+    )?;
+    fs::write(checkout.join("file"), "local edit\n")?;
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(5 * 86_400);
+    age(&workspace, old)?;
+    age(&removable, now - Duration::from_secs(8 * 86_400))?;
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()?;
+        ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    for args in [
+        &["clean", "6hr", "--dry-run"][..],
+        &["clean", "--within", "3d", "--dry-run"],
+    ] {
+        let preview = run(args)?;
+        assert!(
+            preview.contains("partial clone cannot be saved offline"),
+            "{preview}"
+        );
+        assert!(preview.contains("dev/scratch/removable"));
+        assert!(preview.contains("Remove 1 workspace ("));
+    }
+    assert!(removable.is_dir());
+    run(&["clean", "6hr", "--yes"])?;
+    assert!(!removable.exists());
+    assert_eq!(fs::read_to_string(checkout.join("file"))?, "local edit\n");
+    assert!(git(&checkout, &["branch", "--list", "sweep/wip/*"])?.is_empty());
+    let objects = git(
+        &checkout,
+        &[
+            "rev-list",
+            "--objects",
+            "--all",
+            "--missing=print",
+            "--no-object-names",
+        ],
+    )?;
+    assert!(objects.lines().any(|line| line == format!("?{historical}")));
+
+    let recent = now - Duration::from_secs(86_400);
+    fs::File::open(checkout.join("file"))?.set_modified(recent)?;
+    let forecast = run(&["clean", "--within", "3d", "--dry-run"])?;
+    assert!(
+        !forecast.contains("partial clone cannot be saved offline"),
+        "{forecast}"
+    );
+    assert!(
+        forecast.contains("No workspaces in that forecast can go."),
+        "{forecast}"
+    );
+
+    git(
+        &checkout,
+        &["fetch", "--no-write-fetch-head", "origin", &historical],
+    )?;
+    age(&workspace, old)?;
+    fs::File::open(checkout.join("file"))?.set_modified(recent)?;
+    let forecast = run(&["clean", "--within", "3d", "--dry-run"])?;
+    assert!(
+        forecast.contains("No workspaces in that forecast can go."),
+        "{forecast}"
+    );
+    let cleaned = run(&["clean", "6hr", "--yes"])?;
+    assert!(cleaned.contains("Saved "));
+    assert!(!workspace.exists());
+    Ok(())
+}
+
+#[test]
+fn nested_managed_worktree_saves_its_own_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let project = home.join("dev/project");
+    let parent = home.join("dev/parent");
+    let child = parent.join(".scratch/child");
+    fs::create_dir_all(&project)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=sweep",
+                "-c",
+                "user.email=sweep@example.invalid",
+            ])
+            .args(args)
+            .current_dir(&project)
+            .output()?;
+        ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--quiet"])?;
+    fs::write(project.join(".gitignore"), "/.scratch/\n")?;
+    fs::write(project.join("note"), "original\n")?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "initial"])?;
+    git(&["worktree", "add", "-qb", "parent", parent.to_str().unwrap()])?;
+    fs::create_dir(parent.join(".scratch"))?;
+    git(&["worktree", "add", "-qb", "child", child.to_str().unwrap()])?;
+    fs::write(child.join("note"), "keep this edit\n")?;
+    let old = SystemTime::now() - Duration::from_secs(5 * 86_400);
+    age(&parent, old)?;
+    age(&project.join(".git/worktrees"), old)?;
+
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .output()?;
+        ensure!(output.status.success(), "{args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let preview = run(&["clean", "--within", "3d", "--dry-run"])?;
+    assert!(preview.contains("Remove 1 workspace ("), "{preview}");
+    assert!(preview.contains("dev/parent/.scratch/child"));
+    let cleaned = run(&["clean", "--within", "3d", "--yes"])?;
+    assert!(parent.is_dir(), "{cleaned}");
+    assert!(!child.exists(), "{cleaned}");
+    let saved = git(&["branch", "--list", "--format=%(refname)", "sweep/wip/*"])?;
+    assert_eq!(git(&["show", &format!("{saved}:note")])?, "keep this edit");
+
+    age(&parent, old)?;
+    run(&["clean", "--within", "3d", "--yes"])?;
+    assert!(!parent.exists());
+    Ok(())
+}
+
+#[test]
 fn timer_exits_successfully_when_cleanup_holds_the_lock() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let state = temp.path().join("state");

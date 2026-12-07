@@ -176,6 +176,8 @@ fn unbound_git() -> Command {
     ] {
         command.env_remove(key);
     }
+    // Cleanup and preview must not contact a partial clone's remote.
+    command.env("GIT_NO_LAZY_FETCH", "1");
     command
 }
 
@@ -675,7 +677,6 @@ fn reftable_stashes(repo: &Path) -> Result<Vec<StashEntry>> {
 
 fn check_connectivity(repo: &Path) -> Result<()> {
     let output = repository_command(repo)
-        .env("GIT_NO_LAZY_FETCH", "1")
         .args(["fsck", "--connectivity-only", "--no-dangling"])
         .output()
         .with_context(|| format!("verify refs of {}", repo.display()))?;
@@ -694,6 +695,41 @@ pub(crate) fn verified_refs(repo: &Path) -> Result<Refs> {
     // Ref and reflog listings can omit entries pointing to missing objects.
     check_connectivity(repo)?;
     refs(repo)
+}
+
+/// Git fsck accepts missing promised objects, but a standalone recovery needs
+/// the complete object history, including older stashes, before saving WIP.
+pub(crate) fn check_recovery_objects(repo: &Path) -> Result<()> {
+    let config = repository_command(repo)
+        .args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ])
+        .output()?;
+    if config.status.code() == Some(1) && config.stdout.is_empty() && config.stderr.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        config.status.success(),
+        "read partial-clone configuration: {}",
+        String::from_utf8_lossy(&config.stderr)
+    );
+    let stash = stash_history(repo)?;
+    util::command_output(
+        repository_command(repo)
+            .args([
+                "rev-list",
+                "--objects",
+                "--all",
+                "--missing=error",
+                "--quiet",
+            ])
+            .args(stash.iter().map(|entry| &entry.commit)),
+    )
+    .context("partial clone cannot be saved offline; fetch its missing Git objects first")?;
+    Ok(())
 }
 
 /// Start with an empty reflog even if the user's Git configuration logs bare refs.
@@ -755,8 +791,7 @@ fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository
     let bundle = pending.path().join("saved.bundle");
     let restored = pending.path().join("restored.git");
     let mut pack = repository_command(repo);
-    pack.env("GIT_NO_LAZY_FETCH", "1")
-        .args(["bundle", "create"])
+    pack.args(["bundle", "create"])
         .arg(&bundle)
         .arg("--all")
         // Explicit commits add older stash objects without creating bundle refs.

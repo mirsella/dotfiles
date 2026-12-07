@@ -17,12 +17,19 @@ leave T3's worktree cleanup rules unset.
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also
   keeps a worktree indefinitely.
-- `sweep clean 1h` (also `30m`, `2d`, `today`) asks before removing work
-  idle that long. It takes the shared lock after confirmation, then rechecks
-  the confirmed workspaces and any new holds. The hourly run skips a busy lock
-  and tries again on its next scheduled run. For explicit removal outside sweep,
-  use the normal Git worktree or filesystem command after verifying the target
-  and any unsaved changes.
+- `sweep clean 1h --dry-run` previews all managed scratch directories and
+  worktrees idle for at least an hour, including `~/dev/scratch` and T3 scratch.
+  Remove `--dry-run` to confirm cleanup. Other ages include `30m`, `6hr`, `2d`,
+  and `today`; omit the age for the same retention as the hourly run.
+  Sweep shows eligible workspaces it cannot save. After confirmation it takes
+  the shared lock and rechecks the confirmed list and any new holds. An hourly
+  run skips a busy lock and tries again at its next scheduled time.
+  For explicit removal outside sweep, use the normal Git worktree or filesystem
+  command after verifying the target and any unsaved changes.
+- `sweep clean --within 3d --dry-run` previews bringing forward the workspaces
+  in the hourly forecast's “Within 3 days” group. Remove `--dry-run` to
+  confirm. `--within` matches an upcoming cleanup time; `AGE` matches time
+  already idle. The two options cannot be combined.
 
 ## Cleanup and recovery
 
@@ -40,7 +47,9 @@ leave T3's worktree cleanup rules unset.
   `$XDG_DATA_HOME/sweep/bundles`. Sweep restores and verifies each repository
   before removing the source. It saves ordinary repositories as Git bundles
   and shallow repositories as `.tar` archives of the verified bare repository,
-  preserving the history boundaries that Git bundles cannot carry. The same ref
+  preserving the history boundaries that Git bundles cannot carry. A partial
+  clone that needs a recovery and is missing objects stays in place. Sweep
+  checks this before saving WIP and does not fetch from the remote. The same ref
   recovery applies to Git repositories inside package caches, directories with
   `CACHEDIR.TAG`, and a linked worktree's `.scratch/`, where working-file edits
   are disposable. `sweep wip` lists saved work and restore steps, including
@@ -56,9 +65,12 @@ leave T3's worktree cleanup rules unset.
   removing the checkout and rechecks the waiting workspace in the same run.
   Manual cleanup removes only the workspaces in its confirmed list. A missing
   T3 checkout no longer blocks cleanup if the registration is unlocked, its
-   index matches its surviving branch with no saved conflict stages, and shared
-   refs cover its checkout history. Sweep saves the owning repository before
-   removing its registration.
+  index matches its surviving branch with no saved conflict stages, and shared
+  refs cover its checkout history. Sweep saves the owning repository before
+  removing its registration.
+- Sweep keeps a parent workspace while it contains another managed workspace.
+  The child must be cleaned on its own first so its working-file edits are
+  saved, even when it lives in the parent's disposable `.scratch/`.
 - Sweep checks candidates in parallel, then rechecks and removes workspaces
   one at a time. It holds the Git worktree lock during removal and unlinks
   subtrees in parallel. It keeps any tree locked, moved, or changed since
@@ -80,7 +92,7 @@ leave T3's worktree cleanup rules unset.
   In Plasma, Minimize keeps the notice in history; Close removes it.
 - Check cheap signs of activity first: directory times, Git administrative
   paths (HEAD, index, reflog), T3 thread activity and OpenCode sessions.
-  In-place file edits do not count as activity. Walk directories only for
+  In-place edits count when Git reports the file changed. Walk directories only for
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.
 

@@ -296,7 +296,26 @@ impl Keeps {
                 (root.to_owned(), path, *until)
             })
             .collect();
+        let paths: BTreeSet<_> = candidates
+            .iter()
+            .map(|candidate| candidate.path.as_path())
+            .collect();
+        let mut nested = BTreeMap::new();
+        for &child in &paths {
+            for parent in child
+                .ancestors()
+                .skip(1)
+                .filter(|path| paths.contains(path))
+            {
+                nested
+                    .entry(parent.to_owned())
+                    .or_insert_with(|| child.to_owned());
+            }
+        }
         move |workspace| {
+            if let Some(child) = nested.get(workspace) {
+                return Some(format!("contains managed workspace {}", child.display()));
+            }
             let (_, path, until) = active
                 .iter()
                 .filter(|(root, _, _)| overlaps(workspace, root))
@@ -495,6 +514,7 @@ pub(crate) struct Row {
     when: When,
     size: Option<u64>,
     eligible_at: Option<SystemTime>,
+    file_activity: Option<SystemTime>,
     /// No T3 thread owns it, so it waits the orphan retention.
     orphan: Option<bool>,
     retention: Option<Duration>,
@@ -512,40 +532,49 @@ fn classify(
     first: &Decision<Fingerprint>,
     held: bool,
     now: SystemTime,
-) -> (When, Option<String>, Option<bool>) {
+) -> Row {
+    let row = |when, checked: Option<&Fingerprint>, orphan| Row {
+        kind: candidate.kind,
+        path: candidate.path.clone(),
+        device: candidate.device,
+        identity: checked.map(Fingerprint::identity),
+        when,
+        size: None,
+        eligible_at: None,
+        file_activity: checked.and_then(|check| check.file_activity),
+        orphan: checked.map(|check| check.orphan).or(orphan),
+        retention: None,
+        branch: branch(&candidate.path),
+        plan: checked.and_then(Fingerprint::plan),
+    };
+    let blocked = |found: &Kept, idle| {
+        let when = if idle {
+            When::Blocked(found.reason.clone())
+        } else {
+            When::Later {
+                blocker: Some(found.reason.clone()),
+            }
+        };
+        Row {
+            file_activity: found.file_activity,
+            ..row(when, None, sources.check_owner(candidate, now).ok())
+        }
+    };
     match first {
-        Ok(Ok(checked)) => (When::Now, checked.plan(), Some(checked.orphan)),
-        Ok(Err(found)) if found.blocker => (
-            When::Blocked(found.reason.clone()),
-            None,
-            sources.check_owner(candidate, now).ok(),
-        ),
-        Ok(Err(found)) if held => (When::Waiting(found.reason.clone()), None, None),
+        Ok(Ok(checked)) => row(When::Now, Some(checked), None),
+        Ok(Err(found)) if found.blocker => blocked(found, true),
+        Ok(Err(found)) if held => row(When::Waiting(found.reason.clone()), None, None),
         Ok(Err(_)) => match decide_once(sources.check(candidate, now, now)) {
-            Ok(Ok(checked)) => (
-                When::Later { blocker: None },
-                checked.plan(),
-                Some(checked.orphan),
-            ),
-            Ok(Err(Kept {
-                reason,
-                blocker: true,
-                ..
-            })) => (
-                When::Later {
-                    blocker: Some(reason),
-                },
-                None,
-                sources.check_owner(candidate, now).ok(),
-            ),
-            Ok(Err(found)) => (
+            Ok(Ok(checked)) => row(When::Later { blocker: None }, Some(&checked), None),
+            Ok(Err(found)) if found.blocker => blocked(&found, false),
+            Ok(Err(found)) => row(
                 When::Waiting(found.reason),
                 None,
                 sources.check_owner(candidate, now).ok(),
             ),
-            Err(error) => (When::Failed(format!("{error:#}")), None, None),
+            Err(error) => row(When::Failed(format!("{error:#}")), None, None),
         },
-        Err(error) => (When::Failed(format!("{error:#}")), None, None),
+        Err(error) => row(When::Failed(format!("{error:#}")), None, None),
     }
 }
 
@@ -607,6 +636,9 @@ fn measure(
     };
     let mut walks = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
+        row.retention = row
+            .orphan
+            .map(|orphan| retention(policy, row.kind, orphan, now));
         if matches!(row.when, When::Failed(_)) {
             continue;
         }
@@ -631,7 +663,10 @@ fn measure(
             && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_))
         {
             let newest = scan.as_ref().map(|scan| scan.newest);
-            let files = [newest, own, git].into_iter().flatten().max();
+            let files = [newest, own, git, row.file_activity]
+                .into_iter()
+                .flatten()
+                .max();
             row.eligible_at = Some(eligible_at(policy, row.kind, orphan, owner, files, now));
         }
         let signal = format!("{}:{}:{}", nanos(own), nanos(git), nanos(owner));
@@ -830,6 +865,7 @@ impl Sources {
                         .unwrap_or_else(|| "T3's state is unreadable".into()),
                     blocker: false,
                     dependency: None,
+                    file_activity: None,
                 }))
             }));
         } else {
@@ -855,7 +891,7 @@ impl Sources {
         let Candidate {
             kind, path, device, ..
         } = candidate;
-        match kind {
+        let checked = match kind {
             Kind::TaskScratch | Kind::T3Scratch => {
                 let orphaned = self.check_owner(candidate, cutoff)?;
                 let cutoff = if orphaned { orphan.min(cutoff) } else { cutoff };
@@ -864,7 +900,7 @@ impl Sources {
                 }
                 let mut checked = worktree_prune::inspect_tree(path, *device, cutoff, false)?;
                 checked.orphan = orphaned;
-                Ok(checked)
+                checked
             }
             Kind::T3Worktree | Kind::OpenCode | Kind::Dev => {
                 // A precheck holds only for the cutoff it was made against.
@@ -885,9 +921,10 @@ impl Sources {
                         self.check_owner(candidate, cutoff)
                     },
                     precheck,
-                )
+                )?
             }
-        }
+        };
+        checked.check_recovery()
     }
 
     fn check_sessions(&self, path: &Path, cutoff: SystemTime) -> Result<()> {
@@ -1020,8 +1057,12 @@ pub enum Command {
     /// Preview or remove eligible idle workspaces.
     ///
     /// With no AGE, use the same retention as the hourly timer. Supplying AGE
-    /// changes the idle threshold for this run only. Cleanup still respects
-    /// active use, Git worktree locks, and `sweep keep` holds.
+    /// sets one idle threshold for all managed scratch directories and worktrees
+    /// for this run, including T3 scratch and ~/dev/scratch. Cleanup still
+    /// respects active use, Git worktree locks, and `sweep keep` holds.
+    ///
+    /// Use --within to bring forward workspaces from the `sweep status`
+    /// forecast, for example `sweep clean --within 3d --dry-run`.
     ///
     /// Sweep looks at workspace directory timestamps, Git activity, and agent
     /// session activity. Editing a file in place may not reset the idle timer.
@@ -1032,14 +1073,17 @@ pub enum Command {
     ///
     /// Git branches do not have to be merged. Sweep saves recoverable Git work
     /// locally before removing a workspace, or leaves the workspace alone if it
-    /// cannot save that work safely. A linked worktree's root `.scratch/` is
-    /// disposable, including any Git repositories inside it. Plain scratch
-    /// files and Git-ignored files are not backed up either.
+    /// cannot save that work safely. Sweep does not back up plain scratch
+    /// files, Git-ignored files, or working-file edits inside a linked
+    /// worktree's root `.scratch/`.
     #[command(verbatim_doc_comment)]
     Clean {
-        /// Minimum idle time, such as 30m, 2d, 1w or 1d12h. Use `today` for
+        /// Minimum idle time, such as 30m, 6hr, 2d or 1d12h. Use `today` for
         /// workspaces idle since before local midnight.
         age: Option<String>,
+        /// Select workspaces the hourly timer is forecast to remove within this duration.
+        #[arg(long, value_name = "DURATION", conflicts_with = "age")]
+        within: Option<String>,
         /// Remove the eligible workspaces without prompting.
         #[arg(short, long)]
         yes: bool,
@@ -1196,19 +1240,33 @@ fn human_span(span: Duration) -> String {
     }
 }
 
-/// The hourly timer's first run at or after `due`.
-fn next_run(due: SystemTime) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(unix(due).div_ceil(3_600) * 3_600)
+fn hour_start(time: SystemTime) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(unix(time) / 3_600 * 3_600)
+}
+
+/// Eligibility requires activity strictly older than the cutoff.
+fn next_run(after: SystemTime) -> SystemTime {
+    hour_start(after) + Duration::from_secs(3_600)
+}
+
+fn forecast(row: &Row, now: SystemTime) -> Option<SystemTime> {
+    match row.when {
+        When::Now => Some(next_run(now)),
+        When::Later { blocker: None } => first_eligible_run(row, now),
+        _ => None,
+    }
+}
+
+fn first_eligible_run(row: &Row, now: SystemTime) -> Option<SystemTime> {
+    row.eligible_at.map(|time| next_run(time.max(now)))
 }
 
 fn when_label(row: &Row, now: SystemTime) -> String {
     match &row.when {
         When::Now => "next run".into(),
         When::Later { blocker } => {
-            let span = row
-                .eligible_at
-                .map(|due| next_run(due).duration_since(now).unwrap_or_default())
-                .filter(|span| !span.is_zero());
+            let span =
+                first_eligible_run(row, now).map(|due| due.duration_since(now).unwrap_or_default());
             match (blocker, span) {
                 (None, Some(span)) => format!("in {}", human_span(span)),
                 (None, None) => "next run".into(),
@@ -1251,13 +1309,7 @@ fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
                 When::Waiting(_) => "waiting",
                 When::Failed(_) => "error",
             };
-            let due = match &row.when {
-                When::Now => Some(next_run(now)),
-                When::Later { blocker: None } => {
-                    row.eligible_at.map(|time| next_run(time).max(next_run(now)))
-                }
-                _ => None,
-            };
+            let due = forecast(row, now);
             json!({
                 "state": state,
                 "due": due.map(|due| DateTime::<Local>::from(due).to_rfc3339()),
@@ -1275,7 +1327,7 @@ fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
     Value::Array(rows)
 }
 
-fn print_rows(rows: &[&Row], home: &Path, now: SystemTime) {
+fn print_rows(rows: &[&Row], home: &Path, now: SystemTime, confirming: bool) {
     let branches: Vec<String> = rows
         .iter()
         .map(|row| row.branch.clone().unwrap_or_else(|| "-".into()))
@@ -1287,8 +1339,8 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime) {
         .unwrap_or(0)
         .max("BRANCH".len());
     println!(
-        "{:<16} {:<16} {:>5} {:>7}  {:<18} {:<width$}  PATH (from ~)",
-        "GOES", "ELIGIBLE (LOCAL)", "IDLE", "SIZE", "KIND", "BRANCH"
+        "{:<16} {:<16} {:>8} {:>7}  {:<18} {:<width$}  PATH (from ~)",
+        "GOES", "ELIGIBLE (LOCAL)", "MIN IDLE", "SIZE", "KIND", "BRANCH"
     );
     for (row, branch) in rows.iter().zip(&branches) {
         let size = row.size.map_or("-".into(), human_size);
@@ -1298,9 +1350,13 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime) {
                 .to_string()
         });
         let retention = row.retention.map_or("-".into(), human_span);
+        let goes = if confirming {
+            "if confirmed".into()
+        } else {
+            when_label(row, now)
+        };
         println!(
-            "{:<16} {eligible:<16} {retention:>5} {size:>7}  {:<18} {branch:<width$}  {}",
-            when_label(row, now),
+            "{goes:<16} {eligible:<16} {retention:>8} {size:>7}  {:<18} {branch:<width$}  {}",
             row.kind.label(),
             relative(&row.path, home)
         );
@@ -1310,9 +1366,9 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime) {
             _ => "",
         };
         if let Some(reason) = row_reason(row, home) {
-            println!("{:<45}↳ {prefix}{reason}", "");
+            println!("{:<48}↳ {prefix}{reason}", "");
         } else if let Some(plan) = &row.plan {
-            println!("{:<45}↳ {plan}", "");
+            println!("{:<48}↳ {plan}", "");
         }
     }
 }
@@ -1354,7 +1410,7 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result
     let held = keeps.holds(&sources.candidates, now);
     let first = sources.first_pass(&cutoff, policy.orphan, &held);
     let checked: Vec<_> = sources.candidates.iter().zip(&first).collect();
-    let whens = tree_scan::parallel(&checked, |(candidate, decision)| {
+    let mut rows = tree_scan::parallel(&checked, |(candidate, decision)| {
         classify(
             &sources,
             candidate,
@@ -1363,28 +1419,6 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result
             now,
         )
     });
-    let mut rows: Vec<Row> = sources
-        .candidates
-        .iter()
-        .zip(whens)
-        .zip(&first)
-        .map(|((candidate, (when, plan, orphan)), decision)| Row {
-            kind: candidate.kind,
-            path: candidate.path.clone(),
-            device: candidate.device,
-            identity: decision
-                .as_ref()
-                .ok()
-                .and_then(|verdict| verdict.as_ref().ok().map(Fingerprint::identity)),
-            when,
-            size: None,
-            eligible_at: None,
-            orphan,
-            retention: orphan.map(|orphan| retention(policy, candidate.kind, orphan, now)),
-            branch: branch(&candidate.path),
-            plan,
-        })
-        .collect();
     measure(
         &mut rows,
         policy,
@@ -1407,16 +1441,13 @@ fn status(home: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
         return Ok(());
     }
-    print_rows(&rows, home, now);
+    print_rows(&rows, home, now, false);
     let total = |within: Option<Duration>| {
         let chosen: Vec<_> = rows
             .iter()
-            .filter(|row| match (&row.when, within) {
-                (When::Now, _) => true,
-                (When::Later { blocker: None }, Some(within)) => row
-                    .eligible_at
-                    .is_some_and(|time| next_run(time) <= now + within),
-                _ => false,
+            .filter(|row| match within {
+                Some(within) => forecast(row, now).is_some_and(|due| due <= now + within),
+                None => matches!(row.when, When::Now),
             })
             .collect();
         let bytes: u64 = chosen.iter().filter_map(|row| row.size).sum();
@@ -1440,33 +1471,78 @@ fn status(home: &Path, json: bool) -> Result<()> {
     println!(
         "Retention: {AGENT_RETENTION_DAYS}d idle for settled agent workspaces, {DEV_RETENTION_DAYS}d for ~/dev worktrees, \
          {ORPHAN_RETENTION_DAYS}d for scratch and T3 workspaces no thread owns. \
-         Preview with `sweep clean --dry-run`; use `sweep keep PATH` to hold the workspace containing PATH."
+         Preview with `sweep clean --dry-run` or bring forward a forecast with \
+         `sweep clean --within 3d --dry-run`. Use `sweep keep PATH` to hold the workspace containing PATH."
     );
     Ok(())
 }
 
-fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()> {
+fn clean(
+    home: &Path,
+    age: Option<&str>,
+    within: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+) -> Result<()> {
     let now = SystemTime::now();
+    let deadline = within
+        .map(|text| {
+            let span = parse_duration(text)?;
+            ensure!(!span.is_zero(), "forecast duration must be positive");
+            now.checked_add(span).context("forecast duration too long")
+        })
+        .transpose()?;
     let policy = match age {
         Some(age) => Policy::uniform(parse_age(age, now)?),
         None => Policy::standard(now)?,
     };
     let dir = state_dir(home);
-    println!("Checking workspaces for cleanup…");
+    println!("Checking scratch directories and worktrees for cleanup…");
+    if let Some(within) = within {
+        println!("Selecting workspaces forecast to go within {within}.");
+    }
     let keeps = Keeps::load(&dir)?;
     let rows = survey(home, policy, &keeps, now)?;
-    let due: Vec<_> = sorted(&rows)
-        .into_iter()
-        .filter(|row| matches!(row.when, When::Now))
-        .collect();
+    let (due, excluded): (Vec<_>, Vec<_>) =
+        sorted(&rows).into_iter().partition(|row| match deadline {
+            Some(deadline) => forecast(row, now).is_some_and(|due| due <= deadline),
+            None => matches!(row.when, When::Now),
+        });
+    for row in &excluded {
+        let reason = match &row.when {
+            When::Failed(reason) => reason,
+            When::Blocked(reason) if deadline.is_none_or(|deadline| next_run(now) <= deadline) => {
+                reason
+            }
+            When::Later {
+                blocker: Some(reason),
+            } if deadline
+                .zip(first_eligible_run(row, now))
+                .is_some_and(|(deadline, eligible)| eligible <= deadline) =>
+            {
+                reason
+            }
+            _ => continue,
+        };
+        println!("Kept {}: {reason}", row.path.display());
+    }
     if due.is_empty() {
-        println!("Nothing idle that long can go.");
+        if deadline.is_some() {
+            println!("No workspaces in that forecast can go.");
+        } else {
+            println!("Nothing idle that long can go.");
+        }
         return Ok(());
     }
-    print_rows(&due, home, now);
+    print_rows(&due, home, now, true);
     let bytes: u64 = due.iter().filter_map(|row| row.size).sum();
+    let noun = if due.len() == 1 {
+        "workspace"
+    } else {
+        "workspaces"
+    };
     let question = format!(
-        "Remove these {} workspaces ({} in file blocks, including shared blocks)?",
+        "Remove {} {noun} ({} in file blocks, including shared blocks)?",
         due.len(),
         human_size(bytes)
     );
@@ -1496,7 +1572,18 @@ fn clean(home: &Path, age: Option<&str>, yes: bool, dry_run: bool) -> Result<()>
     };
     let keeps = Keeps::load(&dir)?;
     println!("Rechecking {} confirmed workspaces…", paths.len());
-    // Remove exactly these, each rechecked under the same policy.
+    // Apply the usual retention as of the last hourly slot in the forecast.
+    // Never let activity after the preview count as idle.
+    let policy = if let Some(deadline) = deadline {
+        let future = Policy::standard(hour_start(deadline))?;
+        Policy {
+            agent: future.agent.min(now),
+            dev: future.dev.min(now),
+            orphan: future.orphan.min(now),
+        }
+    } else {
+        policy
+    };
     let mut blocked = Vec::new();
     let (_, result) = cleanup(home, policy, &keeps, Some(&paths), false, &mut blocked);
     for entry in &blocked {
@@ -1630,7 +1717,12 @@ pub fn run(command: Option<Command>) -> Result<()> {
     let home = fs::canonicalize(std::env::var_os("HOME").context("HOME is unset")?)?;
     match command.unwrap_or(Command::Status { json: false }) {
         Command::Status { json } => status(&home, json),
-        Command::Clean { age, yes, dry_run } => clean(&home, age.as_deref(), yes, dry_run),
+        Command::Clean {
+            age,
+            within,
+            yes,
+            dry_run,
+        } => clean(&home, age.as_deref(), within.as_deref(), yes, dry_run),
         Command::Trash { prune } => maintenance::trash(&home, prune),
         Command::Caches { prune } => maintenance::caches(&home, prune),
         Command::Maintenance => maintenance::auto(&home),
@@ -1732,8 +1824,10 @@ mod tests {
 
     #[test]
     fn estimates_round_to_the_hourly_run() {
-        let due = UNIX_EPOCH + Duration::from_secs(10 * 3_600 + 1);
-        assert_eq!(unix(next_run(due)), 11 * 3_600);
+        let hour = UNIX_EPOCH + Duration::from_secs(10 * 3_600);
+        assert_eq!(next_run(hour - Duration::from_nanos(1)), hour);
+        assert_eq!(unix(next_run(hour)), 11 * 3_600);
+        assert_eq!(unix(next_run(hour + Duration::from_nanos(1))), 11 * 3_600);
         assert_eq!(human_span(Duration::from_secs(26 * 3_600)), "1d 2h");
         assert_eq!(human_span(Duration::from_secs(90 * 60)), "1h 30m");
         assert_eq!(human_size(1_536), "1.5K");
