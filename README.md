@@ -1051,7 +1051,8 @@ write tools also require interactive approval from the MCP client.
 The local overlay imports the committed checkout at `~/.t3/projects/sleev` as a
 `git+file` input; uncommitted changes are ignored, so commit there before
 switching. The lock records the revision and is portable across `main` and
-`laptop`.
+`laptop`. CI cannot reach that private checkout, so the workflow overrides the
+input with the no-op module in `.github/sleev-offline-stub`.
 Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
 without logging request bodies. A switch starts it through `sd-switch`, like
 any other user unit.
