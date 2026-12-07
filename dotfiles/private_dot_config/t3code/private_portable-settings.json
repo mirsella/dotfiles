@@ -111,11 +111,11 @@
     "defaultAutoPull": true,
     "defaultModelSelection": {
       "instanceId": "opencode",
-      "model": "openai/gpt-6.2-sol",
+      "model": "claude-agent/opus",
       "options": [
         {
           "id": "variant",
-          "value": "xhigh"
+          "value": "high"
         }
       ]
     },
@@ -141,7 +141,6 @@
     "guestSharingEnabled": true,
     "idleCompaction": "beforeCacheExpires",
     "linkedEnvironmentsEnabled": true,
-    "promptSuggestionsEnabled": true,
     "providerModelPreferences": {
       "acpRegistry_opencode": {
         "hiddenModels": [
@@ -423,6 +422,10 @@
       },
       {
         "kind": "after",
+        "minutes": 120
+      },
+      {
+        "kind": "after",
         "minutes": 180
       },
       {
@@ -433,7 +436,7 @@
       {
         "day": "monday",
         "kind": "at",
-        "time": "09:00"
+        "time": "08:00"
       },
       {
         "day": "today",
@@ -504,6 +507,15 @@
     }
   },
   "keybindings": [
+    {
+      "command": "composer.sendAndNextThread",
+      "key": "mod+enter",
+      "when": "composerFocus && !draftThreadRoute && !turnRunning"
+    },
+    {
+      "command": "rightPanel.toggleMaximized",
+      "key": "mod+alt+e"
+    },
     {
       "command": "terminal.previous",
       "key": "ctrl+alt+[",
@@ -954,20 +966,11 @@
   ],
   "projects": [
     {
-      "workspace_root": "~/.t3/projects/sleev",
-      "attributes": {
-        "faviconPath": "~/.t3/projects/sleev/assets/icon.svg",
-        "projectIcon": null,
-        "title": "sleev"
-      },
-      "settings": {}
-    },
-    {
-      "workspace_root": "~/Documents/xiaomi-mom",
+      "workspace_root": "~/dev/COCFARM",
       "attributes": {
         "faviconPath": null,
         "projectIcon": null,
-        "title": "xiaomi-mom"
+        "title": "COCFARM"
       },
       "settings": {}
     },
@@ -1059,29 +1062,11 @@
       }
     },
     {
-      "workspace_root": "~/dev/mm-lab",
-      "attributes": {
-        "faviconPath": null,
-        "projectIcon": null,
-        "title": "mm-lab"
-      },
-      "settings": {}
-    },
-    {
       "workspace_root": "~/dev/mm-runtime-config",
       "attributes": {
         "faviconPath": null,
         "projectIcon": null,
         "title": "mm-runtime-config"
-      },
-      "settings": {}
-    },
-    {
-      "workspace_root": "~/dev/news-scraper",
-      "attributes": {
-        "faviconPath": null,
-        "projectIcon": null,
-        "title": "news-scraper"
       },
       "settings": {}
     },
@@ -1124,15 +1109,6 @@
       "settings": {
         "defaultThreadEnvMode": "worktree"
       }
-    },
-    {
-      "workspace_root": "~/dev/wiko",
-      "attributes": {
-        "faviconPath": "~/dev/wiko/assets/icon.svg",
-        "projectIcon": null,
-        "title": "wiko"
-      },
-      "settings": {}
     },
     {
       "workspace_root": "~/dev/y2s",

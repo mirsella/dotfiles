@@ -45,7 +45,7 @@
 {{- end -}}
 {
   "$schema": "https://opencode.ai/v2/config.json",
-  "model": "openai/gpt-6.2-sol",
+  "model": "claude-agent/opus",
   "plugins": [
 {{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
 {{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
