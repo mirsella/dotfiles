@@ -125,6 +125,9 @@
     ];
   };
 
+  # The authenticated boot module prunes the system profile before store GC.
+  nix.gc.options = lib.mkForce "";
+
   # Leave room for resident services; build large closures on another host.
   # Bound swap as well so memory-heavy builds cannot spend hours thrashing.
   systemd.services.nix-daemon.serviceConfig = {

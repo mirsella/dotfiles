@@ -115,8 +115,7 @@ owned by another user (`repository path ... is not owned by current user`), so
 
 ```sh
 toplevel=$(nix build '/home/mirsella/dev/dotfiles#nixosConfigurations.predator.config.system.build.toplevel' --print-out-paths --no-link)
-sudo nix-env -p /nix/var/nix/profiles/system --set "$toplevel"
-sudo "$toplevel/bin/switch-to-configuration" switch
+sudo predator-boot switch "$toplevel"
 ```
 
 Predator's daily upgrade refreshes `nixpkgs` and selects the latest stable
@@ -571,7 +570,30 @@ for the bounded data-unlock attempts before closing their authorization window.
 Normal NixOS rebuilds automatically provision recovery, sign image companions
 and restore the previous default if installation fails. The public companions
 carry signatures into initrd without embedding disk keys. Updates need no disk
-re-enrollment. Five boot generations are retained; deleting old files does not
+re-enrollment. Nightly Nix GC normally preserves three signed boot entries: the
+current generation, the system last booted, and a separate checkpoint at least seven days
+old. It keeps one younger profile generation as the next checkpoint so that
+frequent updates cannot prevent the checkpoint from advancing. When the
+current system is also the last booted, the next checkpoint can fill the spare
+boot slot. Normal installs keep at most five generations in the boot menu,
+including the new system, the previous default, the last booted system and the
+checkpoint (or its oldest candidate). They leave profile history for nightly
+pruning, which waits for a separate seven-day checkpoint and retains an extra
+pinned default when necessary. Both operations prepare and verify entries off
+the EFI partition. They publish payloads and TPM credentials before their boot
+images, then retire obsolete images and payloads before any profile links.
+Both defer while a one-shot boot is armed. Use `predator-boot switch` for manual
+activation so the profile and boot menu cannot change during pruning. When
+setting a default or one-shot entry from the running system, take the same
+boot lock, for example:
+
+```sh
+sudo flock /var/lib/predator-boot/install.lock bootctl set-oneshot "$entry_id"
+```
+
+Use the lock for `bootctl set-default` and `systemctl reboot --boot-loader-entry`
+as well. Predator's nightly GC prunes system profile generations; manage
+history for other Nix profiles separately. Deleting old boot files does not
 revoke previously issued image signatures.
 
 Preserve `/var/lib/predator-boot` and `/var/lib/sbctl` during reinstallation.

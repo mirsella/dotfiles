@@ -1,4 +1,4 @@
-use crate::{t3_cleanup, t3_settings, util};
+use crate::{predator_boot, t3_cleanup, t3_settings, util};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Local, Timelike, Utc};
 use serde::Deserialize;
@@ -240,19 +240,13 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         util::run("systemctl", &["start", "hermes-backup.service"])?;
         wait_until_idle(user).context("defer activation after the Hermes backup")?;
     }
-    util::run(
-        "nix-env",
-        &[
-            "-p",
-            "/nix/var/nix/profiles/system",
-            "--set",
-            util::path(&system)?,
-        ],
-    )?;
-    util::run(
-        util::path(&system.join("bin/switch-to-configuration"))?,
-        &["switch"],
-    )
+    match predator_boot::switch(&system)? {
+        predator_boot::SwitchOutcome::Activated => Ok(()),
+        predator_boot::SwitchOutcome::RebootRequired => {
+            eprintln!("Predator's new system is installed and will take effect after reboot");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

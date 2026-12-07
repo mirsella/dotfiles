@@ -13,10 +13,18 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
     process::Command,
+    time::{Duration, SystemTime},
 };
 use tempfile::{NamedTempFile, TempDir};
 
 const STATE: &str = "/var/lib/predator-boot";
+const PROFILES: &str = "/nix/var/nix/profiles";
+const CHECKPOINT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const INSTALL_GENERATION_LIMIT: usize = 5;
+const PROFILE_ROLLBACK_RECEIPT: &str = "PREDATOR_PROFILE_ROLLBACK_RECEIPT";
+const LOADER_ONESHOT: &str =
+    "/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+const LOADER_IMAGES: [&str; 2] = ["EFI/BOOT/BOOTX64.EFI", "EFI/systemd/systemd-bootx64.efi"];
 const MARKER: &str = "predator.authenticated-boot=1";
 const SIGNATURE: &str = "/run/credentials/@encrypted/predator-pcr-signature";
 const CREDENTIAL: &str = "predator-pcr-signature.cred";
@@ -106,9 +114,19 @@ fn public_keys() -> Result<[PublicKey; 2]> {
     Ok([root, data])
 }
 
+fn signing_keys() -> Result<[PublicKey; 2]> {
+    let keys = public_keys()?;
+    for (authority, key) in Authority::ALL.into_iter().zip(&keys) {
+        key.validate_private(&authority.key("private"))?;
+    }
+    Ok(keys)
+}
+
 #[derive(Subcommand)]
 pub enum Operation {
     Install,
+    Switch { system: PathBuf },
+    PruneGenerations,
     Audit,
 }
 
@@ -118,6 +136,12 @@ pub fn run(configuration: &Path, action: Operation) -> Result<()> {
         util::read("/etc/hostname")?.trim() == "predator",
         "requires Predator"
     );
+    if let Operation::Switch { system } = action {
+        return match switch(&system)? {
+            SwitchOutcome::Activated => Ok(()),
+            SwitchOutcome::RebootRequired => std::process::exit(100),
+        };
+    }
     unsafe { libc::umask(0o077) };
     let config: Config = serde_json::from_slice(&fs::read(configuration)?)?;
     ensure!(
@@ -131,27 +155,492 @@ pub fn run(configuration: &Path, action: Operation) -> Result<()> {
     match action {
         Operation::Audit => audit(&config),
         Operation::Install => {
-            // Serialize upstream GC, signature regeneration and rollback.
-            let lock = fs::File::options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(Path::new(STATE).join("install.lock"))?;
-            lock.lock()
-                .context("serialize Predator boot installation")?;
-            let keys = public_keys()?;
-            for (authority, key) in Authority::ALL.into_iter().zip(&keys) {
-                key.validate_private(&authority.key("private"))?;
-                println!(
-                    "{} authority SHA256={}",
-                    authority.name(),
-                    key.fingerprint()
+            let _boot = lock("install.lock")?;
+            let mut esp_changed = false;
+            let result = install(&config, &mut esp_changed);
+            if let Err(error) = &result
+                && !esp_changed
+                && let Some(receipt) = std::env::var_os(PROFILE_ROLLBACK_RECEIPT)
+            {
+                fs::write(receipt, []).with_context(|| {
+                    format!("boot installation failed: {error:#}; authorize profile restoration")
+                })?;
+            }
+            result
+        }
+        Operation::PruneGenerations => {
+            let activation = lock_file("activation.lock")?;
+            match activation.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    println!("Keeping all generations while an activation is in progress");
+                    return Ok(());
+                }
+                Err(error) => return Err(error).context("lock Predator activation"),
+            }
+            let _boot = lock("install.lock")?;
+            prune_generations(&config)
+        }
+        Operation::Switch { .. } => unreachable!(),
+    }
+}
+
+fn lock_file(name: &str) -> Result<fs::File> {
+    Ok(fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(STATE).join(name))?)
+}
+
+fn lock(name: &str) -> Result<fs::File> {
+    let file = lock_file(name)?;
+    file.lock().with_context(|| format!("acquire {name}"))?;
+    Ok(file)
+}
+
+pub enum SwitchOutcome {
+    Activated,
+    RebootRequired,
+}
+
+pub fn switch(system: &Path) -> Result<SwitchOutcome> {
+    let _activation = lock("activation.lock")?;
+    let system = system.canonicalize()?;
+    let activate = system.join("bin/switch-to-configuration");
+    ensure!(
+        system.parent() == Some(Path::new("/nix/store")) && activate.is_file(),
+        "expected a built NixOS system closure"
+    );
+    let profile = system_profile();
+    let previous_link = fs::read_link(&profile)?;
+    let previous =
+        profile_number(util::path(&previous_link)?).context("unexpected system profile link")?;
+    let running_before = fs::canonicalize("/run/current-system")?;
+    let transaction = tempfile::tempdir_in(STATE)?;
+    let receipt = transaction.path().join("restore-profile");
+    let profile_path = util::path(&profile)?;
+    util::run(
+        "nix-env",
+        &["--profile", profile_path, "--set", util::path(&system)?],
+    )?;
+    let attempted_link = fs::read_link(&profile)?;
+    let status = Command::new(&activate)
+        .arg("switch")
+        .env(PROFILE_ROLLBACK_RECEIPT, &receipt)
+        .status()
+        .with_context(|| format!("run {}", activate.display()))?;
+    if status.success() {
+        return Ok(SwitchOutcome::Activated);
+    }
+    if status.code() == Some(100) {
+        return Ok(SwitchOutcome::RebootRequired);
+    }
+    // Only the boot hook can confirm that publication never started or was
+    // rolled back. An older hook, or an activation failure after the hook
+    // succeeds, must leave the profile in place for boot or recovery.
+    if fs::exists(receipt)?
+        && attempted_link != previous_link
+        && Path::new("/run/current-system")
+            .canonicalize()
+            .is_ok_and(|running| running == running_before)
+        && fs::read_link(&profile).is_ok_and(|selected| selected == attempted_link)
+        && profile
+            .canonicalize()
+            .is_ok_and(|selected| selected == system)
+    {
+        util::run(
+            "nix-env",
+            &[
+                "--profile",
+                profile_path,
+                "--switch-generation",
+                &previous.to_string(),
+            ],
+        )
+        .with_context(|| format!("activation failed ({status}); restoring the system profile"))?;
+    }
+    anyhow::bail!("{} switch failed ({status})", activate.display())
+}
+
+#[derive(PartialEq, Eq)]
+struct SystemGeneration {
+    system: PathBuf,
+    created: SystemTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GenerationRetention {
+    boot_entries: BTreeSet<u32>,
+    aging: Option<u32>,
+}
+
+fn profile_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("system-")?.strip_suffix("-link")?;
+    let number: u32 = digits.parse().ok()?;
+    (digits == number.to_string()).then_some(number)
+}
+
+fn retained_generations(
+    generations: &BTreeMap<u32, SystemGeneration>,
+    current: u32,
+    booted: &Path,
+    now: SystemTime,
+) -> Result<Option<GenerationRetention>> {
+    let active = &generations
+        .get(&current)
+        .context("missing system profile generation")?
+        .system;
+    let known_good = booted_generation(generations, current, booted)?;
+    let distinct = generations
+        .iter()
+        .filter(|(_, generation)| generation.system != *active && generation.system != booted);
+    let cutoff = now
+        .checked_sub(CHECKPOINT_AGE)
+        .context("checkpoint cutoff")?;
+    let checkpoint = distinct
+        .clone()
+        .filter(|(_, generation)| generation.created <= cutoff)
+        .max_by_key(|(number, generation)| (generation.created, **number));
+    let Some((&checkpoint, saved)) = checkpoint else {
+        return Ok(None);
+    };
+    // Keep one younger closure long enough to replace the checkpoint. Choosing
+    // the oldest eligible candidate lets it mature even during daily upgrades.
+    let candidate = distinct
+        .clone()
+        .filter(|(_, generation)| generation.system != saved.system && generation.created > cutoff)
+        .min_by_key(|(number, generation)| (generation.created, **number))
+        .map(|(&number, _)| number);
+    let mut boot_entries = BTreeSet::from([current, known_good, checkpoint]);
+    let aging = if current == known_good {
+        let spare = candidate.or_else(|| {
+            distinct
+                .rev()
+                .find(|(_, generation)| generation.system != saved.system)
+                .map(|(&number, _)| number)
+        });
+        boot_entries.extend(spare);
+        None
+    } else {
+        candidate
+    };
+    Ok(Some(GenerationRetention {
+        boot_entries,
+        aging,
+    }))
+}
+
+fn booted_generation(
+    generations: &BTreeMap<u32, SystemGeneration>,
+    current: u32,
+    booted: &Path,
+) -> Result<u32> {
+    if generations
+        .get(&current)
+        .is_some_and(|entry| entry.system == booted)
+    {
+        return Ok(current);
+    }
+    generations
+        .iter()
+        .rev()
+        .find_map(|(&number, generation)| (generation.system == booted).then_some(number))
+        .context("the booted system has no profile generation")
+}
+
+fn install_generations(
+    profile: &SystemProfile,
+    booted: &Path,
+    default: u32,
+    now: SystemTime,
+) -> Result<BTreeSet<u32>> {
+    let mut selected =
+        match retained_generations(&profile.generations, profile.current, booted, now)? {
+            Some(retention) => retention.boot_entries,
+            None => {
+                let active = &profile.generations[&profile.current].system;
+                let mut selected = BTreeSet::from([
+                    profile.current,
+                    booted_generation(&profile.generations, profile.current, booted)?,
+                ]);
+                selected.extend(
+                    profile
+                        .generations
+                        .iter()
+                        .filter(|(_, entry)| entry.system != *active && entry.system != booted)
+                        .min_by_key(|(number, entry)| (entry.created, **number))
+                        .map(|(&number, _)| number),
+                );
+                selected
+            }
+        };
+    selected.insert(default);
+    for &number in profile.generations.keys().rev() {
+        if selected.len() == INSTALL_GENERATION_LIMIT {
+            break;
+        }
+        selected.insert(number);
+    }
+    Ok(selected)
+}
+
+fn system_profile() -> PathBuf {
+    Path::new(PROFILES).join("system")
+}
+
+#[derive(PartialEq, Eq)]
+struct SystemProfile {
+    current: u32,
+    generations: BTreeMap<u32, SystemGeneration>,
+}
+
+impl SystemProfile {
+    fn read() -> Result<Self> {
+        let selected = fs::read_link(system_profile())?;
+        let current =
+            profile_number(util::path(&selected)?).context("unexpected system profile link")?;
+        let mut generations = BTreeMap::new();
+        for entry in fs::read_dir(PROFILES)? {
+            let entry = entry?;
+            if let Some(number) = entry.file_name().to_str().and_then(profile_number) {
+                let link = entry.path();
+                let metadata = fs::symlink_metadata(&link)?;
+                ensure!(
+                    metadata.is_symlink(),
+                    "not a generation link: {}",
+                    link.display()
+                );
+                generations.insert(
+                    number,
+                    SystemGeneration {
+                        system: fs::canonicalize(&link)?,
+                        created: metadata.modified()?,
+                    },
                 );
             }
-            config.recovery_identity.prepare(&keys[0])?;
-            install(&config, &keys)
+        }
+        Ok(Self {
+            current,
+            generations,
+        })
+    }
+
+    fn check_unchanged(&self) -> Result<()> {
+        ensure!(
+            Self::read()? == *self,
+            "system profile changed during generation pruning"
+        );
+        Ok(())
+    }
+
+    fn systems(&self, numbers: BTreeSet<u32>) -> Result<BTreeMap<u32, &Path>> {
+        numbers
+            .into_iter()
+            .map(|number| {
+                let generation = self
+                    .generations
+                    .get(&number)
+                    .with_context(|| format!("retained generation {number} has no profile link"))?;
+                Ok((number, generation.system.as_path()))
+            })
+            .collect()
+    }
+}
+
+fn prune_generations(config: &Config) -> Result<()> {
+    let profile = SystemProfile::read()?;
+    let booted = fs::canonicalize("/run/booted-system")?;
+    if fs::canonicalize("/run/current-system")? != fs::canonicalize(system_profile())? {
+        println!("Keeping all generations while the running system differs from the profile");
+        return Ok(());
+    }
+    let Some(GenerationRetention {
+        mut boot_entries,
+        aging,
+    }) = retained_generations(
+        &profile.generations,
+        profile.current,
+        &booted,
+        SystemTime::now(),
+    )?
+    else {
+        println!("Keeping all generations until a separate seven-day checkpoint is available");
+        return Ok(());
+    };
+    if fs::exists(LOADER_ONESHOT)? {
+        println!("Keeping all generations while a one-shot boot entry is armed");
+        return Ok(());
+    }
+
+    let entries = boot_entries_on(&config.esp, false)?;
+    let default = prune_default(&entries, &config.esp)?;
+    let default_path = default
+        .path
+        .as_deref()
+        .context("missing default boot image")?;
+    let default_number = image_generation(default_path).context("not a NixOS default image")?;
+    if boot_entries.insert(default_number) {
+        println!("Keeping pinned boot default generation {default_number} as well");
+    }
+    let retained = profile.systems(boot_entries)?;
+    let remove: Vec<_> = profile
+        .generations
+        .keys()
+        .filter(|number| !retained.contains_key(number) && aging != Some(**number))
+        .map(u32::to_string)
+        .collect();
+    let work = Path::new(STATE).join("prune-staging");
+    clear_staging_directory(&work)?;
+    fs::create_dir(&work)?;
+    let result = stage_prune(config, &profile, &retained, &work, default);
+    let cleanup = clear_staging_directory(&work);
+    result?;
+    cleanup?;
+
+    println!("Keeping signed Predator generations {:?}", retained.keys());
+    if let Some(number) = aging.filter(|n| !retained.contains_key(n)) {
+        println!("Keeping generation {number} in the profile as the next checkpoint");
+    }
+    if remove.is_empty() {
+        return Ok(());
+    }
+    profile.check_unchanged()?;
+    let path = system_profile();
+    let mut args = vec!["--profile", util::path(&path)?, "--delete-generations"];
+    args.extend(remove.iter().map(String::as_str));
+    util::run("nix-env", &args)
+}
+
+fn stage_generations(
+    config: &Config,
+    keys: &[PublicKey; 2],
+    retained: &BTreeMap<u32, &Path>,
+    work: &Path,
+    previous: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    let stage = work.join("esp");
+    let links = work.join("profiles");
+    fs::create_dir_all(&stage)?;
+    fs::create_dir(&links)?;
+    // Let Lanzaboote reuse the installed image identities and payloads. Its
+    // garbage collector can only see this private copy.
+    for path in previous {
+        let keep = if managed_image(path) {
+            let number = image_profile_number(path).context("unrecognized NixOS image on ESP")?;
+            retained.contains_key(&number)
+        } else {
+            true
+        };
+        if keep {
+            copy_file(path, &stage.join(path.strip_prefix(&config.esp)?))?;
         }
     }
+    let mut args = vec![util::path(&stage)?.to_owned()];
+    for (number, system) in retained {
+        let link = links.join(format!("system-{number}-link"));
+        std::os::unix::fs::symlink(system, &link)?;
+        args.push(util::path(&link)?.to_owned());
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    util::run(util::path(&config.installer)?, &args)?;
+    sign_esp(config, keys, &stage, retained)?;
+
+    boot_artifacts(&stage)?
+        .into_iter()
+        .map(|source| {
+            let target = config.esp.join(source.strip_prefix(&stage)?);
+            Ok((target, source))
+        })
+        .collect()
+}
+
+fn stage_prune(
+    config: &Config,
+    profile: &SystemProfile,
+    retained: &BTreeMap<u32, &Path>,
+    work: &Path,
+    default: &BootEntry,
+) -> Result<()> {
+    let previous = boot_artifacts(&config.esp)?;
+    let staged = stage_generations(config, &signing_keys()?, retained, work, &previous)?;
+    let default_path = default
+        .path
+        .as_deref()
+        .context("missing default boot image")?;
+    ensure!(
+        staged.contains_key(default_path),
+        "staged set would replace the current boot default"
+    );
+    // Test the effective default with both the union and the final set. In
+    // either state the exact current default must still win loader selection.
+    // The preview has the live loader settings and EFI variables.
+    let preview = work.join("preview");
+    copy_file(
+        &config.esp.join("loader/loader.conf"),
+        &preview.join("loader/loader.conf"),
+    )?;
+    for entry in managed_files(&config.esp.join("loader/entries"), |path| {
+        path.extension().is_some_and(|ext| ext == "conf")
+    })? {
+        copy_file(&entry, &preview.join(entry.strip_prefix(&config.esp)?))?;
+    }
+    let images = preview.join("EFI/Linux");
+    fs::create_dir_all(&images)?;
+    for path in managed_files(&config.esp.join("EFI/Linux"), |path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("efi"))
+    })? {
+        let target = images.join(path.file_name().context("boot image filename")?);
+        if let Some(source) = staged.get(&path) {
+            fs::hard_link(source, target)?;
+        } else {
+            copy_file(&path, &target)?;
+        }
+    }
+    for (target, source) in &staged {
+        if managed_image(target) && !previous.contains(target) {
+            fs::hard_link(
+                source,
+                images.join(target.file_name().context("boot image filename")?),
+            )?;
+        }
+    }
+    check_boot_selection(&preview, default, true)?;
+    for image in previous
+        .iter()
+        .filter(|path| managed_image(path) && !staged.contains_key(*path))
+    {
+        fs::remove_file(preview.join(image.strip_prefix(&config.esp)?))?;
+    }
+    check_boot_selection(&preview, default, true)?;
+    profile.check_unchanged()?;
+    check_boot_selection(&config.esp, default, false)?;
+    publish_generations(&config.esp, &staged)?;
+    profile.check_unchanged()?;
+    check_boot_selection(&config.esp, default, false)?;
+    retire_generations(&config.esp, &staged, &previous)
+}
+
+fn check_boot_selection(esp: &Path, default: &BootEntry, preview: bool) -> Result<()> {
+    ensure!(
+        !fs::exists(LOADER_ONESHOT)?
+            && prune_default(&boot_entries_on(esp, preview)?, esp)?.id == default.id,
+        "generation pruning would change the boot default"
+    );
+    Ok(())
+}
+
+fn prune_default<'a>(entries: &'a [BootEntry], esp: &Path) -> Result<&'a BootEntry> {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.is_default
+                && entry.path.as_deref().is_some_and(|path| {
+                    path.starts_with(esp.join("EFI/Linux")) && image_generation(path).is_some()
+                })
+        })
+        .context("cannot identify the installed Predator boot default")
 }
 
 impl RecoveryIdentity {
@@ -435,21 +924,43 @@ fn installed_images(esp: &Path) -> Result<BTreeSet<PathBuf>> {
     managed_files(&esp.join("EFI/Linux"), managed_image)
 }
 
-fn sign_esp(config: &Config, keys: &[PublicKey; 2]) -> Result<()> {
-    let mut count = 0;
-    for image in installed_images(&config.esp)? {
+fn image_generation(path: &Path) -> Option<u32> {
+    generation(path.file_name()?.to_str()?)
+}
+
+fn image_profile_number(path: &Path) -> Option<u32> {
+    generation_parts(path.file_name()?.to_str()?).map(|(number, _)| number)
+}
+
+fn sign_esp(
+    config: &Config,
+    keys: &[PublicKey; 2],
+    esp: &Path,
+    retained: &BTreeMap<u32, &Path>,
+) -> Result<()> {
+    let mut signed = BTreeSet::new();
+    for image in installed_images(esp)? {
         let image_bytes = fs::read(&image)?;
         let sections = sections(&image_bytes)?;
         let cmdline = std::str::from_utf8(sections.get(".cmdline").context("UKI cmdline")?)?
             .trim_end_matches('\0');
-        if !cmdline.split_whitespace().any(|v| v == MARKER)
-            || cmdline.contains("initcall_blacklist=crb_acpi_driver_init")
-        {
-            continue;
+        let authenticated = cmdline.split_whitespace().any(|v| v == MARKER)
+            && !cmdline.contains("initcall_blacklist=crb_acpi_driver_init");
+        let regular = image_generation(&image);
+        let number = image_profile_number(&image).context("unrecognized staged image")?;
+        let system = retained
+            .get(&number)
+            .context("unexpected staged generation")?;
+        if regular.is_some() {
+            ensure_image_system(cmdline, system)?;
         }
         verify_image(config, &image)?;
+        if !authenticated {
+            authenticated_payloads(&sections, esp)?;
+            continue;
+        }
         let work = tempfile::tempdir()?;
-        let args = inputs(&sections, &config.esp, work.path())?;
+        let args = inputs(&sections, esp, work.path())?;
         let sign = |authority: Authority, key: &PublicKey| -> Result<PolicySignature> {
             let signed: SignatureSet<[PolicySignature; 1]> =
                 serde_json::from_slice(&util::command_output(
@@ -478,10 +989,164 @@ fn sign_esp(config: &Config, keys: &[PublicKey; 2]) -> Result<()> {
             &serde_json::to_vec(&SignatureSet { sha256: signatures })?,
         )?;
         println!("Authorized {} for initrd/early-host", image.display());
-        count += 1;
+        if let Some(number) = regular {
+            ensure!(
+                signed.insert(number),
+                "multiple staged images for generation {number}"
+            );
+        }
     }
-    ensure!(count > 0, "no authenticated Predator generations installed");
-    util::run("sync", &["-f", util::path(&config.esp)?])
+    ensure!(
+        retained.keys().all(|number| signed.contains(number)),
+        "not all retained boot generations received signatures; signed {signed:?}"
+    );
+    sync_esp(esp)
+}
+
+fn ensure_image_system(cmdline: &str, system: &Path) -> Result<()> {
+    let mut init = cmdline
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix("init="));
+    ensure!(
+        init.next().map(Path::new) == Some(system.join("init").as_path()) && init.next().is_none(),
+        "boot image does not start the expected system {}",
+        system.display()
+    );
+    Ok(())
+}
+
+fn sync_esp(esp: &Path) -> Result<()> {
+    util::run("sync", &["-f", util::path(esp)?])
+}
+
+fn publish_generations(esp: &Path, staged: &BTreeMap<PathBuf, PathBuf>) -> Result<()> {
+    let mut images = Vec::new();
+    let mut dependencies = Vec::new();
+    for (target, source) in staged {
+        let installed = boot_file_present(source, target)?;
+        if managed_image(source) {
+            if !installed {
+                images.push((source.clone(), target.clone(), None));
+            }
+            let credential = companion(source);
+            let destination = companion(target);
+            if fs::exists(&credential)?
+                && (!installed || !boot_file_present(&credential, &destination)?)
+            {
+                dependencies.push((
+                    credential,
+                    destination,
+                    (!installed).then_some(target.as_path()),
+                ));
+            }
+        } else if !installed {
+            dependencies.push((source.clone(), target.clone(), None));
+        }
+    }
+
+    // Use same-filesystem temporary files outside the boot entry directory.
+    // A killed run may leave this directory behind, but it contains no entries.
+    let temporary = esp.join(".predator-publish");
+    clear_staging_directory(&temporary)?;
+    let publish = |files: Vec<(PathBuf, PathBuf, Option<&Path>)>| -> Result<()> {
+        for (source, target, unpublished_image) in files {
+            fs::create_dir_all(&temporary)?;
+            fs::create_dir_all(target.parent().context("boot publication parent")?)?;
+            let mut file = NamedTempFile::new_in(&temporary)?;
+            io::copy(&mut fs::File::open(&source)?, file.as_file_mut())?;
+            file.as_file().sync_all()?;
+            if let Some(image) = unpublished_image {
+                // A failed attempt can leave a credential for an image that
+                // was never published. Regenerating that image can change its
+                // measured initrd, so the orphan may need to be replaced.
+                ensure!(
+                    !fs::exists(image)?,
+                    "boot image appeared during publication"
+                );
+                file.persist(target)?;
+            } else if !boot_file_present(&source, &target)? {
+                // FAT lacks hard links. Recheck under the boot lock before
+                // renaming to the unused destination.
+                file.persist(target)?;
+            }
+        }
+        Ok(())
+    };
+    publish(dependencies)?;
+    sync_esp(esp)?;
+    publish(images)?;
+    sync_esp(esp)?;
+    clear_staging_directory(&temporary)
+}
+
+fn boot_file_present(source: &Path, target: &Path) -> Result<bool> {
+    if !fs::exists(target)? {
+        return Ok(false);
+    }
+    // Keep even the existing credentials byte-for-byte; never replace live
+    // boot files in place during pruning.
+    ensure!(
+        payload_hash(source)? == payload_hash(target)?,
+        "different data at existing boot path {}",
+        target.display()
+    );
+    Ok(true)
+}
+
+fn retire_generations(
+    esp: &Path,
+    staged: &BTreeMap<PathBuf, PathBuf>,
+    previous: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let obsolete: Vec<_> = previous
+        .iter()
+        .filter(|path| !staged.contains_key(*path))
+        .collect();
+    for image in obsolete.iter().filter(|path| managed_image(path)) {
+        fs::remove_file(image)?;
+    }
+    // Durable removal of menu entries must precede deletion of their
+    // credentials and payloads, which may have been shared.
+    sync_esp(esp)?;
+    for path in obsolete.into_iter().filter(|path| !managed_image(path)) {
+        fs::remove_file(path)?;
+    }
+    retire_unreferenced_companions(esp, staged)?;
+    sync_esp(esp)
+}
+
+fn clear_staging_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn retire_unreferenced_companions(esp: &Path, retained: &BTreeMap<PathBuf, PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(esp.join("EFI/Linux"))? {
+        let entry = entry?;
+        let directory = entry.path();
+        let image = directory.with_extension("");
+        if entry.file_type()?.is_dir()
+            && directory.extension().is_some_and(|ext| ext == "extra")
+            && image_profile_number(&image).is_some()
+            && managed_image(&image)
+            && !retained.contains_key(&image)
+        {
+            match fs::remove_file(directory.join(CREDENTIAL)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            match fs::remove_dir(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_image(config: &Config, image: &Path) -> Result<()> {
@@ -507,6 +1172,19 @@ struct BootEntry {
     path: Option<PathBuf>,
     #[serde(rename = "isDefault")]
     is_default: bool,
+}
+
+fn boot_entries_on(esp: &Path, preview: bool) -> Result<Vec<BootEntry>> {
+    let mut command = Command::new("bootctl");
+    command
+        .args(["list", "--json=short", "--esp-path"])
+        .arg(esp);
+    if preview {
+        command.env("SYSTEMD_RELAX_ESP_CHECKS", "1");
+    }
+    Ok(serde_json::from_slice(&util::command_output(
+        &mut command,
+    )?)?)
 }
 
 /// The image to preserve: the one the next boot would actually use.
@@ -544,22 +1222,18 @@ fn boot_image<'a>(entries: &'a [BootEntry], esp: &Path) -> Result<&'a BootEntry>
 /// for specialisation images. A plain image is what a wildcard default picks in
 /// practice, since only its hex hash follows the generation number.
 fn generation(id: &str) -> Option<u32> {
+    let (number, suffix) = generation_parts(id)?;
+    (!suffix.contains("specialisation-")).then_some(number)
+}
+
+fn generation_parts(id: &str) -> Option<(u32, &str)> {
     let rest = id.strip_prefix("nixos-generation-")?;
-    let (number, _) = rest.split_once('-')?;
-    if rest.contains("-specialisation-") {
-        return None;
-    }
-    number.parse().ok()
+    let (number, suffix) = rest.split_once('-')?;
+    Some((number.parse().ok()?, suffix))
 }
 
 impl BootSnapshot {
-    fn capture(config: &Config) -> Result<Self> {
-        let entries: Vec<BootEntry> = serde_json::from_slice(&util::command_output(
-            Command::new("bootctl")
-                .args(["list", "--json=short", "--esp-path"])
-                .arg(&config.esp),
-        )?)?;
-        let default = boot_image(&entries, &config.esp)?;
+    fn capture(config: &Config, default: &BootEntry) -> Result<Self> {
         let image = default
             .path
             .as_deref()
@@ -601,8 +1275,15 @@ impl BootSnapshot {
     }
 
     fn restore_files(&self, esp: &Path) -> Result<()> {
-        // Preserve the actual default image and payloads, even if repeated failed
-        // updates moved its generation outside Lanzaboote's retention window.
+        let restore = |source: &Path, target: &Path| -> Result<()> {
+            let bytes = fs::read(source)?;
+            if !fs::exists(target)? || fs::read(target)? != bytes {
+                fs::create_dir_all(target.parent().context("boot restore parent")?)?;
+                util::atomic_write(target, &bytes)?;
+            }
+            Ok(())
+        };
+        let mut images = Vec::new();
         let mut companions = Vec::new();
         for directory in ["EFI/nixos", "EFI/Linux"] {
             for entry in fs::read_dir(self.work.path().join(directory))? {
@@ -611,7 +1292,11 @@ impl BootSnapshot {
                 let target = esp.join(source.strip_prefix(self.work.path())?);
                 let kind = entry.file_type()?;
                 if kind.is_file() {
-                    copy_file(&source, &target)?;
+                    if directory == "EFI/Linux" {
+                        images.push((source, target));
+                    } else {
+                        restore(&source, &target)?;
+                    }
                 } else {
                     ensure!(
                         directory == "EFI/Linux"
@@ -625,20 +1310,20 @@ impl BootSnapshot {
             }
         }
         for (source, target) in companions {
-            if fs::exists(target.with_extension(""))? {
-                fs::create_dir_all(&target)?;
-                util::atomic_write(
-                    &target.join(CREDENTIAL),
-                    &fs::read(source.join(CREDENTIAL))?,
-                )?;
+            let image = target.with_extension("");
+            if fs::exists(&image)? || images.iter().any(|(_, path)| *path == image) {
+                restore(&source.join(CREDENTIAL), &target.join(CREDENTIAL))?;
             }
         }
-        Ok(())
+        sync_esp(esp)?;
+        for (source, target) in images {
+            restore(&source, &target)?;
+        }
+        sync_esp(esp)
     }
 
     fn restore(&self, config: &Config) -> Result<()> {
-        // Reclaim the failed update before copying the protected default back.
-        // Otherwise upstream GC can replace its payloads and exhaust the ESP.
+        // Reclaim the failed update before restoring the protected default.
         self.discard_new_artifacts(&config.esp)?;
         self.restore_files(&config.esp)?;
         fs::create_dir_all(config.esp.join("loader"))?;
@@ -655,19 +1340,24 @@ impl BootSnapshot {
     }
 
     fn discard_new_artifacts(&self, esp: &Path) -> Result<()> {
-        for artifact in boot_artifacts(esp)?.difference(&self.artifacts) {
-            if managed_image(artifact) {
-                let directory = companion(artifact)
-                    .parent()
-                    .context("companion directory")?
-                    .to_owned();
-                if fs::exists(&directory)? {
-                    fs::remove_dir_all(directory)?;
-                }
-            }
-            fs::remove_file(artifact)?;
+        let installed = boot_artifacts(esp)?;
+        let new: Vec<_> = installed.difference(&self.artifacts).collect();
+        for image in new.iter().filter(|path| managed_image(path)) {
+            fs::remove_file(image)?;
         }
-        Ok(())
+        sync_esp(esp)?;
+        for artifact in new {
+            if !managed_image(artifact) {
+                fs::remove_file(artifact)?;
+                continue;
+            }
+            let credential = companion(artifact);
+            let directory = credential.parent().context("companion directory")?;
+            if fs::exists(directory)? {
+                fs::remove_dir_all(directory)?;
+            }
+        }
+        sync_esp(esp)
     }
 }
 
@@ -696,10 +1386,81 @@ fn boot_default(config: &Config, entry: &str) -> Result<()> {
     )
 }
 
-fn install(config: &Config, keys: &[PublicKey; 2]) -> Result<()> {
-    let snapshot = BootSnapshot::capture(config)?;
-    let result =
-        util::run(util::path(&config.installer)?, &[]).and_then(|()| sign_esp(config, keys));
+fn install(config: &Config, esp_changed: &mut bool) -> Result<()> {
+    ensure!(
+        !fs::exists(LOADER_ONESHOT)?,
+        "consume or clear the one-shot boot entry before installing a new system"
+    );
+    let keys = signing_keys()?;
+    for (authority, key) in Authority::ALL.into_iter().zip(&keys) {
+        println!(
+            "{} authority SHA256={}",
+            authority.name(),
+            key.fingerprint()
+        );
+    }
+    config.recovery_identity.prepare(&keys[0])?;
+    let profile = SystemProfile::read()?;
+    let entries = boot_entries_on(&config.esp, false)?;
+    let default = boot_image(&entries, &config.esp)?;
+    let default_image = default
+        .path
+        .as_deref()
+        .context("missing default boot image")?;
+    let generations = install_generations(
+        &profile,
+        &fs::canonicalize("/run/booted-system")?,
+        image_profile_number(default_image).context("default image has no system generation")?,
+        SystemTime::now(),
+    )?;
+    let retained = profile.systems(generations)?;
+    let snapshot = BootSnapshot::capture(config, default)?;
+    let stage = snapshot.work.path().join("esp");
+    for path in LOADER_IMAGES {
+        let installed = config.esp.join(path);
+        if fs::exists(&installed)? {
+            copy_file(&installed, &stage.join(path))?;
+        }
+    }
+    let staged = stage_generations(
+        config,
+        &keys,
+        &retained,
+        snapshot.work.path(),
+        &snapshot.artifacts,
+    )?;
+    ensure!(
+        staged.contains_key(default_image),
+        "staged install would lose the previous boot default"
+    );
+    for path in LOADER_IMAGES {
+        verify_image(config, &stage.join(path))?;
+    }
+    profile.check_unchanged()?;
+    ensure!(
+        !fs::exists(LOADER_ONESHOT)?,
+        "one-shot boot entry changed during install"
+    );
+
+    *esp_changed = true;
+    let result = (|| {
+        publish_generations(&config.esp, &staged)?;
+        for path in LOADER_IMAGES.into_iter().chain(["loader/loader.conf"]) {
+            let target = config.esp.join(path);
+            let bytes = fs::read(stage.join(path))?;
+            if !fs::exists(&target)? || fs::read(&target)? != bytes {
+                fs::create_dir_all(target.parent().context("bootloader file parent")?)?;
+                util::atomic_write(&target, &bytes)?;
+            }
+        }
+        sync_esp(&config.esp)?;
+        profile.check_unchanged()?;
+        ensure!(
+            !fs::exists(LOADER_ONESHOT)?,
+            "one-shot boot entry changed during install"
+        );
+        retire_generations(&config.esp, &staged, &snapshot.artifacts)
+    })();
     if let Err(error) = result {
         if let Err(restore) = snapshot.restore(config) {
             let retained = snapshot.work.keep();
@@ -708,6 +1469,7 @@ fn install(config: &Config, keys: &[PublicKey; 2]) -> Result<()> {
                 retained.display()
             )));
         }
+        *esp_changed = false;
         snapshot
             .work
             .close()
@@ -727,6 +1489,10 @@ fn install(config: &Config, keys: &[PublicKey; 2]) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     snapshot.work.close()?;
+    println!(
+        "Installed signed Predator generations {:?}",
+        retained.keys()
+    );
     Ok(())
 }
 
@@ -999,6 +1765,213 @@ fn audit(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn generation_fixture(
+        now: SystemTime,
+        entries: &[(u32, &str, u64)],
+    ) -> BTreeMap<u32, SystemGeneration> {
+        entries
+            .iter()
+            .map(|&(number, system, hours)| {
+                (
+                    number,
+                    SystemGeneration {
+                        system: system.into(),
+                        created: now - Duration::from_secs(hours * 3600),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retains_the_booted_system_and_newest_checkpoint_at_least_seven_days_old() {
+        let now = SystemTime::now();
+        let generations = generation_fixture(
+            now,
+            &[
+                (226, "booted", 200),
+                (227, "older", 180),
+                (228, "checkpoint", 168),
+                (229, "too-young", 167),
+                (230, "booted", 8),
+                (231, "newer-candidate", 3),
+                (232, "current", 0),
+            ],
+        );
+        assert_eq!(
+            retained_generations(&generations, 232, Path::new("booted"), now).unwrap(),
+            Some(GenerationRetention {
+                boot_entries: BTreeSet::from([228, 230, 232]),
+                aging: Some(229),
+            })
+        );
+        assert_eq!(
+            retained_generations(
+                &generations,
+                232,
+                Path::new("booted"),
+                now + Duration::from_secs(3600),
+            )
+            .unwrap(),
+            Some(GenerationRetention {
+                boot_entries: BTreeSet::from([229, 230, 232]),
+                aging: Some(231),
+            })
+        );
+    }
+
+    #[test]
+    fn waits_for_a_distinct_checkpoint_and_requires_a_booted_profile() {
+        let now = SystemTime::now();
+        let generations = generation_fixture(
+            now,
+            &[
+                (226, "booted", 200),
+                (230, "current", 180),
+                (231, "recent", 167),
+                (232, "current", 0),
+            ],
+        );
+        assert_eq!(
+            retained_generations(&generations, 232, Path::new("booted"), now).unwrap(),
+            None
+        );
+        assert!(retained_generations(&generations, 232, Path::new("untracked"), now).is_err());
+    }
+
+    #[test]
+    fn keeps_an_extra_recent_rollback_when_the_current_system_is_boot_proven() {
+        let now = SystemTime::now();
+        let generations = generation_fixture(
+            now,
+            &[
+                (226, "old", 200),
+                (228, "checkpoint", 170),
+                (229, "recent", 18),
+                (230, "booted", 0),
+            ],
+        );
+        assert_eq!(
+            retained_generations(&generations, 230, Path::new("booted"), now).unwrap(),
+            Some(GenerationRetention {
+                boot_entries: BTreeSet::from([228, 229, 230]),
+                aging: None,
+            })
+        );
+    }
+
+    #[test]
+    fn normal_install_bounds_the_menu_even_when_pruning_waits_for_a_checkpoint() -> Result<()> {
+        let now = SystemTime::now();
+        let profile = SystemProfile {
+            current: 240,
+            generations: generation_fixture(
+                now,
+                &[
+                    (226, "booted", 200),
+                    (230, "next-checkpoint", 150),
+                    (232, "pinned-default", 100),
+                    (237, "recent", 15),
+                    (238, "newer", 10),
+                    (239, "newest-rollback", 5),
+                    (240, "current", 0),
+                ],
+            ),
+        };
+        assert_eq!(
+            install_generations(&profile, Path::new("booted"), 232, now)?,
+            BTreeSet::from([226, 230, 232, 239, 240])
+        );
+        assert_eq!(
+            install_generations(&profile, Path::new("booted"), 232, now + CHECKPOINT_AGE)?,
+            BTreeSet::from([226, 232, 238, 239, 240])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_new_entries_before_retiring_old_boot_files() -> Result<()> {
+        let esp = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
+        let old_image = esp.path().join("EFI/Linux/nixos-generation-226-a.efi");
+        let old_payload = esp.path().join("EFI/nixos/initrd-old");
+        let keep_payload = esp.path().join("EFI/nixos/kernel-shared");
+        let new_image = esp.path().join("EFI/Linux/nixos-generation-230-b.efi");
+        let loader = esp.path().join("loader/loader.conf");
+        for path in [
+            &old_image,
+            &old_payload,
+            &keep_payload,
+            &companion(&old_image),
+            &loader,
+        ] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"original")?;
+        }
+        let image_source = stage.path().join(new_image.file_name().unwrap());
+        fs::create_dir_all(companion(&image_source).parent().unwrap())?;
+        fs::write(&image_source, b"new signed UKI")?;
+        fs::write(companion(&image_source), b"new TPM signature")?;
+        fs::create_dir_all(companion(&new_image).parent().unwrap())?;
+        fs::write(companion(&new_image), b"orphaned TPM signature")?;
+        let payload = stage.path().join("shared-kernel");
+        fs::write(&payload, b"original")?;
+        let staged = BTreeMap::from([
+            (new_image.clone(), image_source),
+            (keep_payload.clone(), payload),
+        ]);
+        let previous = boot_artifacts(esp.path())?;
+
+        publish_generations(esp.path(), &staged)?;
+        assert_eq!(fs::read(companion(&new_image))?, b"new TPM signature");
+        assert!(old_image.exists() && companion(&old_image).exists() && old_payload.exists());
+
+        publish_generations(esp.path(), &staged)?; // Resume after interrupting before retirement.
+        retire_generations(esp.path(), &staged, &previous)?;
+        assert!(!old_image.exists() && !companion(&old_image).exists() && !old_payload.exists());
+        assert!(new_image.exists() && keep_payload.exists());
+        assert_eq!(fs::read(loader)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_changed_boot_file_before_publishing_new_entries() -> Result<()> {
+        let esp = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
+        let current = esp.path().join("EFI/Linux/nixos-generation-230-a.efi");
+        let addition = esp.path().join("EFI/Linux/nixos-generation-226-b.efi");
+        let source = stage.path().join("nixos-generation-230-a.efi");
+        fs::create_dir_all(companion(&source).parent().unwrap())?;
+        fs::create_dir_all(companion(&current).parent().unwrap())?;
+        fs::write(&source, b"UKI")?;
+        fs::write(&current, b"UKI")?;
+        fs::write(companion(&source), b"expected signature")?;
+        fs::write(companion(&current), b"unrecognized signature")?;
+        let staged = BTreeMap::from([
+            (addition.clone(), source.clone()),
+            (current.clone(), source),
+        ]);
+
+        assert!(publish_generations(esp.path(), &staged).is_err());
+        assert!(!addition.exists() && !companion(&addition).exists());
+        assert_eq!(fs::read(companion(&current))?, b"unrecognized signature");
+        Ok(())
+    }
+
+    #[test]
+    fn boot_image_identity_requires_the_exact_system_init() {
+        let system = Path::new("/nix/store/current");
+        assert!(ensure_image_system("quiet init=/nix/store/current/init", system).is_ok());
+        assert!(ensure_image_system("quiet init=/nix/store/stale/init", system).is_err());
+        assert!(
+            ensure_image_system(
+                "init=/nix/store/current/init init=/nix/store/stale/init",
+                system
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn phase_measurements_use_native_fields_without_unit_attribution() {

@@ -25,11 +25,10 @@ let
   );
   upstreamInstall = pkgs.writeShellScript "predator-lanzaboote-install" ''
     export PATH="${config.systemd.package}/lib/systemd:$PATH"
-    ${cfg.installCommand} \
+    exec ${cfg.installCommand} \
       --public-key=${lib.escapeShellArg cfg.publicKeyFile} \
       --private-key=${lib.escapeShellArg cfg.privateKeyFile} \
-      ${lib.escapeShellArg config.boot.loader.efi.efiSysMountPoint} \
-      /nix/var/nix/profiles/system-*-link
+      "$@"
   '';
   runtimeConfig = pkgs.writers.writeJSON "predator-boot.json" {
     esp = config.boot.loader.efi.efiSysMountPoint;
@@ -46,6 +45,7 @@ let
       pkgs.openssl
       pkgs.openssh
       pkgs.cryptsetup
+      config.nix.package
       config.systemd.package
       pkgs.sbsigntool
     ];
@@ -62,7 +62,12 @@ in
       exec ${tool}/bin/predator-boot install
     ''
   );
-  boot.lanzaboote.configurationLimit = 5;
+  # Prune by boot status and age rather than discarding older fallbacks.
+  boot.lanzaboote.configurationLimit = null;
+  systemd.services.nix-gc = {
+    # A deferred or failed boot check must not stop ordinary store GC.
+    serviceConfig.ExecStartPre = "-${tool}/bin/predator-boot prune-generations";
+  };
   boot.kernelParams = lib.mkIf enabled [ "predator.authenticated-boot=1" ];
   boot.initrd.systemd.tpm2.pcrphases.enable = enabled;
   systemd.tpm2.pcrphases.enable = enabled;
