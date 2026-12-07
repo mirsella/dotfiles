@@ -139,7 +139,7 @@ assert lib.assertMsg (
   && backupNames == [ "backup1" "backup3" "backup4" ]
   && builtins.attrNames disks == [ "ssd" "tank1" "tank2" "tank3" "tank4" ]
   && layout.disko.devices.zpool.backups.mode == "raidz"
-  && builtins.attrNames layout.disko.devices.zpool.tank.datasets == [ "archive" ]
+  && builtins.attrNames layout.disko.devices.zpool.tank.datasets == [ "archive" "scratch" ]
   && builtins.attrNames layout.disko.devices.zpool.backups.datasets == [ "data" "data/recovery" ]
   && server.fileSystems."/srv/backup".device == "backups/data"
   && lib.all (name:
@@ -197,6 +197,7 @@ assert lib.assertMsg (
   capacityPolicy.pools == [ "backups" "fast" "tank" ]
   && capacityPolicy.warning_percent == 75
   && capacityPolicy.critical_percent == 90
+  && capacityPolicy.root_filesystem == { warning_percent = 70; critical_percent = 90; }
   && capacityPolicy.reminder_hours == 24
   && capacityPolicy.key_file == server.sops.secrets.nextcloud-resend.path
   && lib.hasInfix " zfs-capacity /etc/zfs-capacity.json"
@@ -205,7 +206,7 @@ assert lib.assertMsg (
   && server.systemd.services.zfs-capacity-alerts.serviceConfig.ProtectSystem == "strict"
   && server.systemd.timers.zfs-capacity-alerts.timerConfig.OnCalendar == "*:0/5"
   && server.systemd.timers.zfs-capacity-alerts.timerConfig.Persistent
-) "All pools must have persistent, non-destructive 75/80 percent capacity alerts with five-minute checks";
+) "Root and all pools must have persistent, non-destructive capacity alerts at their own thresholds";
 assert lib.assertMsg (
   lib.hasSuffix "/bin/gtrash put" server.environment.shellAliases.rm
   && lib.all (name:
@@ -247,6 +248,19 @@ assert lib.assertMsg (
   ) [ "restic-backups-fast" "restic-check" ]
   && lib.all (dataset: dataset.recursive) (builtins.attrValues server.services.sanoid.datasets)
 ) "The SSD pool must be backed up nightly by restic from a throwaway snapshot, while HDD datasets keep their reliable sanoid snapshots";
+assert lib.assertMsg (
+  let
+    scratch = server.fileSystems."/home/mirsella/dev/scratch";
+    dataset = layout.disko.devices.zpool.tank.datasets.scratch;
+  in
+    scratch.device == "tank/scratch"
+    && scratch.fsType == "zfs"
+    && !(scratch.neededForBoot)
+    && builtins.elem "nofail" scratch.options
+    && dataset.options.mountpoint == "legacy"
+    && !(dataset.options ? quota)
+    && !(server.services.sanoid.datasets ? "tank/scratch")
+) "Build scratch must have a direct legacy mount without a dataset quota, outside the boot, snapshot and backup requirements";
 assert lib.assertMsg (
   lib.all (name:
     server.systemd.services.${name}.serviceConfig.UMask == "0077"

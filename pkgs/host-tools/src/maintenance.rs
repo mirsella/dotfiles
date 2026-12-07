@@ -66,7 +66,7 @@ fn btrfs_usage(path: &Path) -> Result<BtrfsUsage> {
     )?)
 }
 
-fn statvfs(path: &Path) -> Result<libc::statvfs> {
+pub(crate) fn statvfs(path: &Path) -> Result<libc::statvfs> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     let mut stats = MaybeUninit::<libc::statvfs>::uninit();
     // statvfs initializes the structure only on success; the CString stays live.
@@ -77,7 +77,7 @@ fn statvfs(path: &Path) -> Result<libc::statvfs> {
     Ok(unsafe { stats.assume_init() })
 }
 
-fn available_bytes(stats: &libc::statvfs) -> Result<u64> {
+pub(crate) fn available_bytes(stats: &libc::statvfs) -> Result<u64> {
     (stats.f_bavail as u64)
         .checked_mul(stats.f_frsize as u64)
         .context("filesystem available-byte count overflowed")

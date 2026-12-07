@@ -1149,6 +1149,13 @@ RAIDZ1 pools:
 - `tank` uses a roughly 750 GB section of each HDD: the Seagate 1 TB, Toshiba
   750 GB and two WD 1 TB drives. Nominal usable capacity is about 2.25 TB before
   ZFS overhead and reserved space. `tank/archive` mounts at `/srv/data/archive`.
+- `tank/scratch` mounts at `/home/mirsella/dev/scratch` without a dataset quota.
+  It is excluded from snapshots and backups. Sweep still manages its workspaces.
+  When provisioning or restoring the mount, make the empty directory on
+  the root filesystem `root:root` with mode `0555` before mounting. After
+  `findmnt -n -o SOURCE -M /home/mirsella/dev/scratch` confirms `tank/scratch`,
+  set the mounted directory's owner to `mirsella`. This makes builds fail
+  rather than fill the root filesystem if `tank` is unavailable.
 - `backups` uses the remaining roughly 250 GB sections of the three 1 TB HDDs.
   Nominal usable capacity is about 500 GB. `backups/data` mounts at `/srv/backup`,
   with `backups/data/recovery` mounted separately at `/srv/backup/recovery`.
@@ -1185,9 +1192,10 @@ Nextcloud. The kernel-journal watcher also sends USB connection errors to Telegr
 All three pools receive a monthly scrub; Sanoid retains daily and weekly snapshots.
 These snapshots and database dumps are on-machine backups, not off-machine copies.
 
-`zfs-capacity-alerts` checks all three pools every five minutes and emails at
-75% and 90% usage. It uses each pool root's `used / (used + available)`, including
-child datasets and snapshots, rather than RAIDZ raw/parity allocation.
+`zfs-capacity-alerts` checks `/` and all three pools every five minutes. It emails
+at 70% and 90% usage for `/`, and at 75% and 90% for each pool. Usage is
+`used / (used + available)`: the root check excludes reserved free blocks as
+`df` does, and pool figures include child datasets and snapshots.
 Persistent alerts repeat daily; each alert level clears five percentage points
 below its threshold. State is root-only under `/var/lib/zfs-capacity-alerts`.
 The monitor never deletes data or changes retention.

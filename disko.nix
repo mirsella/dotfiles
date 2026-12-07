@@ -97,6 +97,7 @@
           rootFsOptions = commonRootFsOptions;
           datasets = {
             archive = zfsFs "/srv/data/archive";
+            scratch = zfsFs "/home/mirsella/dev/scratch";
           };
         };
         backups = {

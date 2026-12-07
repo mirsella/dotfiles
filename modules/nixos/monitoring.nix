@@ -42,6 +42,10 @@ let
     pools = builtins.attrNames (import ../../disko.nix).disko.devices.zpool;
     warning_percent = 75;
     critical_percent = 90;
+    root_filesystem = {
+      warning_percent = 70;
+      critical_percent = 90;
+    };
     reminder_hours = 24;
     key_file = config.sops.secrets.nextcloud-resend.path;
     inherit recipient;
@@ -79,7 +83,7 @@ in
     };
   };
   systemd.services.zfs-capacity-alerts = {
-    description = "Email ZFS pool capacity warnings before storage fills";
+    description = "Email root filesystem and ZFS pool capacity warnings";
     wants = [ "network-online.target" ];
     after = [ "network-online.target" "sops-install-secrets.service" "zfs-import.target" ];
     serviceConfig = {
