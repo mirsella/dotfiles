@@ -1,4 +1,4 @@
-{ lib, rustPlatform, fetchgit }:
+{ lib, rustPlatform, fetchgit, sqlite }:
 rustPlatform.buildRustPackage {
   pname = "protonmail-cli";
   version = "0.1.2-unstable-2026-10-01";
@@ -10,6 +10,9 @@ rustPlatform.buildRustPackage {
   cargoHash = "sha256-VZzI/Xvxu4DTZXNw6RXBHd5p56MdQmRhb0qwynmQnNo=";
   # Only the CLI, not the MCP server.
   cargoBuildFlags = [ "--bin" "protonmail-cli" ];
+  # rusqlite links the system libsqlite3; newer nixos-unstable no longer puts
+  # it on the linker path implicitly.
+  buildInputs = [ sqlite ];
   doCheck = false; # tests hit the live Proton API and need credentials
   # Unmerged upstream PR #3 (HV/CAPTCHA + TOTP login flow). Code-only hunks;
   # CHANGELOG/README/docs hunks excluded. Drop when merged upstream.

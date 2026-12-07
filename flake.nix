@@ -89,13 +89,16 @@
       overlays = [
         inputs.neovim-nightly-overlay.overlays.default
         inputs.rust-overlay.overlays.default
-        # nixos-unstable still packages websockify with a test that newer
-        # jwcrypto rejects. Carry upstream's fix until the channel catches up.
+        # Older nixos-unstable packages websockify with a test that newer
+        # jwcrypto rejects. Carry upstream's fix until the locked channel has it;
+        # newer channels already apply the same patch.
         (final: prev: {
           python3 = prev.python3.override {
             packageOverrides = _: pyPrev: {
               websockify = pyPrev.websockify.overridePythonAttrs (old: {
-                patches = (old.patches or []) ++ [
+                patches = (old.patches or []) ++ prev.lib.optionals (!prev.lib.any
+                  (patch: prev.lib.hasSuffix "replace-test-symmetric-key.patch" (toString patch))
+                  (old.patches or [])) [
                   (prev.fetchpatch {
                     name = "replace-test-symmetric-key.patch";
                     url = "https://github.com/novnc/websockify/commit/f1e281d2c446380a0a8af7575a92b23ad65c6d4d.patch";

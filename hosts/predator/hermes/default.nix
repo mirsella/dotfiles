@@ -89,6 +89,17 @@ let
     paths = with pkgs; [ bashInteractive coreutils findutils gnugrep gnused gawk git ripgrep curl jq python3 nodejs_22 cacert accountTools openssh chezmoi sudo nix sleev ];
   };
   upstreamPackage = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.messaging;
+  # Hermes patches patchelf for a 0.19.2 header bug, but nixos-unstable reverted
+  # to 0.15.2, where that patch does not apply and the nightly refreshed build
+  # fails. 0.15.2 predates the bug, so use it unpatched until nixpkgs moves on.
+  pmPatchelf =
+    if lib.versionOlder pkgs.patchelf.version "0.19" then
+      pkgs.patchelf // { overrideAttrs = _: pkgs.patchelf; }
+    else
+      pkgs.patchelf;
+  pmPackages = lib.filterAttrs (_: lib.isDerivation) (
+    pkgs.callPackage "${inputs.hermes-agent}/nix/pm-packages.nix" { patchelf = pmPatchelf; }
+  );
   hermesLock = builtins.fromJSON (builtins.readFile ../../../flake.lock);
   pinnedHermes = hermesLock.nodes.${hermesLock.nodes.${hermesLock.root}.inputs.hermes-agent};
   releaseTag = inputs.hermes-release-stamp.releaseTag or (
@@ -163,6 +174,7 @@ let
   # Apply the runtime patches to upstream's Python wheel.
   package = (upstreamPackage.override {
     version = releaseVersion;
+    inherit pmPackages;
     extraDependencyGroups = [ "piper" ];
     callPackage = file: arguments:
       if toString file == "${inputs.hermes-agent}/nix/python.nix" then
