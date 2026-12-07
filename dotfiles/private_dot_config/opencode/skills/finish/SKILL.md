@@ -95,4 +95,5 @@ report, so keep this message short and end it the same way every time:
 - Last, under the heading **Left to do**: every follow-up you did not do, most
   important first, each with the action needed and why you left it. If there are
   none, write "Nothing left to do: this work is complete." Committing, pushing,
-  landing and settling are not follow-ups.
+  landing, settling and deploying, including deploy order or timing, are not
+  follow-ups.
