@@ -98,10 +98,6 @@
           "output": "chezmoi"
         },
         {
-          "matched_phrase": "sole loop",
-          "output": "sol-loop"
-        },
-        {
           "matched_phrase": "My T-minions",
           "output": "Mighty Minions"
         },
@@ -280,12 +276,6 @@
         "Clean coal"
       ],
       "term": "cleancode"
-    },
-    {
-      "sounds_like": [
-        "sole loop"
-      ],
-      "term": "sol-loop"
     },
     {
       "sounds_like": [

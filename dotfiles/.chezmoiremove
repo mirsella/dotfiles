@@ -69,3 +69,6 @@
 
 # Nushell generates Atuin's integration in its user autoload directory now.
 .local/share/nushell/vendor/autoload/atuin.nu
+
+# GPT Sol review loop retired with the OpenAI subscription.
+.config/opencode/skills/sol-loop
