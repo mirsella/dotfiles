@@ -38,9 +38,9 @@
     shell = pkgs.nushell;
     extraGroups = [ "wheel" "networkmanager" "podman" "libvirtd" ];
     hashedPassword = "$6$u95TjqJ3iGNjVYkK$uZJx66pXAgvJmSXtNR7oY4dAOUSMyDJVm5CxxDzQnRCu1YTf1bJAkEoKn3VzqdyTWyt7MOBdRxY8DHGdZdLZZ0";
-    openssh.authorizedKeys.keys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGkl0CiN6/cLz1OOzBvHaPAMKTnYI0sOlKFDRW25uReF"
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMXuc6N//8+RfjUhuRZ+COgynjfwFqAeoKAWMUz6s+Pe mirsella@main"
+    openssh.authorizedKeys.keyFiles = [
+      ./ssh/laptop.pub
+      ./ssh/main.pub
     ];
   };
   security.sudo.wheelNeedsPassword = false;
@@ -49,9 +49,21 @@
     openssh = {
       enable = true;
       openFirewall = true;
+      hostKeys = [
+        {
+          type = "mldsa44-ed25519";
+          path = "/etc/ssh/ssh_host_mldsa44_ed25519_key";
+        }
+        {
+          # Predator uses this key for SOPS and recovery SSH.
+          type = "ed25519";
+          path = "/etc/ssh/ssh_host_ed25519_key";
+        }
+      ];
       settings = {
-        PasswordAuthentication = true;
-        KbdInteractiveAuthentication = true;
+        AllowAgentForwarding = false;
+        PasswordAuthentication = false;
+        KbdInteractiveAuthentication = false;
         PermitRootLogin = "no";
       };
     };

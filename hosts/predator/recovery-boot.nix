@@ -28,9 +28,9 @@ in
   boot.initrd.network.ssh = {
     enable = lib.mkIf enabled true;
     port = 2223;
-    authorizedKeys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMXuc6N//8+RfjUhuRZ+COgynjfwFqAeoKAWMUz6s+Pe"
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGkl0CiN6/cLz1OOzBvHaPAMKTnYI0sOlKFDRW25uReF"
+    authorizedKeys = map (path: lib.removeSuffix "\n" (builtins.readFile path)) [
+      ../../modules/nixos/ssh/main.pub
+      ../../modules/nixos/ssh/laptop.pub
     ];
     hostKeys = lib.mkIf enabled (lib.mkDefault [ ]);
     ignoreEmptyHostKeys = lib.mkIf enabled true;

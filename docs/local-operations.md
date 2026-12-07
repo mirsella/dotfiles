@@ -57,7 +57,13 @@
   long test repeatedly aborts around 10 minutes, check USB adapter, cable,
   and power.
 - `rpi` runs Debian outside this flake. Its manual
-  `/etc/fail2ban/jail.d/sshd.local` uses the workstation settings.
+  `/etc/fail2ban/jail.d/sshd.local` uses the workstation settings. The
+  `overlayroot=tmpfs` flag in `/boot/firmware/cmdline.txt` keeps the SD root
+  read-only. For package maintenance, remove that flag and reboot into the
+  writable root before updating. Remount `/boot/firmware` writable for kernel
+  and firmware updates, then remount it read-only. After verifying the updates,
+  restore `overlayroot=tmpfs` and reboot again. Check that `/media/root-ro`
+  and `/boot/firmware` are read-only and that SSH and PowerControl still work.
 
 ### Main's Fortnite boot on Arch
 
@@ -166,21 +172,38 @@ Nextcloud unmounted: unavailable mounts can stall local Trash scans.
 `~/Documents/Nextcloud` is not a cloud path; the sync-client plugin is
 unnecessary for WebDAV browsing.
 
-## Hosts and SSH public keys
+## SSH keys and recovery
 
 | SSH alias | Address | Role |
 | --- | --- | --- |
-| `rpi` | `192.168.1.166` | Raspberry Pi 4, Debian; PC power control |
+| `rpi` / `rpi-wan` | `192.168.1.166` / `mirsella.mooo.com:222` | Raspberry Pi 4, Debian; PC power control |
 | `laptop` | `192.168.1.61` | Framework 13, Arch Linux |
 | `main` | `mirsella.mooo.com:2222` (LAN `.131`) | Desktop tower, Arch Linux |
-| `predator` | `192.168.1.19` | NixOS home server |
+| `predator` | `mirsella.mooo.com:22` (LAN `.19`) | NixOS home server |
 
-These are the user keys from `~/.ssh/id_ed25519.pub`. Main, laptop, and
-Predator are registered with GitHub.
+`main` and `laptop` can log into each other and Predator with their own
+`~/.ssh/id_mldsa44_ed25519` login keys. Each of the three servers has a separate
+`/etc/ssh/ssh_host_mldsa44_ed25519_key` for server identity. When setting up a
+new client, verify the server's public host key over a trusted connection,
+then pin it under the address and port used by the alias in
+`~/.ssh/known_hosts`.
 
-| Host | Public key | Fingerprint |
-| --- | --- | --- |
-| `main` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMXuc6N//8+RfjUhuRZ+COgynjfwFqAeoKAWMUz6s+Pe` | `SHA256:Mcc/nTQqdEAlOiPFRj6yHYf4exhB/iM5CwoxcckKpPg` |
-| `laptop` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGkl0CiN6/cLz1OOzBvHaPAMKTnYI0sOlKFDRW25uReF` | `SHA256:Y8Xmd8d+/SfbsiyozITkC13MVP5MKrwlllz1cw58z4E` |
-| `predator` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHALDtwhSj8AF8NdRRjcWcDkD/EeDnRcWYjRSbXSznTo` | `SHA256:/6MNKC1SnVco8IlGO6Xe3FDh0BWlE6U7y+fPrAUK82c` |
-| `rpi` | `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJRadFVhpJRbD98sHFgcVAaMDL48x27On4XAe//Yx6Vm` | `SHA256:4vEJhi7Q5OOw8M4jArYQLG/0x4EID933Ohxsc0Jf6vQ` |
+Home Manager selects `~/.ssh/id_ed25519_rpi` for Pi access from the desktops
+and `~/.ssh/id_ed25519_github` for GitHub on each of `main`, `laptop`, and
+Predator. Predator and the Pi are not authorized to log into the desktops.
+
+On Arch, after verifying key-based access, install
+[`sshd-key-only.conf`](../arch/maintenance/sshd-key-only.conf) as
+`/etc/ssh/sshd_config.d/00-local-key-only.conf` (root-owned, mode `0644`).
+Run `sudo sshd -t` before `sudo systemctl reload sshd`, then test a new login
+before closing the current session.
+
+The Chezmoi `ssh/<hostname>` template directory and the `SSH backup: <hostname>`
+notes in Proton Pass contain age-encrypted copies. The desktops share the
+recovery identity at `~/.config/chezmoi/ssh-backup-age.txt`; Predator has a
+separate identity that decrypts only Predator's backups. Keep an offline copy
+of the desktop identity for recovery if both workstations are lost. Restore
+`~/.ssh/id_ed25519_age` from the host's archive before initializing Chezmoi
+and SOPS; it is the old Ed25519 key kept for decryption. Keep both identity
+files at mode `0600`. Chezmoi restores the active login keys for that
+hostname.

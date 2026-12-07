@@ -228,7 +228,7 @@ fn decrypt(path: &Path, converter: &Path) -> Result<Value> {
     let key = env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is absent")?
-        .join(".ssh/id_ed25519");
+        .join(".ssh/id_ed25519_age");
     // SOPS executes this using a shell. Reject shell characters in the two paths.
     for path in [converter, key.as_path()] {
         ensure!(

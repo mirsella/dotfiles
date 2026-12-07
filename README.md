@@ -94,9 +94,11 @@ sudo systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 /dev/disk/by-partlabel
 `disko.nix` is Predator's separate, destructive provisioning layout and does not
 apply to the desktops.
 
-Preserve `~/.ssh/id_ed25519` and the host's GPG signing key when reinstalling.
-Workstation SOPS secrets use the user's SSH key; Predator uses its system SSH
-host key. Home Manager owns the secret paths and user services on the desktops.
+Preserve the host's encrypted SSH backup and GPG signing key when reinstalling.
+Workstation SOPS secrets use `~/.ssh/id_ed25519_age`; Predator uses
+`/etc/ssh/ssh_host_ed25519_key` for SOPS and recovery. See
+[SSH keys and recovery](docs/local-operations.md#ssh-keys-and-recovery).
+Home Manager owns the secret paths and user services on the desktops.
 
 ## Rebuild
 
@@ -591,6 +593,7 @@ using the pin in `hosts/predator/recovery-known-hosts`:
 
 ```sh
 ssh -o StrictHostKeyChecking=yes \
+  -o IdentitiesOnly=yes -i "$HOME/.ssh/id_mldsa44_ed25519" \
   -o GlobalKnownHostsFile=/dev/null \
   -o UserKnownHostsFile="$HOME/dev/dotfiles/hosts/predator/recovery-known-hosts" \
   -p 2223 root@192.168.1.19

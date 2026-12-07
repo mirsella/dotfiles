@@ -1,10 +1,23 @@
-{ lib, config, pkgs, isNixOS, ... }:
+{ lib, config, pkgs, hostName, isNixOS, ... }:
 let
   lspmuxBin =
     if isNixOS then "${pkgs.lspmux}/bin/lspmux"
     else "${config.home.homeDirectory}/.local/share/cargo/bin/lspmux";
 
   userSecrets = import ../user-secrets.nix;
+
+  managedSshIdentity = {
+    IdentityFile = "~/.ssh/id_mldsa44_ed25519";
+    IdentitiesOnly = true;
+    HostKeyAlgorithms = "ssh-mldsa44-ed25519";
+    User = "mirsella";
+  };
+
+  piSshIdentity = {
+    IdentityFile = "~/.ssh/id_ed25519_rpi";
+    IdentitiesOnly = true;
+    User = "mirsella";
+  };
 
   # Arch's pacman owns the atuin binary; this shim only needs a version that
   # satisfies Home Manager's daemon feature gates (>= 18.13.0).
@@ -121,24 +134,29 @@ in
       enableDefaultConfig = false;
       package = if isNixOS then pkgs.openssh else null;
       settings = {
-        rpi = {
+        "github.com" = {
+          IdentityFile = "~/.ssh/id_ed25519_github";
+          IdentitiesOnly = true;
+        };
+      } // lib.optionalAttrs (builtins.elem hostName [ "main" "laptop" ]) {
+        rpi = piSshIdentity // {
+          HostName = "192.168.1.166";
+          HostKeyAlias = "[mirsella.mooo.com]:222";
+        };
+        rpi-wan = piSshIdentity // {
           HostName = "mirsella.mooo.com";
           Port = 222;
-          User = "mirsella";
         };
-        laptop = {
+        laptop = managedSshIdentity // {
           HostName = "192.168.1.61";
-          User = "mirsella";
         };
-        main = {
+        main = managedSshIdentity // {
           HostName = "mirsella.mooo.com";
           Port = 2222;
-          User = "mirsella";
         };
-        predator = {
+        predator = managedSshIdentity // {
           HostName = "mirsella.mooo.com";
           Port = 22;
-          User = "mirsella";
         };
       };
     };

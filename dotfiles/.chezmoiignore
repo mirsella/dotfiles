@@ -1,6 +1,16 @@
 # npm writes account tokens into these device-local files.
 .npmrc
 **/.npmrc
+
+# SSH backups are host-specific. The desktop age identity is provisioned separately.
+{{- if not (has .chezmoi.hostname (list "main" "laptop" "predator")) }}
+.ssh/id_ed25519_github
+{{- end }}
+{{- if not (has .chezmoi.hostname (list "main" "laptop")) }}
+.ssh/id_ed25519_rpi
+.ssh/id_mldsa44_ed25519
+{{- end }}
+.config/chezmoi/ssh-backup-age.txt
 .config/npm/npmrc
 
 # OpenCode generates device-local service credentials and connection state.

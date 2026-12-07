@@ -26,8 +26,8 @@ for package in [codexbar-cli] {
     }
 }
 
-if not (("~/.ssh/id_ed25519" | path expand) | path exists) {
-    $missing ++= ["~/.ssh/id_ed25519 missing; needed as the sops age key"]
+if not (("~/.ssh/id_ed25519_age" | path expand) | path exists) {
+    $missing ++= ["~/.ssh/id_ed25519_age missing; needed as the sops age key"]
 }
 
 if ($missing | is-not-empty) {

@@ -138,7 +138,7 @@
         });
 
   sops = {
-    age.sshKeyPaths = [ "${config.home.homeDirectory}/.ssh/id_ed25519" ];
+    age.sshKeyPaths = [ "${config.home.homeDirectory}/.ssh/id_ed25519_age" ];
     defaultSopsFile = ../../secrets/services.yaml;
     secrets =
       builtins.mapAttrs

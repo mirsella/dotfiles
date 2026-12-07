@@ -2,8 +2,8 @@ sourceDir = "/home/mirsella/dev/dotfiles"
 encryption = "age"
 
 [age]
-{{ if eq .chezmoi.hostname "predator" -}}
-identity = "/home/mirsella/.ssh/id_ed25519"
+{{ if has .chezmoi.hostname (list "main" "laptop" "predator") -}}
+identities = ["~/.ssh/id_ed25519_age", "~/.config/chezmoi/ssh-backup-age.txt"]
 {{ else -}}
 identity = "~/.ssh/id_ed25519"
 {{ end -}}
