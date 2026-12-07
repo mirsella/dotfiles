@@ -1,7 +1,10 @@
 diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
+index d26f6fd6..c5e89cef 100644
 --- a/src/scheduler/pressure.rs
 +++ b/src/scheduler/pressure.rs
-@@ -19,5 +19,4 @@
+@@ -17,9 +17,8 @@
+ //!   at warning or critical.
+ //! - Linux: memory PSI. Some task stalled on memory for at least
  //!   [`PSI_AVG10`] percent of the last ten seconds is a warning; every task
 -//!   stalled that long is critical. The cgroup's own `memory.pressure` is
 -//!   read when there is one, so a container sees its limit rather than the
@@ -9,17 +12,36 @@ diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
 +//!   stalled that long is critical. Use the stronger of host memory pressure
 +//!   and the cgroup's own `memory.pressure` when available.
  //! - Elsewhere, and when nothing can be read: unknown, which leaves the
-@@ -359,3 +358,2 @@
+ //!   ceiling where it is.
+ 
+@@ -361,8 +360,12 @@ fn read_level() -> Level {
+     level_from(cgroup.as_deref(), Path::new("/proc/pressure/memory"))
+ }
+ 
 -/// The cgroup's own PSI reading when `cgroup` names a readable one, else the
 -/// host's; unknown when neither can be read.
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
++fn read_level() -> Level {
++    Level::Unknown
++}
++
 +/// The strongest readable PSI level, or unknown when neither can be read.
  #[cfg(any(test, target_os = "linux"))]
-@@ -367,6 +365,8 @@
+ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
+     let read = |path: &Path| {
+@@ -370,15 +373,12 @@ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
+             .ok()
+             .and_then(|text| psi_level(&text))
      };
 -    cgroup
 -        .and_then(read)
 -        .or_else(|| read(host))
 -        .unwrap_or(Level::Unknown)
+-}
+-
+-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+-fn read_level() -> Level {
+-    Level::Unknown
 +    match (cgroup.and_then(read), read(host)) {
 +        (Some(Level::Critical), _) | (_, Some(Level::Critical)) => Level::Critical,
 +        (Some(Level::Warning), _) | (_, Some(Level::Warning)) => Level::Warning,
@@ -27,12 +49,20 @@ diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
 +        _ => Level::Unknown,
 +    }
  }
-@@ -761,3 +761,3 @@
+ 
+ #[cfg(test)]
+@@ -812,7 +812,7 @@ mod tests {
+     }
+ 
      #[test]
 -    fn prefers_the_cgroup_reading_then_the_host() {
 +    fn uses_the_strongest_readable_pressure() {
          let dir = tempfile::tempdir().unwrap();
-@@ -779,10 +779,14 @@
+         let calm = dir.path().join("calm");
+         let busy = dir.path().join("busy");
+@@ -830,14 +830,18 @@ mod tests {
+         assert_eq!(
+             level_from(Some(&busy), &calm),
              Level::Warning,
 -            "the cgroup's own reading wins"
 +            "cgroup pressure cannot be masked by a calm host"
@@ -51,3 +81,5 @@ diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
 +        assert_eq!(level_from(Some(&calm), &calm), Level::Calm);
 +        assert_eq!(level_from(Some(&calm), &bad), Level::Calm);
          assert_eq!(
+             level_from(Some(&missing), &busy),
+             Level::Warning,

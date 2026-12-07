@@ -29,7 +29,7 @@ index 4d5593e5..926f690f 100644
              demands: Vec::new(),
              result,
 diff --git a/src/build_script.rs b/src/build_script.rs
-index 125d5c0e..d6d75055 100644
+index dfbc5d4e..39388750 100644
 --- a/src/build_script.rs
 +++ b/src/build_script.rs
 @@ -527,6 +527,10 @@ fn find_preserved(invoked: &Path) -> Option<PathBuf> {
@@ -44,7 +44,7 @@ index 125d5c0e..d6d75055 100644
          eprintln!("kache: build-script launcher invoked without {SHIM_PATH_ENV}");
          return 1;
 diff --git a/src/cli.rs b/src/cli.rs
-index 4f3fe8bb..2dca013b 100644
+index 317c04c8..a543c0b6 100644
 --- a/src/cli.rs
 +++ b/src/cli.rs
 @@ -627,6 +627,49 @@ fn parse_labels(labels: &[String]) -> Result<std::collections::BTreeMap<String,
@@ -98,10 +98,10 @@ index 4f3fe8bb..2dca013b 100644
      config: &Config,
      dir: &std::path::Path,
 diff --git a/src/cli/tests.rs b/src/cli/tests.rs
-index 4b1d160d..888696e9 100644
+index c771ccf8..2c275772 100644
 --- a/src/cli/tests.rs
 +++ b/src/cli/tests.rs
-@@ -6331,6 +6331,7 @@ fn build_event(
+@@ -6352,6 +6352,7 @@ fn build_event(
          flight_wait_ms: 0,
          permit_wait_ms: 0,
          scheduler_decisions: Vec::new(),
@@ -248,10 +248,10 @@ index 7068a8db..8229acaf 100644
      fn test_read_events_since() {
          let dir = tempfile::tempdir().unwrap();
 diff --git a/src/main.rs b/src/main.rs
-index 8228a277..919128a1 100644
+index e6ea7558..dd68c9cf 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -271,6 +271,12 @@ enum DaemonCommands {
+@@ -272,6 +272,12 @@ enum DaemonCommands {
  
  #[derive(Subcommand)]
  enum TelemetryCommands {
@@ -264,7 +264,7 @@ index 8228a277..919128a1 100644
      /// Snapshot live cache counters into `metrics.otlp.json` + `schema_version`
      Write {
          /// Directory to write. Created if missing.
-@@ -1133,6 +1139,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
+@@ -1139,6 +1145,9 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
              let window = parse_since_window(&since)?;
              cli::stats(&config, &config_provenance, window, json)
          }
@@ -275,10 +275,10 @@ index 8228a277..919128a1 100644
              command:
                  TelemetryCommands::Write {
 diff --git a/src/report/tests.rs b/src/report/tests.rs
-index 91276676..09f575fc 100644
+index 6a8a3340..5469f013 100644
 --- a/src/report/tests.rs
 +++ b/src/report/tests.rs
-@@ -544,6 +544,7 @@ fn test_event(
+@@ -547,6 +547,7 @@ fn test_event(
          flight_wait_ms: 0,
          permit_wait_ms: 0,
          scheduler_decisions: Vec::new(),
@@ -287,10 +287,10 @@ index 91276676..09f575fc 100644
          store_duplicate_blobs: 0,
          store_new_blobs: 0,
 diff --git a/src/tui/tests.rs b/src/tui/tests.rs
-index 3df43aa1..b194b6a7 100644
+index 16272295..bbb285c0 100644
 --- a/src/tui/tests.rs
 +++ b/src/tui/tests.rs
-@@ -1497,6 +1497,7 @@ fn sample_build_event(
+@@ -1500,6 +1500,7 @@ fn sample_build_event(
          flight_wait_ms: 0,
          permit_wait_ms: 0,
          scheduler_decisions: Vec::new(),
@@ -299,10 +299,10 @@ index 3df43aa1..b194b6a7 100644
          store_duplicate_blobs: 0,
          store_new_blobs: 0,
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index 7807967c..608be57e 100644
+index a1d444d6..0cab76fd 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
-@@ -9151,11 +9151,16 @@ thread_local! {
+@@ -9206,11 +9206,16 @@ thread_local! {
  
  struct InvocationWrapperSettings {
      cargo_command: Option<kache_protocol::CargoCommand>,
@@ -319,7 +319,7 @@ index 7807967c..608be57e 100644
  /// Work left by a compile-before-key path belongs only to that invocation.
  /// Discard unfinished work on error or panic before reusing the worker thread.
  pub(crate) struct InvocationWrapperScope {
-@@ -9181,6 +9186,10 @@ impl InvocationWrapperScope {
+@@ -9236,6 +9241,10 @@ impl InvocationWrapperScope {
      ) -> Self {
          Self::enter_with_settings(Some(InvocationWrapperSettings {
              cargo_command: crate::cargo_proxy::recorded_command(env),
@@ -330,7 +330,7 @@ index 7807967c..608be57e 100644
              progress_level: parse_progress_level(env.var("KACHE_PROGRESS").ok().as_deref()),
              temp_dir: env.resolve(env.temp_dir()),
              daemon,
-@@ -10095,7 +10104,9 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
+@@ -10152,7 +10161,9 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
              .then(|| cache_key.to_string()),
          rebuilt_path: rebuilt.primary,
          rebuilt_paths: rebuilt.paths,
@@ -342,10 +342,10 @@ index 7807967c..608be57e 100644
              .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
          demands: crate::demand::take(),
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index 6be4247f..ae1bf099 100644
+index 0d6d76f0..46b67b38 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -9435,7 +9435,7 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
+@@ -9524,7 +9524,7 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
      );
      let events = crate::events::read_events(&config.event_log_path()).unwrap();
      assert_eq!(events.len(), 1);
@@ -354,7 +354,7 @@ index 6be4247f..ae1bf099 100644
      let demands = &events[0].demands;
      assert_eq!(demands.len(), 1);
      assert_eq!(demands[0].cache_key, "local-demand-key");
-@@ -9484,7 +9484,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
+@@ -9573,7 +9573,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
      assert_eq!(event.compile_time_ms, 20);
      assert_eq!(event.size, 30);
      assert_eq!(event.cache_key, "cache-key");
@@ -363,7 +363,7 @@ index 6be4247f..ae1bf099 100644
      assert_eq!(event.key_ms, 40);
      assert_eq!(event.key_hash_hits, 4);
      assert_eq!(event.key_hash_misses, 5);
-@@ -9602,7 +9602,7 @@ fn log_event_records_the_wrapper_phase_accumulators() {
+@@ -9691,7 +9691,7 @@ fn log_event_records_the_wrapper_phase_accumulators() {
  
      let events = crate::events::read_events(&config.event_log_path()).unwrap();
      let event = &events[0];
@@ -372,7 +372,7 @@ index 6be4247f..ae1bf099 100644
      // Whatever other tests add is real time, far under the next band.
      for (name, value, floor, fed) in [
          ("startup_ms", event.startup_ms, before[0], STARTUP_MS),
-@@ -9738,7 +9738,7 @@ fn log_event_persists_same_key_lookup_rejection() {
+@@ -9827,7 +9827,7 @@ fn log_event_persists_same_key_lookup_rejection() {
      let event = &events[0];
      assert_eq!(event.result, EventResult::Miss);
      assert_eq!(event.cache_key, "same-key");
@@ -381,7 +381,7 @@ index 6be4247f..ae1bf099 100644
      assert_eq!(
          event.lookup_rejection,
          "matching entry lacks dep-info required by this invocation"
-@@ -9808,7 +9808,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
+@@ -9897,7 +9897,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
              .keyed("hit-key", 0, FileHashStats::default()),
      );
      let events = crate::events::read_events(&config.event_log_path()).unwrap();
@@ -390,7 +390,7 @@ index 6be4247f..ae1bf099 100644
      assert_eq!(events[0].result, EventResult::LocalHit);
      assert!(
          events[0].verify_compare.is_empty(),
-@@ -9826,7 +9826,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
+@@ -9915,7 +9915,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
      );
      let events = crate::events::read_events(&config.event_log_path()).unwrap();
      assert_eq!(events.len(), 2);
@@ -399,7 +399,7 @@ index 6be4247f..ae1bf099 100644
      assert_eq!(
          events[1].verify_compare,
          "content: libfoo.rlib (byte mismatch)"
-@@ -12944,7 +12944,7 @@ fn a_passthrough_reason_is_classified_on_the_event() {
+@@ -13033,7 +13033,7 @@ fn a_passthrough_reason_is_classified_on_the_event() {
          EventInputs::new("/repo", "foo.c", EventResult::Passthrough, 10)
              .passthrough_reason("unsupported|cc link mode".to_string()),
      );
@@ -408,7 +408,7 @@ index 6be4247f..ae1bf099 100644
      assert_eq!(event.miss_reason, crate::events::MissReason::Unsupported);
      let hit = super::build_event_details(
          &config,
-@@ -13271,7 +13271,7 @@ fn rebuilt_event_uses_actual_outputs_for_success_even_without_store() {
+@@ -13360,7 +13360,7 @@ fn rebuilt_event_uses_actual_outputs_for_success_even_without_store() {
                  .store_error("cannot store".into())
                  .rebuilt(true, &artifacts, Some("cargo-package-name".into())),
          );
@@ -417,7 +417,7 @@ index 6be4247f..ae1bf099 100644
          assert_eq!(event.rebuilt_package.as_deref(), Some("cargo-package-name"));
          assert_eq!(
              event.rebuilt_fingerprint.as_deref(),
-@@ -14575,7 +14575,7 @@ fn cancelled_scheduler_waits_reach_error_events_without_spawning_compilers() {
+@@ -14664,7 +14664,7 @@ fn cancelled_scheduler_waits_reach_error_events_without_spawning_compilers() {
          assert_eq!(events.len(), 1);
          let event = &events[0];
          assert_eq!(event.result, EventResult::Error);

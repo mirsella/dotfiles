@@ -2,10 +2,11 @@
 
 ## Current package
 
-`default.nix` selects upstream v2.4.0 (`b64f9a4d`), packaged as
-`2.4.0+local-build-id`. Home Manager installs matching frontend, engine, and
-Cargo-bin aliases. The previous 2.1.1 package and patches remain in Git history
-for rollback.
+`default.nix` selects upstream v2.5.1 (`e3ea9d69`), packaged as
+`2.5.1+local-build-id`. Home Manager installs matching frontend, engine, and
+Cargo-bin aliases. Earlier packages and patches remain in Git history for
+rollback; v2.4.0 reopens a v2.5.1 store, because index generation 17 only adds
+columns.
 
 `build-id-telemetry.patch` records an
 optional caller-supplied `KACHE_BUILD_ID` in schema 30 event rows.
@@ -13,7 +14,7 @@ optional caller-supplied `KACHE_BUILD_ID` in schema 30 event rows.
 this store's retained events without exposing compiler arguments, cache keys,
 environment values or raw diagnostics. Missing tags and separate stores are
 coverage gaps, not misses. The patch does not change keys, lookup, scheduling
-or retention. v2.4.0 still uses key schema 35; individual upstream key recipes
+or retention. v2.5.1 still uses key schema 35; individual upstream key recipes
 can change even when the schema stays the same.
 
 `host-memory-pressure.patch` makes Linux compiler admission use the stronger of

@@ -11,12 +11,12 @@
 }:
 rustPlatform.buildRustPackage rec {
   pname = "kache-upstream-candidate";
-  version = "2.4.0";
+  version = "2.5.1";
   src = fetchFromGitHub {
     owner = "kunobi-ninja";
     repo = "kache";
-    rev = "b64f9a4df361e1548180b5a39cc6effa528a623f";
-    hash = "sha256-nYZXAqpcitanRuD4uKcNzjrB03wWE4x9VGoiZTVyER4=";
+    rev = "e3ea9d69554f50b679c3409ddc0f51c2d8a10a52";
+    hash = "sha256-OUihmDmiZMfPRw4jn69jSKHJYVvMry6BDeMumEm/4g0=";
   };
   cargoLock.lockFile = "${src}/Cargo.lock";
   patches = [

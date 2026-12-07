@@ -1,8 +1,8 @@
 diff --git a/src/args.rs b/src/args.rs
-index 1ff6a656..71514742 100644
+index ba66f822..c6634120 100644
 --- a/src/args.rs
 +++ b/src/args.rs
-@@ -1169,6 +1169,31 @@ impl RustcArgs {
+@@ -1316,6 +1316,31 @@ impl RustcArgs {
          }
      }
  
@@ -34,7 +34,7 @@ index 1ff6a656..71514742 100644
      /// Whether rustc will invoke the linker for this invocation.
      pub fn emits_link(&self) -> bool {
          self.emit.is_empty() || self.emit.iter().any(|kind| kind == "link")
-@@ -2106,6 +2131,38 @@ mod tests {
+@@ -2253,6 +2278,38 @@ mod tests {
          assert!(!parsed.is_primary);
      }
  
@@ -74,7 +74,7 @@ index 1ff6a656..71514742 100644
      fn test_parse_codegen_opt_lookup() {
          let args: Vec<String> = vec![
 diff --git a/src/scheduler.rs b/src/scheduler.rs
-index 23e0b37f..2573841b 100644
+index 7153a249..edf276ee 100644
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
 @@ -468,18 +468,19 @@ impl MissGuard {
@@ -195,7 +195,7 @@ index 23e0b37f..2573841b 100644
              Some(rss) => weight_from_rss(rss, self.pool_size),
              None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
              None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
-@@ -1879,20 +1881,49 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
+@@ -1920,20 +1922,49 @@ fn meminfo_total_bytes(text: &str) -> Option<u64> {
      kib.checked_mul(1024)
  }
  
@@ -251,7 +251,7 @@ index 23e0b37f..2573841b 100644
      // A weight is a scheduling hint that the next compile of this crate
      // rewrites, so it needs the atomic rename and nothing more. Flushing it
      // (the file, then its directory) cost two fsyncs per compile, on a path
-@@ -3567,6 +3598,28 @@ mod tests {
+@@ -3608,6 +3639,28 @@ mod tests {
          assert_eq!(scheduler.weight_for("other", false), 1);
      }
  
@@ -281,7 +281,7 @@ index 23e0b37f..2573841b 100644
      fn garbage_weight_file_uses_unmeasured_floor() {
          let dir = temp_cache();
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index 608be57e..bb004729 100644
+index 0cab76fd..f88e4d86 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
 @@ -1199,6 +1199,12 @@ fn lookup_local_entry<'a>(
@@ -321,7 +321,7 @@ index 608be57e..bb004729 100644
      let compile_time_ms =
          precompiled_time.unwrap_or_else(|| compile_start.elapsed().as_millis() as u64);
  
-@@ -6865,10 +6872,11 @@ fn adaptive_compile_before_key(
+@@ -6880,10 +6887,11 @@ fn adaptive_compile_before_key(
      mut key_hash_stats: FileHashStats,
  ) -> Result<i32> {
      crate::out_dir_alias::register_before_compile();
@@ -334,7 +334,7 @@ index 608be57e..bb004729 100644
          ctx.args.invokes_linker(),
          ctx.config.test_lease.as_deref(),
      );
-@@ -6984,7 +6992,7 @@ fn adaptive_compile_before_key(
+@@ -6999,7 +7007,7 @@ fn adaptive_compile_before_key(
          let _ = lease.qualify_deferred_seed(cache_key, fields);
      }
      if hit_closure.is_none() && executed.is_ok() {
@@ -343,7 +343,7 @@ index 608be57e..bb004729 100644
      }
      drop(permit);
      if let Some((dep_info, tree)) = hit_closure {
-@@ -7090,10 +7098,11 @@ fn compile_before_key(
+@@ -7105,10 +7113,11 @@ fn compile_before_key(
      crate::out_dir_alias::register_before_compile();
      // No key yet, but the compile still takes a slot in the scheduler's
      // pool, as every other compile does.
@@ -356,7 +356,7 @@ index 608be57e..bb004729 100644
          args.invokes_linker(),
          config.test_lease.as_deref(),
      );
-@@ -7129,7 +7138,7 @@ fn compile_before_key(
+@@ -7144,7 +7153,7 @@ fn compile_before_key(
          compiler.execute_streaming(args)
      };
      if hit_closure.is_none() {
@@ -365,7 +365,7 @@ index 608be57e..bb004729 100644
      }
      drop(miss_guard);
      if let Some((dep_info, tree)) = hit_closure {
-@@ -9006,11 +9015,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+@@ -9061,11 +9070,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
      let kind = lease.kind();
      let (mut compiler_args, seed_attempt) =
          prepare_worktree_compiler_args(config, args, &mut lease);
@@ -379,7 +379,7 @@ index 608be57e..bb004729 100644
              args.invokes_linker(),
              config.test_lease.as_deref(),
          )
-@@ -9077,7 +9087,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+@@ -9132,7 +9142,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
          };
      }
      if let (Some(permit), Ok(_)) = (&permit, &compile) {
@@ -388,7 +388,7 @@ index 608be57e..bb004729 100644
      }
      drop(permit);
      let result = match compile {
-@@ -9317,11 +9327,12 @@ fn passthrough_with_event<R: Into<String>>(
+@@ -9372,11 +9382,12 @@ fn passthrough_with_event<R: Into<String>>(
          return Ok(exit_code);
      }
      let reason = reason.into();
@@ -402,7 +402,7 @@ index 608be57e..bb004729 100644
              args.invokes_linker(),
              config.test_lease.as_deref(),
          )
-@@ -9332,7 +9343,7 @@ fn passthrough_with_event<R: Into<String>>(
+@@ -9387,7 +9398,7 @@ fn passthrough_with_event<R: Into<String>>(
          config.preserve_incremental,
      )?;
      if let Some(permit) = &permit {
@@ -412,10 +412,10 @@ index 608be57e..bb004729 100644
      drop(permit);
      let elapsed = start.elapsed().as_millis() as u64;
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index ae1bf099..cbb2e9be 100644
+index 46b67b38..4390c703 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -6820,7 +6820,7 @@ done
+@@ -6909,7 +6909,7 @@ done
      assert!(unit.observe_build(&key("first"), &fields("source-a")));
      let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
      assert_eq!(compile(seed), 0);
