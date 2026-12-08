@@ -4,7 +4,6 @@ for (const name of [
   "git-no-ext-diff",
   "mcp-on-demand",
   "opencode-limit-retry",
-  "subagent-model-policy",
 ]) {
   test(`${name} has a native v2 definition`, async () => {
     const module = await import(`../plugins/${name}`);

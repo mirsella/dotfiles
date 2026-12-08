@@ -952,13 +952,14 @@ Foreground control uses the logged-in Plasma Wayland session;
 run `computer-use-mcp init` there to approve portal access. `computer-use-mcp doctor`
 checks prerequisites without requesting access or proving capture and input.
 
-The retained extensions include Git diff handling and a small subagent
-model-selection policy. The policy lets
-agents choose available models and variants, preferring lightweight workers for
-routine tasks and reserving Astra for explicit requests. Native delegation owns
-child validation, nesting limits, completion notifications and model changes.
-The old forced routing, `/subagents` picker, saved modes and model pinning are
-retired. The shared orchestration skill still describes the delegation workflow.
+The retained extensions include Git diff handling: `git-no-ext-diff` adds
+`--no-ext-diff` to agent `git diff` and `git show` calls, because the global
+`diff.external = difft` otherwise prints difftastic's side-by-side view instead
+of a patch. Native delegation owns subagent model choice, child validation,
+nesting limits, completion notifications and model changes. The old forced
+routing, `/subagents` picker, saved modes, model pinning and subagent
+model-selection policy are retired. The shared orchestration skill still
+describes the delegation workflow.
 
 Commands inherit the selected model. Native recovery replaces custom retry/subagent
 watchdog extensions; native terminal theme detection selects Rose Pine's light
