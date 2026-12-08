@@ -38,12 +38,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Idle days before agent workspaces and before ~/dev worktrees go.
-pub(crate) const AGENT_RETENTION_DAYS: u64 = 3;
-pub(crate) const DEV_RETENTION_DAYS: u64 = 7;
-/// Idle days before a T3 workspace no thread owns goes: no thread says
-/// whether its work settled, so only the files' age counts.
-pub(crate) const ORPHAN_RETENTION_DAYS: u64 = 7;
+/// Idle days before any managed workspace goes: agent and ~/dev worktrees,
+/// scratch, and T3 workspaces no thread owns.
+pub(crate) const RETENTION_DAYS: u64 = 3;
 /// T3 threads listed under each workspace in the attention notification.
 const THREAD_LINKS: usize = 5;
 
@@ -178,9 +175,9 @@ fn auto(home: &Path) -> Result<()> {
     let mut links = BTreeMap::new();
     let result = (|| -> Result<()> {
         let keeps = Keeps::load(&dir)?;
-        let policy = Policy::standard(SystemTime::now())?;
+        let cutoff = cutoff(SystemTime::now(), RETENTION_DAYS)?;
         println!("Checking workspaces for cleanup…");
-        let (sources, result) = cleanup(home, policy, &keeps, None, false, &mut blocked);
+        let (sources, result) = cleanup(home, cutoff, &keeps, None, false, &mut blocked);
         links = sources.thread_links(&blocked);
         result
     })();
@@ -199,41 +196,6 @@ fn auto(home: &Path) -> Result<()> {
         eprintln!("Could not record the notifications: {error:#}");
     }
     result
-}
-
-/// The cutoff each kind of workspace must have been idle since.
-#[derive(Clone, Copy)]
-pub(crate) struct Policy {
-    pub(crate) agent: SystemTime,
-    pub(crate) dev: SystemTime,
-    /// Also for T3 workspaces no thread owns.
-    pub(crate) orphan: SystemTime,
-}
-
-impl Policy {
-    pub(crate) fn uniform(cutoff: SystemTime) -> Self {
-        Self {
-            agent: cutoff,
-            dev: cutoff,
-            orphan: cutoff,
-        }
-    }
-
-    pub(crate) fn cutoff(&self, kind: Kind) -> SystemTime {
-        if kind == Kind::Dev {
-            self.dev
-        } else {
-            self.agent
-        }
-    }
-
-    fn standard(now: SystemTime) -> Result<Self> {
-        Ok(Self {
-            agent: cutoff(now, AGENT_RETENTION_DAYS)?,
-            dev: cutoff(now, DEV_RETENTION_DAYS)?,
-            orphan: cutoff(now, ORPHAN_RETENTION_DAYS)?,
-        })
-    }
 }
 
 /// Paths `sweep keep` protects in place, with an optional end in Unix seconds.
@@ -407,7 +369,7 @@ fn lock_file(dir: &Path) -> Result<fs::File> {
 /// passes against fresh owner state and remove it.
 fn cleanup(
     home: &Path,
-    policy: Policy,
+    cutoff: SystemTime,
     keeps: &Keeps,
     only: Option<&BTreeMap<PathBuf, (u64, u64)>>,
     dry_run: bool,
@@ -421,8 +383,7 @@ fn cleanup(
             .candidates
             .retain(|candidate| only.contains_key(&candidate.path));
     }
-    let cutoff = |kind| policy.cutoff(kind);
-    let first = sources.first_pass(&cutoff, policy.orphan, &held);
+    let first = sources.first_pass(cutoff, &held);
     if !dry_run && first.iter().any(|decision| matches!(decision, Ok(Ok(_)))) {
         sources.refresh();
     }
@@ -434,9 +395,9 @@ fn cleanup(
     worktree_prune::confirm(
         &candidates,
         first,
-        &cutoff,
+        cutoff,
         &|candidate, cutoff| {
-            let checked = sources.check(candidate, cutoff, policy.orphan)?;
+            let checked = sources.check(candidate, cutoff)?;
             if only.is_some_and(|paths| paths[&candidate.path] != checked.identity()) {
                 return Err(worktree_prune::keep("replaced after preview"));
             }
@@ -515,8 +476,8 @@ pub(crate) struct Row {
     size: Option<u64>,
     eligible_at: Option<SystemTime>,
     file_activity: Option<SystemTime>,
-    /// No T3 thread owns it, so it waits the orphan retention.
-    orphan: Option<bool>,
+    /// Its owner no longer holds it, so only idleness decides when it goes.
+    settled: bool,
     retention: Option<Duration>,
     branch: Option<String>,
     /// What removing it saves first.
@@ -524,8 +485,8 @@ pub(crate) struct Row {
 }
 
 /// How the first check's verdict turns into a status, with what removing
-/// it saves and whether it is orphaned. A waiting workspace is checked again
-/// as if idle long enough, for an estimate.
+/// it saves and whether its owner has settled. A waiting workspace is checked
+/// again as if idle long enough, for an estimate.
 fn classify(
     sources: &Sources,
     candidate: &Candidate,
@@ -533,7 +494,7 @@ fn classify(
     held: bool,
     now: SystemTime,
 ) -> Row {
-    let row = |when, checked: Option<&Fingerprint>, orphan| Row {
+    let row = |when, checked: Option<&Fingerprint>, owner_settled: bool| Row {
         kind: candidate.kind,
         path: candidate.path.clone(),
         device: candidate.device,
@@ -542,11 +503,12 @@ fn classify(
         size: None,
         eligible_at: None,
         file_activity: checked.and_then(|check| check.file_activity),
-        orphan: checked.map(|check| check.orphan).or(orphan),
+        settled: checked.is_some() || owner_settled,
         retention: None,
         branch: branch(&candidate.path),
         plan: checked.and_then(Fingerprint::plan),
     };
+    let settled = || sources.check_owner(candidate, now).is_ok();
     let blocked = |found: &Kept, idle| {
         let when = if idle {
             When::Blocked(found.reason.clone())
@@ -557,56 +519,32 @@ fn classify(
         };
         Row {
             file_activity: found.file_activity,
-            ..row(when, None, sources.check_owner(candidate, now).ok())
+            ..row(when, None, settled())
         }
     };
     match first {
-        Ok(Ok(checked)) => row(When::Now, Some(checked), None),
+        Ok(Ok(checked)) => row(When::Now, Some(checked), false),
         Ok(Err(found)) if found.blocker => blocked(found, true),
-        Ok(Err(found)) if held => row(When::Waiting(found.reason.clone()), None, None),
-        Ok(Err(_)) => match decide_once(sources.check(candidate, now, now)) {
-            Ok(Ok(checked)) => row(When::Later { blocker: None }, Some(&checked), None),
+        Ok(Err(found)) if held => row(When::Waiting(found.reason.clone()), None, false),
+        Ok(Err(_)) => match decide_once(sources.check(candidate, now)) {
+            Ok(Ok(checked)) => row(When::Later { blocker: None }, Some(&checked), false),
             Ok(Err(found)) if found.blocker => blocked(&found, false),
-            Ok(Err(found)) => row(
-                When::Waiting(found.reason),
-                None,
-                sources.check_owner(candidate, now).ok(),
-            ),
-            Err(error) => row(When::Failed(format!("{error:#}")), None, None),
+            Ok(Err(found)) => row(When::Waiting(found.reason), None, settled()),
+            Err(error) => row(When::Failed(format!("{error:#}")), None, false),
         },
-        Err(error) => row(When::Failed(format!("{error:#}")), None, None),
+        Err(error) => row(When::Failed(format!("{error:#}")), None, false),
     }
 }
 
-/// When a workspace idle since these signs goes. An owner's activity waits the
-/// kind's retention, like its check; an orphan's files wait the orphan one.
+/// When a workspace goes: `retention` after the later of its files' and its
+/// owner's last activity.
 fn eligible_at(
-    policy: Policy,
-    kind: Kind,
-    orphan: bool,
+    retention: Duration,
     owner: Option<SystemTime>,
     files: Option<SystemTime>,
     now: SystemTime,
 ) -> SystemTime {
-    let cutoff = policy.cutoff(kind);
-    let files_retention = retention(policy, kind, orphan, now);
-    let owner_retention = if kind == Kind::TaskScratch {
-        files_retention
-    } else {
-        now.duration_since(cutoff).unwrap_or_default()
-    };
-    let by_files = files.unwrap_or(now) + files_retention;
-    owner.map_or(by_files, |time| by_files.max(time + owner_retention))
-}
-
-fn retention(policy: Policy, kind: Kind, orphan: bool, now: SystemTime) -> Duration {
-    let cutoff = policy.cutoff(kind);
-    let cutoff = if orphan {
-        policy.orphan.min(cutoff)
-    } else {
-        cutoff
-    };
-    now.duration_since(cutoff).unwrap_or_default()
+    files.unwrap_or(now).max(owner.unwrap_or(UNIX_EPOCH)) + retention
 }
 
 /// Sizes from earlier runs, valid while a workspace's activity signal holds.
@@ -621,7 +559,7 @@ struct Sizes(BTreeMap<PathBuf, (String, u64)>);
 /// the largest build outputs.
 fn measure(
     rows: &mut [Row],
-    policy: Policy,
+    cutoff: SystemTime,
     now: SystemTime,
     activity: &[(PathBuf, SystemTime)],
     dir: &Path,
@@ -634,11 +572,10 @@ fn measure(
         time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_nanos())
     };
+    let retention = now.duration_since(cutoff).unwrap_or_default();
     let mut walks = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
-        row.retention = row
-            .orphan
-            .map(|orphan| retention(policy, row.kind, orphan, now));
+        row.retention = row.settled.then_some(retention);
         if matches!(row.when, When::Failed(_)) {
             continue;
         }
@@ -659,15 +596,13 @@ fn measure(
             .filter(|(path, _)| path.starts_with(&row.path))
             .map(|(_, time)| *time)
             .max();
-        if let Some(orphan) = row.orphan
-            && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_))
-        {
+        if row.settled && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_)) {
             let newest = scan.as_ref().map(|scan| scan.newest);
             let files = [newest, own, git, row.file_activity]
                 .into_iter()
                 .flatten()
                 .max();
-            row.eligible_at = Some(eligible_at(policy, row.kind, orphan, owner, files, now));
+            row.eligible_at = Some(eligible_at(retention, owner, files, now));
         }
         let signal = format!("{}:{}:{}", nanos(own), nanos(git), nanos(owner));
         row.size = scan.and_then(|scan| scan.size).or_else(|| {
@@ -794,8 +729,7 @@ impl Sources {
     /// while it loads: Git's verdict, but no tree walk.
     pub(crate) fn first_pass(
         &mut self,
-        cutoff: &(dyn Fn(Kind) -> SystemTime + Sync),
-        orphan: SystemTime,
+        cutoff: SystemTime,
         held: &(dyn Fn(&Path) -> Option<String> + Sync),
     ) -> Vec<Decision<Fingerprint>> {
         let _memory = tree_scan::remember();
@@ -808,13 +742,12 @@ impl Sources {
             let (early, late) = this.candidates.split_at(split);
             let decisions =
                 worktree_prune::first_pass(early, cutoff, held, &|candidate, cutoff| {
-                    this.check(candidate, cutoff, orphan)
+                    this.check(candidate, cutoff)
                 });
             let prechecks = tree_scan::parallel(late, |candidate| {
                 if held(&candidate.path).is_some() {
                     return None;
                 }
-                let cutoff = cutoff(candidate.kind);
                 let linked = candidate.kind.linked();
                 let precheck = linked
                     .then(|| worktree_prune::precheck_worktree(&candidate.path, cutoff).ok())
@@ -874,33 +807,24 @@ impl Sources {
                 &this.candidates[split..],
                 cutoff,
                 held,
-                &|candidate, cutoff| this.check(candidate, cutoff, orphan),
+                &|candidate, cutoff| this.check(candidate, cutoff),
             ));
         }
         decisions
     }
 
-    /// Every check of one candidate against `cutoff`, and against `orphan`
-    /// too when no T3 thread owns it.
-    pub(crate) fn check(
-        &self,
-        candidate: &Candidate,
-        cutoff: SystemTime,
-        orphan: SystemTime,
-    ) -> Result<Fingerprint> {
+    /// Every check of one candidate against `cutoff`.
+    pub(crate) fn check(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<Fingerprint> {
         let Candidate {
             kind, path, device, ..
         } = candidate;
         let checked = match kind {
             Kind::TaskScratch | Kind::T3Scratch => {
-                let orphaned = self.check_owner(candidate, cutoff)?;
-                let cutoff = if orphaned { orphan.min(cutoff) } else { cutoff };
+                self.check_owner(candidate, cutoff)?;
                 if *kind == Kind::TaskScratch {
                     self.check_sessions(path, cutoff)?;
                 }
-                let mut checked = worktree_prune::inspect_tree(path, *device, cutoff, false)?;
-                checked.orphan = orphaned;
-                checked
+                worktree_prune::inspect_tree(path, *device, cutoff, false)?
             }
             Kind::T3Worktree | Kind::OpenCode | Kind::Dev => {
                 // A precheck holds only for the cutoff it was made against.
@@ -915,7 +839,6 @@ impl Sources {
                     path,
                     *device,
                     cutoff,
-                    orphan,
                     || {
                         self.check_sessions(path, cutoff)?;
                         self.check_owner(candidate, cutoff)
@@ -937,18 +860,17 @@ impl Sources {
         worktree_prune::check_sessions(sessions, path, cutoff)
     }
 
-    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<bool> {
+    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<()> {
         let Candidate { kind, path, .. } = candidate;
         if !kind.needs_t3() {
-            return Ok(false);
+            return Ok(());
         }
         if let Some(error) = &self.t3_error {
             bail!("T3 state is unreadable: {error}");
         }
         match (&self.t3, kind) {
             (Some(state), _) => state.check(path, cutoff.into(), *kind),
-            (None, Kind::TaskScratch) => Ok(true),
-            (None, Kind::Dev) => Ok(false),
+            (None, Kind::TaskScratch | Kind::Dev) => Ok(()),
             (None, _) => bail!("T3 state was not read"),
         }
     }
@@ -1401,14 +1323,13 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
-/// Classify every candidate under `policy`, sizes and estimates included.
-fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result<Vec<Row>> {
+/// Classify every candidate against `cutoff`, sizes and estimates included.
+fn survey(home: &Path, cutoff: SystemTime, keeps: &Keeps, now: SystemTime) -> Result<Vec<Row>> {
     // Checks, estimates and sizes share one scan per workspace.
     let _scans = tree_scan::remember();
     let mut sources = Sources::list(home);
-    let cutoff = |kind| policy.cutoff(kind);
     let held = keeps.holds(&sources.candidates, now);
-    let first = sources.first_pass(&cutoff, policy.orphan, &held);
+    let first = sources.first_pass(cutoff, &held);
     let checked: Vec<_> = sources.candidates.iter().zip(&first).collect();
     let mut rows = tree_scan::parallel(&checked, |(candidate, decision)| {
         classify(
@@ -1421,7 +1342,7 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result
     });
     measure(
         &mut rows,
-        policy,
+        cutoff,
         now,
         &sources.activity(),
         &state_dir(home),
@@ -1435,7 +1356,7 @@ fn survey(home: &Path, policy: Policy, keeps: &Keeps, now: SystemTime) -> Result
 fn status(home: &Path, json: bool) -> Result<()> {
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
-    let rows = survey(home, Policy::standard(now)?, &keeps, now)?;
+    let rows = survey(home, cutoff(now, RETENTION_DAYS)?, &keeps, now)?;
     let rows = sorted(&rows);
     if json {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
@@ -1469,8 +1390,7 @@ fn status(home: &Path, json: bool) -> Result<()> {
         count(|when| matches!(when, When::Waiting(_))),
     );
     println!(
-        "Retention: {AGENT_RETENTION_DAYS}d idle for settled agent workspaces, {DEV_RETENTION_DAYS}d for ~/dev worktrees, \
-         {ORPHAN_RETENTION_DAYS}d for scratch and T3 workspaces no thread owns. \
+        "Retention: {RETENTION_DAYS}d idle for every workspace, owned or not. \
          Preview with `sweep clean --dry-run` or bring forward a forecast with \
          `sweep clean --within 3d --dry-run`. Use `sweep keep PATH` to hold the workspace containing PATH."
     );
@@ -1492,9 +1412,9 @@ fn clean(
             now.checked_add(span).context("forecast duration too long")
         })
         .transpose()?;
-    let policy = match age {
-        Some(age) => Policy::uniform(parse_age(age, now)?),
-        None => Policy::standard(now)?,
+    let idle_since = match age {
+        Some(age) => parse_age(age, now)?,
+        None => cutoff(now, RETENTION_DAYS)?,
     };
     let dir = state_dir(home);
     println!("Checking scratch directories and worktrees for cleanup…");
@@ -1502,7 +1422,7 @@ fn clean(
         println!("Selecting workspaces forecast to go within {within}.");
     }
     let keeps = Keeps::load(&dir)?;
-    let rows = survey(home, policy, &keeps, now)?;
+    let rows = survey(home, idle_since, &keeps, now)?;
     let (due, excluded): (Vec<_>, Vec<_>) =
         sorted(&rows).into_iter().partition(|row| match deadline {
             Some(deadline) => forecast(row, now).is_some_and(|due| due <= deadline),
@@ -1574,18 +1494,12 @@ fn clean(
     println!("Rechecking {} confirmed workspaces…", paths.len());
     // Apply the usual retention as of the last hourly slot in the forecast.
     // Never let activity after the preview count as idle.
-    let policy = if let Some(deadline) = deadline {
-        let future = Policy::standard(hour_start(deadline))?;
-        Policy {
-            agent: future.agent.min(now),
-            dev: future.dev.min(now),
-            orphan: future.orphan.min(now),
-        }
-    } else {
-        policy
+    let idle_since = match deadline {
+        Some(deadline) => cutoff(hour_start(deadline), RETENTION_DAYS)?.min(now),
+        None => idle_since,
     };
     let mut blocked = Vec::new();
-    let (_, result) = cleanup(home, policy, &keeps, Some(&paths), false, &mut blocked);
+    let (_, result) = cleanup(home, idle_since, &keeps, Some(&paths), false, &mut blocked);
     for entry in &blocked {
         println!("Kept {}: {}", entry.path.display(), entry.reason);
     }
@@ -1787,37 +1701,17 @@ mod tests {
     }
 
     #[test]
-    fn orphans_wait_the_orphan_retention_except_under_a_manual_age() -> Result<()> {
+    fn every_workspace_waits_the_same_retention_after_its_latest_activity() -> Result<()> {
         let now = SystemTime::now();
         let day = Duration::from_secs(86_400);
-        let standard = Policy::standard(now)?;
-        let kind = Kind::T3Scratch;
+        let retention = now.duration_since(cutoff(now, RETENTION_DAYS)?)?;
         let files = Some(now - 4 * day);
-        // Files idle 4 days: an owned workspace is overdue, an orphan has 3 days left.
+        // Files idle 4 days are a day overdue.
+        assert_eq!(eligible_at(retention, None, files, now), now - day);
+        // Recent owner activity still holds the workspace for the retention.
         assert_eq!(
-            eligible_at(standard, kind, false, None, files, now),
-            now - day
-        );
-        assert_eq!(
-            eligible_at(standard, kind, true, None, files, now),
-            now + 3 * day
-        );
-        // A settled owner still waits only the kind's retention after its activity.
-        let files = Some(now - 6 * day);
-        let owner = Some(now - 4 * day);
-        assert_eq!(
-            eligible_at(standard, kind, true, owner, files, now),
+            eligible_at(retention, Some(now - 2 * day), files, now),
             now + day
-        );
-        assert_eq!(
-            eligible_at(standard, kind, true, Some(now), files, now),
-            now + 3 * day
-        );
-        // `sweep clean 3d` applies its age to orphans too.
-        let manual = Policy::uniform(now - 3 * day);
-        assert_eq!(
-            eligible_at(manual, kind, true, None, Some(now - 4 * day), now),
-            now - day
         );
         Ok(())
     }

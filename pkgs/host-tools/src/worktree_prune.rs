@@ -262,8 +262,6 @@ pub(crate) struct Fingerprint {
     repos: Vec<Repository>,
     /// Work to save before removal.
     saves: Vec<Save>,
-    /// No owner is left to wait on, so it waits the orphan retention.
-    pub(crate) orphan: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1392,7 +1390,6 @@ pub(crate) fn inspect_tree(
         nested,
         repos,
         saves,
-        orphan: false,
     })
 }
 
@@ -1598,14 +1595,12 @@ impl Precheck {
 /// lose. Cheap signs come first and the tree walk last, only for a worktree
 /// that is idle and unowned: it visits build outputs too. Waiting reasons win
 /// over Git's verdict, so only an idle, unused worktree asks for attention.
-/// `owner` says whether no owner is left to wait on; the files then must
-/// predate `orphan` too.
+/// `owner` keeps it while an owner still uses it.
 pub(crate) fn check_worktree(
     worktree: &Path,
     device: u64,
     cutoff: SystemTime,
-    orphan: SystemTime,
-    owner: impl FnOnce() -> Result<bool>,
+    owner: impl FnOnce() -> Result<()>,
     precheck: Option<Precheck>,
 ) -> Result<Fingerprint> {
     let precheck = match precheck {
@@ -1613,28 +1608,18 @@ pub(crate) fn check_worktree(
         None => precheck_worktree(worktree, cutoff)?,
     };
     keep_unless!(!precheck.recent, "changed recently");
-    let orphaned = owner()?;
-    let stricter = orphaned && orphan < cutoff;
-    let cutoff = if stricter { orphan } else { cutoff };
+    owner()?;
     if precheck.plain {
-        return Ok(Fingerprint {
-            orphan: orphaned,
-            ..inspect_tree(worktree, device, cutoff, false)?
-        });
+        return inspect_tree(worktree, device, cutoff, false);
     }
     keep_unless!(!precheck.locked, "locked with git worktree lock");
     if let Some((time, path)) = &precheck.activity {
         keep_unless!(*time < cutoff, "{} changed recently", path.display());
     }
     let tree = inspect_tree(worktree, device, cutoff, true)?;
-    // The precheck's verdict judged in-place edits against the ordinary cutoff.
-    let verdict = if stricter {
-        check_git(worktree, cutoff)?
-    } else {
-        precheck
-            .git
-            .context("an idle worktree has Git's verdict")??
-    };
+    let verdict = precheck
+        .git
+        .context("an idle worktree has Git's verdict")??;
     let mut saves = tree.saves;
     saves.extend(verdict.saves);
     saves.sort();
@@ -1642,7 +1627,6 @@ pub(crate) fn check_worktree(
     Ok(Fingerprint {
         head: Some(verdict.head),
         saves,
-        orphan: orphaned,
         file_activity: tree.file_activity.max(verdict.file_activity),
         ..tree
     })
@@ -2171,7 +2155,7 @@ pub(crate) fn tidy_opencode(root: &Path) -> Result<()> {
 /// process list. `held` names what the user holds back.
 pub(crate) fn first_pass(
     candidates: &[Candidate],
-    cutoff: &(dyn Fn(Kind) -> SystemTime + Sync),
+    cutoff: SystemTime,
     held: &(dyn Fn(&Path) -> Option<String> + Sync),
     check: &(dyn Fn(&Candidate, SystemTime) -> Result<Fingerprint> + Sync),
 ) -> Vec<Decision<Fingerprint>> {
@@ -2190,7 +2174,7 @@ pub(crate) fn first_pass(
             dependency: None,
             file_activity: None,
         })),
-        None => decide_once(check(candidate, cutoff(candidate.kind))),
+        None => decide_once(check(candidate, cutoff)),
     })
 }
 
@@ -2201,7 +2185,7 @@ pub(crate) fn first_pass(
 pub(crate) fn confirm<'a>(
     candidates: &[Candidate],
     first: Vec<Decision<Fingerprint>>,
-    cutoff: &dyn Fn(Kind) -> SystemTime,
+    cutoff: SystemTime,
     check: &dyn Fn(&Candidate, SystemTime) -> Result<Fingerprint>,
     dry_run: bool,
     reports: &mut BTreeMap<Kind, Report>,
@@ -2217,7 +2201,7 @@ pub(crate) fn confirm<'a>(
             let decision = match decision {
                 Ok(Ok(checked)) if !dry_run => {
                     println!("Checking {}", candidate.path.display());
-                    agree(checked, check(candidate, cutoff(kind)))
+                    agree(checked, check(candidate, cutoff))
                 }
                 other => other,
             };
@@ -2249,12 +2233,7 @@ pub(crate) fn confirm<'a>(
         dependencies = waiting;
         pending = ready
             .into_iter()
-            .map(|(candidate, _)| {
-                (
-                    candidate,
-                    decide_once(check(candidate, cutoff(candidate.kind))),
-                )
-            })
+            .map(|(candidate, _)| (candidate, decide_once(check(candidate, cutoff))))
             .collect();
         if pending.is_empty() {
             break;
@@ -2468,7 +2447,7 @@ mod tests {
         dry_run: bool,
         blocked: &mut Vec<Blocked>,
     ) -> Result<()> {
-        let first = first_pass(&candidates, &|_| cutoff, &|_| None, check);
+        let first = first_pass(&candidates, cutoff, &|_| None, check);
         let mut reports = BTreeMap::new();
         let bundles = BUNDLES.with(|dir| dir.clone());
         let index = bundles.join("saved.json");
@@ -2476,7 +2455,7 @@ mod tests {
         confirm(
             &candidates,
             first,
-            &|_| cutoff,
+            cutoff,
             check,
             dry_run,
             &mut reports,
@@ -2532,8 +2511,7 @@ mod tests {
                     &candidate.path,
                     candidate.device,
                     cutoff,
-                    cutoff,
-                    || check_sessions(&sessions, &candidate.path, cutoff).map(|()| false),
+                    || check_sessions(&sessions, &candidate.path, cutoff),
                     None,
                 )
             },
@@ -2562,8 +2540,7 @@ mod tests {
                     &candidate.path,
                     candidate.device,
                     cutoff,
-                    cutoff,
-                    || owner(&candidate.path).map(|()| false),
+                    || owner(&candidate.path),
                     None,
                 )
             },
@@ -2861,8 +2838,7 @@ mod tests {
                 &worktree,
                 device,
                 SystemTime::now() + Duration::from_secs(60),
-                SystemTime::now() + Duration::from_secs(60),
-                || Ok(false),
+                || Ok(()),
                 None,
             )
         };
@@ -3136,7 +3112,7 @@ mod tests {
         let old = now - 2 * day;
         let cutoff = now - day;
         let device = worktree.metadata()?.dev();
-        let check = || check_worktree(&worktree, device, cutoff, cutoff, || Ok(false), None);
+        let check = || check_worktree(&worktree, device, cutoff, || Ok(()), None);
         age(&worktree, old)?;
         age(&checkout.join(".git/worktrees"), old)?;
         fs::create_dir(scratch.join("recent"))?;
@@ -3169,26 +3145,6 @@ mod tests {
                     repo: reference.join(".git"),
                 },
             ]
-        );
-        assert!(!checked.orphan);
-        // Without an owner the files must predate the orphan cutoff too.
-        let orphaned =
-            |orphan| check_worktree(&worktree, device, cutoff, orphan, || Ok(true), None);
-        let kept = decide_once(orphaned(now - 3 * day))?
-            .expect_err("an orphan idle 2 days did not wait 3");
-        assert!(kept.reason.contains("changed recently"), "{kept:?}");
-        assert!(orphaned(cutoff)?.orphan);
-        // An in-place edit leaves directory times alone, so Git's verdict
-        // must use the orphan cutoff too.
-        age(&worktree, now - 4 * day)?;
-        age(&checkout.join(".git/worktrees"), now - 4 * day)?;
-        fs::File::open(&tracked)?.set_modified(old)?;
-        assert!(check().is_ok());
-        let kept = decide_once(orphaned(now - 3 * day))?
-            .expect_err("an orphan's 2-day-old edit did not keep it");
-        assert!(
-            kept.reason.contains("tracked.txt changed recently"),
-            "{kept:?}"
         );
 
         // Only the root `.scratch/` is disposable, and a saved WIP commit
@@ -3291,7 +3247,7 @@ mod tests {
         age(&checkout.join(".git/worktrees"), old)?;
         let device = worktree.metadata()?.dev();
         let cutoff = old + Duration::from_secs(86_400);
-        let check = || check_worktree(&worktree, device, cutoff, cutoff, || Ok(false), None);
+        let check = || check_worktree(&worktree, device, cutoff, || Ok(()), None);
         let module = worktree.join(".scratch/module");
         let repo = admin_dir(&module)?;
         assert!(
@@ -3616,7 +3572,7 @@ mod tests {
         let device = base.metadata()?.dev();
         let check = |candidate: &Candidate, cutoff| {
             if candidate.kind == Kind::T3Worktree {
-                check_worktree(&candidate.path, device, cutoff, cutoff, || Ok(false), None)
+                check_worktree(&candidate.path, device, cutoff, || Ok(()), None)
             } else {
                 inspect_tree(&candidate.path, device, cutoff, false)
             }
@@ -3784,8 +3740,7 @@ mod tests {
             &stale,
             stale.metadata()?.dev(),
             SystemTime::now() + max_age,
-            SystemTime::now() + max_age,
-            || Ok(false),
+            || Ok(()),
             None,
         )?;
         let store = Store {

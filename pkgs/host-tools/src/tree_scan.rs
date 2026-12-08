@@ -617,8 +617,8 @@ mod tests {
             "bare/refs",
             "bare/worktrees/linked",
         ]
-            .into_iter()
-            .chain(caches)
+        .into_iter()
+        .chain(caches)
         {
             fs::create_dir_all(root.join(dir))?;
         }

@@ -33,11 +33,11 @@ leave T3's worktree cleanup rules unset.
 
 ## Cleanup and recovery
 
-- After three idle days, sweep removes scratch with a verified settled T3
-  owner, eligible T3 worktrees with an owner, and OpenCode worktrees. After
-  seven, it removes ownerless scratch (including `~/dev/scratch`), T3
-  workspaces whose thread is gone, and linked worktrees under `~/dev`.
-  Active owners and unreadable owner state keep the workspace. An explicit
+- After three idle days, sweep removes every managed workspace: scratch with
+  a settled T3 owner or none (including `~/dev/scratch`), T3 workspaces whose
+  thread is gone, OpenCode worktrees, and linked worktrees under `~/dev`.
+  Owner activity restarts the three days. Active owners and unreadable owner
+  state keep the workspace. An explicit
   `sweep clean AGE` overrides the idle period; ownership checks still apply.
 - Before removing a workspace, save what Git would lose. Up to 100 MiB of
   uncommitted changes (excluding ignored files) and a detached unreferenced

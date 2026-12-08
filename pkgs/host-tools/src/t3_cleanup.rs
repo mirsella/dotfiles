@@ -239,11 +239,10 @@ impl State {
 
     /// Keep `folder` while T3 needs it: a project or open provider session in
     /// it, or a thread bound at or inside it (or above it, for scratch) that is
-    /// not settled and idle since `cutoff`. Returns whether it is orphaned:
-    /// projectless scratch without a thread, or a workspace whose thread T3 no
-    /// longer lists. No thread says whether that work settled, so only the
-    /// files' age counts, over the longer orphan retention.
-    pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<bool> {
+    /// not settled and idle since `cutoff`. A workspace no listed thread uses,
+    /// such as projectless scratch or one whose thread was deleted, is left to
+    /// the files' age.
+    pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<()> {
         let scratch = matches!(kind, Kind::TaskScratch | Kind::T3Scratch);
         let overlaps =
             |path: &Path| path.starts_with(folder) || (scratch && folder.starts_with(path));
@@ -261,12 +260,11 @@ impl State {
             .filter(|binding| overlaps(&binding.raw) || overlaps(&binding.resolved))
             .collect();
         if bindings.is_empty() {
-            return Ok(scratch);
+            return Ok(());
         }
         let Some(threads) = &self.threads else {
             return Err(keep("T3 is not running, so its threads cannot be checked"));
         };
-        let mut orphaned = false;
         let mut owners = Vec::new();
         for Binding { id, raw, resolved } in bindings {
             keep_unless!(
@@ -281,7 +279,6 @@ impl State {
                 // T3's multi-repo workspaces bind to a checkout inside the
                 // folder. Require the shell to confirm that nested binding.
                 keep_unless!(raw == folder, "thread {id} has an unverifiable nested path");
-                orphaned = true;
                 continue;
             };
             keep_unless!(
@@ -300,7 +297,7 @@ impl State {
                 );
             }
         }
-        Ok(orphaned)
+        Ok(())
     }
 }
 
@@ -675,8 +672,8 @@ mod tests {
             Some(catalog.clone()),
             Some(shell(vec![a.clone(), b.clone()])),
         )?;
-        assert!(!state.check(&folder, cutoff(), Kind::T3Worktree)?);
-        assert!(!state.check(&folder, cutoff(), Kind::TaskScratch)?);
+        state.check(&folder, cutoff(), Kind::T3Worktree)?;
+        state.check(&folder, cutoff(), Kind::TaskScratch)?;
         assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         a["settledAt"] = Value::Null;
         b["status"] = json!("running");
@@ -710,10 +707,9 @@ mod tests {
         let state = State::new(base.path(), Some(vec![]), Some(shell(threads)))?;
         assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         let unknown = folder.with_file_name("unknown");
-        // Scratch no thread uses waits for the orphan period; outside scratch
-        // an unbound folder is left to the Git checks.
-        assert!(state.check(&unknown, cutoff(), Kind::T3Scratch)?);
-        assert!(!state.check(&unknown, cutoff(), Kind::T3Worktree)?);
+        // A folder no thread uses is left to the files' age and Git checks.
+        state.check(&unknown, cutoff(), Kind::T3Scratch)?;
+        state.check(&unknown, cutoff(), Kind::T3Worktree)?;
         // With T3 stopped, a bound folder cannot be checked.
         let offline = State::new(base.path(), Some(vec![bound("a", &folder)]), None)?;
         assert!(kept(offline.check(&folder, cutoff(), Kind::T3Worktree)));
@@ -732,7 +728,7 @@ mod tests {
         // A thread the shell no longer lists leaves only the files' age.
         let catalog = vec![bound("a", &folder), bound("deleted", &folder)];
         let state = State::new(base.path(), Some(catalog.clone()), Some(live.clone()))?;
-        assert!(state.check(&folder, cutoff(), Kind::T3Scratch)?);
+        state.check(&folder, cutoff(), Kind::T3Scratch)?;
         let mut scheduled = catalog;
         scheduled.push(CatalogEntry::Schedule {
             id: "deleted".into(),

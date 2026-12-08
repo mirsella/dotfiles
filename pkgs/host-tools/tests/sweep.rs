@@ -103,7 +103,7 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
 }
 
 #[test]
-fn ownerless_scratch_waits_seven_days_and_reports_eligibility() -> Result<()> {
+fn ownerless_scratch_waits_three_days_and_reports_eligibility() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let workspace = home.join("dev/scratch/job");
@@ -128,17 +128,17 @@ fn ownerless_scratch_waits_seven_days_and_reports_eligibility() -> Result<()> {
         Ok(output.stdout)
     };
 
-    age(4)?;
+    age(2)?;
     let rows: Vec<Value> = serde_json::from_slice(&run(&["status", "--json"])?)?;
     let [row] = rows.as_slice() else {
         panic!("expected one workspace, got {rows:?}");
     };
     assert_eq!(row["state"], "later");
-    assert_eq!(row["retention_days"], 7.0);
+    assert_eq!(row["retention_days"], 3.0);
     assert!(row["eligible_at"].is_string());
     run(&["auto"])?;
     assert!(workspace.is_dir());
-    age(8)?;
+    age(4)?;
     let database = home.join(".local/share/opencode/opencode.db");
     fs::create_dir_all(database.parent().unwrap())?;
     symlink(home.join("missing.db"), &database)?;
@@ -163,9 +163,9 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
     let now = SystemTime::now();
     for (path, hours) in [
         (&already_due, 8 * 24),
-        (&within, 4 * 24 + 2),
-        (&outside, 4 * 24 - 2),
-        (&held, 4 * 24 + 2),
+        (&within, 2 * 24 + 2),
+        (&outside, 2 * 24 - 2),
+        (&held, 2 * 24 + 2),
     ] {
         fs::create_dir_all(path)?;
         age(path, now - Duration::from_secs(hours * 3_600))?;
@@ -189,10 +189,10 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
 
     run(&["keep", "dev/scratch/held"])?;
     let status = run(&["status"])?;
-    assert!(status.contains("Within a day: 1 ("));
-    assert!(status.contains("3 days: 2 ("));
+    assert!(status.contains("Within a day: 2 ("), "{status}");
+    assert!(status.contains("3 days: 3 ("), "{status}");
 
-    let preview = run(&["clean", "--within", "3d", "--dry-run"])?;
+    let preview = run(&["clean", "--within", "1d", "--dry-run"])?;
     assert!(preview.contains("Remove 2 workspaces ("));
     assert!(preview.contains("dev/scratch/already-due"));
     assert!(preview.contains("dev/scratch/within-window"));
@@ -203,7 +203,7 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
         .status
         .success());
 
-    run(&["clean", "--within", "3d", "--yes"])?;
+    run(&["clean", "--within", "1d", "--yes"])?;
     assert!(!already_due.exists());
     assert!(!within.exists());
     assert!(outside.is_dir());
@@ -305,7 +305,7 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
 
     let recent = now - Duration::from_secs(86_400);
     fs::File::open(checkout.join("file"))?.set_modified(recent)?;
-    let forecast = run(&["clean", "--within", "3d", "--dry-run"])?;
+    let forecast = run(&["clean", "--within", "1d", "--dry-run"])?;
     assert!(
         !forecast.contains("partial clone cannot be saved offline"),
         "{forecast}"
@@ -321,7 +321,7 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     )?;
     age(&workspace, old)?;
     fs::File::open(checkout.join("file"))?.set_modified(recent)?;
-    let forecast = run(&["clean", "--within", "3d", "--dry-run"])?;
+    let forecast = run(&["clean", "--within", "1d", "--dry-run"])?;
     assert!(
         forecast.contains("No workspaces in that forecast can go."),
         "{forecast}"
