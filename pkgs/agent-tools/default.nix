@@ -56,6 +56,10 @@ let
     When delegation is requested, use T3 Code's `delegate_task` for every
     subagent in this OpenCode provider, including same-provider workers.
     This takes precedence over T3's generic guidance to use native subagents.
+    Target the `opencode` provider instance for every delegate, reviews
+    included, and pick the model from the models it lists. Do not target
+    T3's Codex, Claude or other provider instances unless the user names
+    one for this task.
   '';
   t3OpenCodeConfig = writeText "t3-opencode.json" (builtins.toJSON {
     experimental.codemode_agents = false;
