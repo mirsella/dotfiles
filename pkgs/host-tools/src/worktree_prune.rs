@@ -1648,12 +1648,14 @@ pub(crate) fn check_worktree(
     })
 }
 
-/// When Git last worked in a linked worktree. Its HEAD, index and reflog
-/// live in the repository's administrative folder, outside the tree walk.
+/// When Git last worked in a linked worktree. Its HEAD and reflog live in the
+/// repository's administrative folder, outside the tree walk. The index is
+/// left out: any `git status`, including a Git UI opened only to look,
+/// rewrites it.
 pub(crate) fn git_activity(worktree: &Path) -> Option<(SystemTime, PathBuf)> {
     let text = fs::read_to_string(worktree.join(".git")).ok()?;
     let admin = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
-    ["HEAD", "index", "logs/HEAD"]
+    ["HEAD", "logs/HEAD"]
         .into_iter()
         .filter_map(|name| {
             let path = admin.join(name);
@@ -2648,6 +2650,22 @@ mod tests {
                 &["worktree", "add", "--quiet", "--detach", path, "main"],
             ),
         }
+    }
+
+    #[test]
+    fn git_status_refreshing_the_index_is_not_activity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_remote, checkout) = repository(&base)?;
+        let worktree = base.join("linked");
+        add_worktree(&checkout, &worktree, Some("linked"))?;
+        let admin = admin_dir(&worktree)?;
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        age(&admin, old)?;
+        // A Git UI's `git status` rewrites only the index.
+        fs::File::open(admin.join("index"))?.set_modified(SystemTime::now())?;
+        assert_eq!(git_activity(&worktree).map(|(time, _)| time), Some(old));
+        Ok(())
     }
 
     #[test]

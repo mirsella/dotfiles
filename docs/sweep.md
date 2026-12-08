@@ -91,7 +91,10 @@ leave T3's worktree cleanup rules unset.
   Code opens a thread in `~/dev/dotfiles` on that host with those links.
   In Plasma, Minimize keeps the notice in history; Close removes it.
 - Check cheap signs of activity first: directory times, Git administrative
-  paths (HEAD, index, reflog), T3 thread activity and OpenCode sessions.
+  paths (HEAD, reflog), T3 thread activity and OpenCode sessions. Nothing
+  else in a Git folder, nested `.git` or a bare repository's linked-worktree
+  folder, counts: any `git status`, such as a Git UI opened only to look,
+  rewrites the index and with it the folder's time.
   In-place edits count when Git reports the file changed. Walk directories only for
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.

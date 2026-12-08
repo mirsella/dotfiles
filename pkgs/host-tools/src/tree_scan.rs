@@ -5,9 +5,10 @@
 //! By default only directories are stat'ed: the listing already gives every
 //! entry's type, and a directory's time moves whenever something inside it is
 //! created, renamed or deleted, which is how builds, editors and agents write.
-//! Nested `.git` directories are not walked; their HEAD, index and reflog
-//! times stand for them. Sizes need every file, so only `sweep`'s listing asks
-//! for them.
+//! Nested `.git` directories, and a bare repository's linked-worktree folders,
+//! are not walked for times: any `git status` rewrites the index, so their HEAD
+//! and reflog times stand for them. Sizes need every file, so only `sweep`'s
+//! listing asks for them.
 //!
 //! While a run remembers, the threads it hands work to share one scan per
 //! workspace and one look at running processes.
@@ -114,7 +115,11 @@ fn cache_tag(path: &Path) -> bool {
 enum GitScan {
     Save,
     Cache,
+    /// Inside a nested `.git` directory.
     Ignore,
+    /// A bare repository's `worktrees` directory: each entry is a linked
+    /// worktree's Git folder.
+    Worktrees,
 }
 
 type Job = (PathBuf, GitScan);
@@ -207,7 +212,7 @@ impl Walk<'_> {
 
     /// A nested repository's own activity, without walking its objects.
     fn note_repository(&self, git_dir: &Path, found: &mut Found) {
-        for name in ["HEAD", "index", "logs/HEAD"] {
+        for name in ["HEAD", "logs/HEAD"] {
             let path = git_dir.join(name);
             if let Ok(time) = path.symlink_metadata().and_then(|info| info.modified()) {
                 found.saw(time, || path);
@@ -255,7 +260,7 @@ impl Walk<'_> {
                 continue;
             };
             let name = entry.file_name();
-            if git != GitScan::Ignore {
+            if git == GitScan::Save || git == GitScan::Cache {
                 match name.to_str() {
                     Some("HEAD") if kind.is_file() || kind.is_symlink() => bare[0] = true,
                     Some("objects") if kind.is_dir() || kind.is_symlink() => bare[1] = true,
@@ -313,19 +318,26 @@ impl Walk<'_> {
                 continue;
             }
             found.size += info.blocks() * 512;
-            if let Ok(time) = info.modified() {
-                if git != GitScan::Ignore && kind.is_dir() && name == "worktrees" {
+            // Inside a Git folder only HEAD and the reflog count: any
+            // `git status` rewrites the index, and with it the folder's time.
+            let git_folder = is_git || git == GitScan::Worktrees;
+            if !git_folder
+                && git != GitScan::Ignore
+                && let Ok(time) = info.modified()
+            {
+                if kind.is_dir() && name == "worktrees" {
                     registrations = Some((time, entry.path()));
                 } else {
                     found.saw(time, || entry.path());
                 }
             }
             if kind.is_dir() {
-                if is_git && !self.sizes {
+                if git_folder {
                     self.note_repository(&entry.path(), found);
-                } else {
+                }
+                if !git_folder || self.sizes {
                     let path = entry.path();
-                    let child_git = if is_git || git == GitScan::Ignore {
+                    let child_git = if git_folder || git == GitScan::Ignore {
                         GitScan::Ignore
                     } else if CACHES.contains(&name.as_encoded_bytes()) {
                         GitScan::Cache
@@ -338,12 +350,12 @@ impl Walk<'_> {
         }
         if tagged {
             for (_, git) in &mut subdirectories {
-                if *git != GitScan::Ignore {
+                if *git == GitScan::Save {
                     *git = GitScan::Cache;
                 }
             }
         }
-        if checkout && git != GitScan::Ignore {
+        if checkout && (git == GitScan::Save || git == GitScan::Cache) {
             let root_scratch = self
                 .own_git
                 .and_then(Path::parent)
@@ -353,6 +365,11 @@ impl Walk<'_> {
         }
         if bare == [true; 3] {
             found.bare.push(directory.to_owned());
+            for (path, git) in &mut subdirectories {
+                if path.file_name() == Some(OsStr::new("worktrees")) {
+                    *git = GitScan::Worktrees;
+                }
+            }
             // Removing a Git registration is not new activity in its owner.
             // The entries inside still count, including newly added worktrees.
         } else if let Some((time, path)) = registrations {
@@ -593,7 +610,13 @@ mod tests {
             "home/git/db/dep/objects",
             "home/git/db/dep/refs",
         ];
-        for dir in ["a/b/c", "clone/.git/objects", "bare/objects", "bare/refs"]
+        for dir in [
+            "a/b/c",
+            "clone/.git/objects",
+            "bare/objects",
+            "bare/refs",
+            "bare/worktrees/linked",
+        ]
             .into_iter()
             .chain(caches)
         {
@@ -601,7 +624,10 @@ mod tests {
         }
         fs::write(root.join("a/b/c/data"), vec![7u8; 64 * 1024])?;
         fs::write(root.join("clone/.git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(root.join("clone/.git/index"), "")?;
         fs::write(root.join("bare/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(root.join("bare/worktrees/linked/HEAD"), "0000\n")?;
+        fs::write(root.join("bare/worktrees/linked/index"), "")?;
         fs::write(
             root.join("node_modules/dep/.git/HEAD"),
             "ref: refs/heads/main\n",
@@ -633,10 +659,15 @@ mod tests {
             "clone/.git",
             "clone/.git/objects",
             "clone/.git/HEAD",
+            "clone/.git/index",
             "bare",
             "bare/objects",
             "bare/refs",
             "bare/HEAD",
+            "bare/worktrees",
+            "bare/worktrees/linked",
+            "bare/worktrees/linked/HEAD",
+            "bare/worktrees/linked/index",
             ".git",
             "node_modules",
             "node_modules/dep",
@@ -699,6 +730,21 @@ mod tests {
         age(&root.join("clone/.git/HEAD"), old + Duration::from_secs(90))?;
         let names = scan(&root, device, Some(&own), None, false)?;
         assert_eq!(names.newest_path, root.join("clone/.git/HEAD"));
+        // A `git status` refreshing the index, and the folder time its
+        // rename leaves, are not activity in either mode.
+        age(
+            &root.join("clone/.git/index"),
+            old + Duration::from_secs(120),
+        )?;
+        age(&root.join("clone/.git"), old + Duration::from_secs(120))?;
+        // Nor in a bare repository's linked-worktree folder.
+        let linked = root.join("bare/worktrees/linked");
+        age(&linked.join("index"), old + Duration::from_secs(120))?;
+        age(&linked, old + Duration::from_secs(120))?;
+        for sizes in [false, true] {
+            let refreshed = scan(&root, device, Some(&own), None, sizes)?;
+            assert_eq!(refreshed.newest_path, root.join("clone/.git/HEAD"));
+        }
 
         // Stopping early still names a change at least that recent.
         let stopped = scan(
