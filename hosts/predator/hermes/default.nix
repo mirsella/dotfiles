@@ -535,7 +535,7 @@ in {
         custom_providers = [];
         providers = lib.genAttrs disabledProviders (_: { enabled = false; });
         auth.adopt_external_logins = false;
-        skills.external_dirs = [ "${ownerHome}/.agents/skills" "${ownerHome}/.codex/skills" ];
+        skills.external_dirs = [ "${ownerHome}/.agents/skills" ];
         skills.disabled = [ "personal-accounts" ];
         mcp_servers = appMcpServers // {
           # T3 OAuth needs HTTPS when connecting from another host.

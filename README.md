@@ -178,8 +178,8 @@ fresh when Plasma restarts.
 
 ### CodexBar
 
-The widget shows the Codex and Claude subscriptions and the Claude Platform
-promotional credit. `secrets/codexbar.yaml` holds the shared CodexBar config
+The widget shows the Claude subscription and the Claude Platform promotional
+credit. `secrets/codexbar.yaml` holds the shared CodexBar config
 snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
 of `~/.config/codexbar/config.json`.
 
@@ -192,13 +192,12 @@ Arch, activate Home Manager:
 ```sh
 home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
 "$home_profile/activate"
-chezmoi apply ~/.config/codexbar/config.json
 codexbar usage --provider claude --format json
 ```
 
-After pulling dotfiles updates on another workstation, repeat the activation
-and chezmoi apply. Refresh the Plasma widget after changing its credentials.
-Codex and Claude use each machine's own local login.
+After pulling dotfiles updates on another workstation, repeat the activation.
+Refresh the Plasma widget after changing its credentials.
+Claude uses each machine's own local login.
 
 ### OpenCode, Codex, Claude Code and T3 Code
 

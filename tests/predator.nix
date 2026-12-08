@@ -379,7 +379,7 @@ assert lib.assertMsg (
   && server.users.groups.hermes-private.members == [ "mirsella" ]
   && server.users.users.mirsella.linger
   && !server.services.hermes-agent.createUser
-   && server.services.hermes-agent.settings.skills.external_dirs == [ "/home/mirsella/.agents/skills" "/home/mirsella/.codex/skills" ]
+   && server.services.hermes-agent.settings.skills.external_dirs == [ "/home/mirsella/.agents/skills" ]
    && server.services.hermes-agent.settings.skills.disabled == [ "personal-accounts" ]
    && !(server.services.hermes-agent.hermesHomeFiles ? "skills/personal-accounts/SKILL.md")
    && server.services.hermes-agent.settings.browser == { backend = "browserbase"; cloud_provider = "camofox"; }

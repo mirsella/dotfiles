@@ -284,7 +284,7 @@ in
                 cliPath = "~/.local/bin/codexbar";
                 configMigrated = true;
                 configSourcesMigrated = true;
-                enabledProviders = "codex,claude";
+                enabledProviders = "claude";
                 showApiCredits = true;
                 hideCritters = true;
                 panelDisplayMode = "logos";
