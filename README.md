@@ -1068,11 +1068,11 @@ write tools also require interactive approval from the MCP client.
 
 ### Workstation-local Sleev control service
 
-The `offline-proxy` directory of the committed checkout at `~/.t3/projects/sleev`
-is imported as a `git+file` input; uncommitted changes are ignored, so commit
-there before switching. The lock records the revision and is portable across
-`main` and `laptop`. CI cannot reach that private checkout, so the workflow
-overrides the input with the no-op module in `.github/sleev-offline-stub`.
+The `offline-proxy` directory of the private `mirsella/sleev-offline` repo is
+imported as a `git+ssh` input and fetched from GitHub, so no local clone is
+needed to build. The lock records the revision. CI cannot authenticate to that
+private repo, so the workflow overrides the input with the no-op module in
+`.github/sleev-offline-stub`.
 Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
 without logging request bodies. A switch starts it through `sd-switch`, like
 any other user unit.
@@ -1093,8 +1093,8 @@ the installer's `ExecStart` and derives a private gateway config with the
 local control URL, leaving the original config intact.
 
 Check `systemctl --user status sleev-offline-control` and
-`curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See
-`offline-proxy/README.md` in the local Sleev checkout for configuration and
+`curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See the
+`offline-proxy/README.md` in the `sleev-offline` repo for configuration and
 rollback.
 
 ## Agent prompts

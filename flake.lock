@@ -589,12 +589,12 @@
         "rev": "119fae71c21823e1dd79445007ec8590b99116a1",
         "revCount": 9,
         "type": "git",
-        "url": "file:///home/mirsella/.t3/projects/sleev"
+        "url": "ssh://git@github.com/mirsella/sleev-offline"
       },
       "original": {
         "dir": "offline-proxy",
         "type": "git",
-        "url": "file:///home/mirsella/.t3/projects/sleev"
+        "url": "ssh://git@github.com/mirsella/sleev-offline"
       }
     },
     "sops-nix": {
