@@ -109,6 +109,23 @@ leave T3's worktree cleanup rules unset.
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.
 
+## Build directories
+
+- After workspace cleanup, the hourly run deletes Cargo build directories
+  (any folder with Cargo's `.rustc_info.json` at its root, outside `.git`
+  and `node_modules`) in managed workspaces idle for 12 hours. Idle here
+  means no file, Git HEAD, T3 thread or OpenCode session changed within that
+  time and no T3 thread runs or waits there; the thread need not be settled.
+  A `sweep keep` hold, a held Cargo build lock, or a process with its working
+  directory or an open file inside keeps the directory. Sweep restores the
+  holding folder's time after deleting, so the workspace's own three idle
+  days continue.
+- `sweep builds --dry-run` previews and lists why each other workspace keeps
+  its builds; `sweep builds 2h` uses a different idle time. Run without
+  `--dry-run` to confirm, or with `--yes` for no prompt.
+- Package caches such as `node_modules` stay: on btrfs they mostly share
+  extents with the package store, so deleting them frees little.
+
 ## Desktop Trash and caches
 
 On Main and Laptop, `sweep-maintenance.timer` runs daily, separately from

@@ -342,6 +342,63 @@ impl State {
     /// such as projectless scratch or one whose thread was deleted, is left to
     /// the files' age.
     pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<()> {
+        let mut owners = Vec::new();
+        for (Binding { id, raw, resolved }, thread) in self.owners(folder, kind)? {
+            keep_unless!(
+                raw == resolved && raw.starts_with(folder),
+                "thread {id} uses an alias or a path above it"
+            );
+            let Some(thread) = thread else {
+                // T3's multi-repo workspaces bind to a checkout inside the
+                // folder. Require the shell to confirm that nested binding.
+                keep_unless!(raw == folder, "thread {id} has an unverifiable nested path");
+                continue;
+            };
+            keep_unless!(
+                thread["worktreePath"].as_str().map(Path::new) == Some(raw.as_path()),
+                "thread {id} moved while T3 state was read"
+            );
+            owners.push((id.as_str(), thread));
+        }
+        if let Some(threads) = &self.threads {
+            check_threads(threads, &owners, cutoff)?;
+        }
+        // A task scratch owner may have a branch; Git salvage handles it.
+        if kind == Kind::T3Scratch {
+            for (id, thread) in owners {
+                keep_unless!(
+                    field(thread, "branch")?.is_null(),
+                    "thread {id} has a branch"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep `folder` while a T3 thread bound to it runs, waits, or was active
+    /// since `cutoff`. Unlike `check`, an idle owner need not be settled:
+    /// this guards build outputs, which a later build recreates.
+    pub fn idle(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<()> {
+        for (Binding { id, .. }, thread) in self.owners(folder, kind)? {
+            let Some(thread) = thread else { continue };
+            keep_unless!(
+                !busy(thread, cutoff).with_context(|| format!("thread {id}"))?,
+                "thread {id}: is running or has pending work"
+            );
+            for &key in ACTIVITY {
+                keep_unless!(
+                    timestamp(thread, key)?.is_none_or(|time| time < cutoff),
+                    "thread {id} was active within the idle period"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The threads bound at, inside, or (for scratch) above `folder`, once no
+    /// project, provider session or enabled schedule keeps it. A thread T3 no
+    /// longer lists has no state.
+    fn owners(&self, folder: &Path, kind: Kind) -> Result<Vec<(&Binding, Option<&Value>)>> {
         let scratch = matches!(kind, Kind::TaskScratch | Kind::T3Scratch);
         let overlaps =
             |path: &Path| path.starts_with(folder) || (scratch && folder.starts_with(path));
@@ -359,7 +416,7 @@ impl State {
             .filter(|binding| overlaps(&binding.raw) || overlaps(&binding.resolved))
             .collect();
         if bindings.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(threads) = &self.threads else {
             return Err(keep(
@@ -368,38 +425,15 @@ impl State {
             ));
         };
         let mut owners = Vec::new();
-        for Binding { id, raw, resolved } in bindings {
+        for binding in bindings {
             keep_unless!(
-                raw == resolved && raw.starts_with(folder),
-                "thread {id} uses an alias or a path above it"
+                !self.scheduled.contains(&binding.id),
+                "an enabled T3 schedule uses thread {}",
+                binding.id
             );
-            keep_unless!(
-                !self.scheduled.contains(id),
-                "an enabled T3 schedule uses thread {id}"
-            );
-            let Some(thread) = threads.get(id) else {
-                // T3's multi-repo workspaces bind to a checkout inside the
-                // folder. Require the shell to confirm that nested binding.
-                keep_unless!(raw == folder, "thread {id} has an unverifiable nested path");
-                continue;
-            };
-            keep_unless!(
-                thread["worktreePath"].as_str().map(Path::new) == Some(raw.as_path()),
-                "thread {id} moved while T3 state was read"
-            );
-            owners.push((id.as_str(), thread));
+            owners.push((binding, threads.get(&binding.id)));
         }
-        check_threads(threads, &owners, cutoff)?;
-        // A task scratch owner may have a branch; Git salvage handles it.
-        if kind == Kind::T3Scratch {
-            for (id, thread) in owners {
-                keep_unless!(
-                    field(thread, "branch")?.is_null(),
-                    "thread {id} has a branch"
-                );
-            }
-        }
-        Ok(())
+        Ok(owners)
     }
 }
 

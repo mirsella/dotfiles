@@ -636,3 +636,66 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
     }
     Ok(())
 }
+
+#[test]
+fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let scratch = home.join("dev/scratch");
+    let build = |workspace: &str, target: &str| -> Result<std::path::PathBuf> {
+        let target = scratch.join(workspace).join(target);
+        fs::create_dir_all(target.join("debug/deps"))?;
+        fs::write(target.join(".rustc_info.json"), "{}")?;
+        fs::write(target.join("debug/.cargo-lock"), "")?;
+        fs::write(target.join("debug/deps/libx.rlib"), "x")?;
+        Ok(target)
+    };
+    let idle = build("idle", "target")?;
+    let package = build("idle", "web/node_modules/pkg/target")?;
+    let edited = build("edited", "target")?;
+    let building = build("building", "target")?;
+    let old = SystemTime::now() - Duration::from_secs(86_400);
+    age(&scratch, old)?;
+    fs::write(scratch.join("edited/main.rs"), "fn main() {}\n")?;
+    let lock = fs::File::options()
+        .write(true)
+        .open(building.join("debug/.cargo-lock"))?;
+    lock.lock()?;
+
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let preview = run(&["builds", "--dry-run"])?;
+    assert!(preview.contains("~/dev/scratch/idle/target ("), "{preview}");
+    assert!(preview.contains("Keeping ~/dev/scratch/edited"), "{preview}");
+    assert!(preview.contains("Keeping ~/dev/scratch/building"), "{preview}");
+    assert!(idle.exists(), "a preview deletes nothing");
+
+    run(&["auto"])?;
+    assert!(!idle.exists(), "the idle workspace's build goes");
+    assert!(package.exists(), "package caches stay");
+    assert!(edited.exists(), "a recent edit keeps the build");
+    assert!(building.exists(), "a running build keeps its directory");
+    let kept = scratch.join("idle");
+    assert!(kept.exists(), "the workspace stays for its own retention");
+    assert_eq!(
+        kept.metadata()?.modified()?,
+        old,
+        "deleting the build is not activity"
+    );
+    drop(lock);
+    Ok(())
+}

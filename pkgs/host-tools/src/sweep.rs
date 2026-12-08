@@ -15,6 +15,7 @@
 //! workspace that cannot go without losing work raises one notification when
 //! it first blocks, and a failed run one per distinct failure; reported.json in
 //! the state directory remembers what was said.
+mod builds;
 mod maintenance;
 
 use crate::{
@@ -179,7 +180,12 @@ fn auto(home: &Path) -> Result<()> {
         println!("Checking workspaces for cleanup…");
         let (sources, result) = cleanup(home, cutoff, &keeps, None, false, false, &mut blocked);
         links = sources.thread_links(&blocked);
-        result
+        let builds = builds::auto(&sources, &keeps);
+        match (result, builds) {
+            (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}\nBuilds: {second:#}")),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), builds) => builds.context("Builds"),
+        }
     })();
     for entry in &blocked {
         println!(
@@ -507,7 +513,7 @@ fn classify(
         branch: branch(&candidate.path),
         plan: checked.and_then(Fingerprint::plan),
     };
-    let settled = || sources.check_owner(candidate, now).is_ok();
+    let settled = || sources.check_owner(candidate, now, true).is_ok();
     let blocked = |found: &Kept, idle| {
         let when = if idle {
             When::Blocked(found.reason.clone())
@@ -785,13 +791,7 @@ impl Sources {
             );
             decisions
         };
-        if let Some(loading) = self.loading.take() {
-            match loading.join() {
-                Ok(Ok(state)) => self.t3 = Some(state),
-                Ok(Err(error)) => self.t3_error = Some(format!("{error:#}")),
-                Err(_) => self.t3_error = Some("reading T3 state panicked".into()),
-            }
-        }
+        self.join_t3();
         if let Some(error) = &self.t3_error {
             // Keep everything T3 might use when its state cannot be read.
             self.failures.push(format!("T3 state: {error}"));
@@ -816,6 +816,17 @@ impl Sources {
         decisions
     }
 
+    /// Wait for T3's state; `t3_error` then says whether it loaded.
+    fn join_t3(&mut self) {
+        if let Some(loading) = self.loading.take() {
+            match loading.join() {
+                Ok(Ok(state)) => self.t3 = Some(state),
+                Ok(Err(error)) => self.t3_error = Some(format!("{error:#}")),
+                Err(_) => self.t3_error = Some("reading T3 state panicked".into()),
+            }
+        }
+    }
+
     /// Every check of one candidate against `cutoff`.
     pub(crate) fn check(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<Fingerprint> {
         let Candidate {
@@ -823,7 +834,7 @@ impl Sources {
         } = candidate;
         let checked = match kind {
             Kind::TaskScratch | Kind::T3Scratch => {
-                self.check_owner(candidate, cutoff)?;
+                self.check_owner(candidate, cutoff, true)?;
                 if *kind == Kind::TaskScratch {
                     self.check_sessions(path, cutoff)?;
                 }
@@ -844,7 +855,7 @@ impl Sources {
                     cutoff,
                     || {
                         self.check_sessions(path, cutoff)?;
-                        self.check_owner(candidate, cutoff)
+                        self.check_owner(candidate, cutoff, true)
                     },
                     precheck,
                 )?
@@ -863,7 +874,9 @@ impl Sources {
         worktree_prune::check_sessions(sessions, path, cutoff)
     }
 
-    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<()> {
+    /// Keep a workspace its T3 owner still needs. With `settled`, the owner
+    /// must also have settled; otherwise idle since `cutoff` is enough.
+    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime, settled: bool) -> Result<()> {
         let Candidate { kind, path, .. } = candidate;
         if !kind.needs_t3() {
             return Ok(());
@@ -872,7 +885,8 @@ impl Sources {
             bail!("T3 state is unreadable: {error}");
         }
         match (&self.t3, kind) {
-            (Some(state), _) => state.check(path, cutoff.into(), *kind),
+            (Some(state), _) if settled => state.check(path, cutoff.into(), *kind),
+            (Some(state), _) => state.idle(path, cutoff.into(), *kind),
             (None, Kind::TaskScratch | Kind::Dev) => Ok(()),
             (None, _) => bail!("T3 state was not read"),
         }
@@ -1021,6 +1035,26 @@ pub enum Command {
         /// instead of keeping every workspace a thread is bound to. A run or
         /// request T3 never finished still keeps its workspace. A running
         /// server is always asked directly.
+        #[arg(long)]
+        t3_offline: bool,
+    },
+    /// Delete Cargo build directories in workspaces idle for 12 hours.
+    ///
+    /// The hourly timer does this too. It covers every workspace `sweep`
+    /// manages, but keeps the build directories of a workspace whose files,
+    /// Git HEAD, T3 thread or OpenCode session changed within the idle time,
+    /// whose T3 thread runs or waits, that a `sweep keep` hold covers, or that
+    /// a running Cargo build or other process uses. A later build recreates
+    /// what this deletes. Package caches such as node_modules are left alone:
+    /// they mostly share extents with the package store.
+    #[command(verbatim_doc_comment)]
+    Builds {
+        /// Minimum idle time, such as 30m, 6hr or 2d; the default is 12h.
+        age: Option<String>,
+        #[command(flatten)]
+        prune: Prune,
+        /// When T3's server is down, check its threads from T3's database
+        /// instead of keeping every workspace a thread is bound to.
         #[arg(long)]
         t3_offline: bool,
     },
@@ -1673,6 +1707,11 @@ pub fn run(command: Option<Command>, list: List) -> Result<()> {
             dry_run,
             t3_offline,
         ),
+        Command::Builds {
+            age,
+            prune,
+            t3_offline,
+        } => builds::run(&home, age.as_deref(), prune, t3_offline),
         Command::Trash { prune } => maintenance::trash(&home, prune),
         Command::Caches { prune } => maintenance::caches(&home, prune),
         Command::Maintenance => maintenance::auto(&home),

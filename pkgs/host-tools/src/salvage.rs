@@ -987,7 +987,7 @@ fn sudo() -> Option<&'static Path> {
 /// directories go last, deepest first. Each split directory is opened without
 /// following symlinks and then named through its descriptor, so swapping it
 /// for a symlink mid-walk cannot redirect the removal outside `root`.
-fn remove_dir_all_parallel(root: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_dir_all_parallel(root: &Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     const SUBTREES: usize = 64;
