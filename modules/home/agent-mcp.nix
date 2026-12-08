@@ -132,9 +132,10 @@ in
     enable = true;
     package = null; # Preserve the writable native install and its self-updater.
     mutableSettings = true;
-    mcpServers = claudeServers // {
+    # The browser needs the desktop's executable and graphical session, as in
+    # OpenCode's workstation-only plugin list.
+    mcpServers = claudeServers // lib.optionalAttrs workstation {
       browser = { type = "stdio"; command = "${browserRoot}/vendor/browser-mcp"; };
-    } // lib.optionalAttrs workstation {
       # The launcher recovers the graphical session environment when missing.
       # npm publishes it without the executable bit, so bash runs it, as in the
       # package's own .mcp.json.
@@ -145,14 +146,8 @@ in
       };
     };
     settings.syncClaudeAiSkills = false;
-    settings.env = {
-      MCP_TIMEOUT = "40000";
-      MCP_TOOL_TIMEOUT = "540000";
-    } // lib.optionalAttrs (!workstation) {
-      # Headless hosts have no graphical session for a headed browser.
-      OPENCODE_BROWSER_HEADLESS = "true";
-    };
-    settings.hooks = {
+    settings.env = { MCP_TIMEOUT = "40000"; MCP_TOOL_TIMEOUT = "540000"; };
+    settings.hooks = lib.optionalAttrs workstation {
       PreToolUse = [{
         matcher = "^mcp__(browser|plugin_hm_browser)__.*$";
         hooks = [{ type = "command"; command = "${browserHook}"; timeout = 5; }];
@@ -164,10 +159,10 @@ in
   };
   home.file = {
     "${launcherPath}".source = launcher;
-    ".claude/skills/browser-automation".source = "${browserRoot}/skills/browser-automation";
     # Codex installs its plugin from this stable path.
     ".local/share/browser-mcp/current".source = browserRoot;
   } // lib.optionalAttrs workstation {
+    ".claude/skills/browser-automation".source = "${browserRoot}/skills/browser-automation";
     ".claude/skills/computer-use-mcp".source = "${computerUseRoot}/skills/computer-use-mcp";
   };
   services = lib.optionalAttrs (hostName == "laptop") {

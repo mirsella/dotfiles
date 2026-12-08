@@ -338,13 +338,16 @@ assert lib.assertMsg
   ) workstationHomes)
   "Home Manager must install the workstation watchdogs on both operating systems";
 assert lib.assertMsg (
-  lib.all (home: home.programs.claude-code.mcpServers ? computer_use) workstationHomes
-  && !(server.home-manager.users.mirsella.programs.claude-code.mcpServers ? computer_use)
-) "Desktop Computer Use must stay off Predator";
-assert lib.assertMsg (
-  lib.all (home: !(home.programs.claude-code.settings.env ? OPENCODE_BROWSER_HEADLESS)) workstationHomes
-  && server.home-manager.users.mirsella.programs.claude-code.settings.env.OPENCODE_BROWSER_HEADLESS == "true"
-) "Claude's browser must run headless only on Predator";
+  let
+    serverClaude = server.home-manager.users.mirsella.programs.claude-code;
+  in
+  lib.all (
+    home: home.programs.claude-code.mcpServers ? computer_use && home.programs.claude-code.mcpServers ? browser
+  ) workstationHomes
+  && !(serverClaude.mcpServers ? computer_use)
+  && !(serverClaude.mcpServers ? browser)
+  && serverClaude.settings.hooks == { }
+) "Desktop Computer Use and the browser must stay off Predator";
 assert lib.assertMsg
   (lib.all (
     home:
