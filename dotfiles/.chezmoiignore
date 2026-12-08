@@ -62,6 +62,7 @@ update-system-backup.sh
 .local/bin/context7-account-broker
 .local/bin/agent-mcp
 .local/bin/peer-load
+.local/bin/split-keyboard-battery
 .local/bin/kache
 # SOPS owns the shared snapshot; CodexBar owns its writable credential config.
 # Never capture these plaintext files with chezmoi.

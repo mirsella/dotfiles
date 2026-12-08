@@ -70,6 +70,9 @@ let
       ''}
       cp ${./plasmoids/monitor.xml} "$out/contents/config/main.xml"
     '';
+  # plasma-manager writes widget config only at login, and a later GC can drop
+  # the store path it pinned. Run the stable home.file link instead.
+  localBin = name: "${config.home.homeDirectory}/.local/bin/${name}";
   monitorWidget = name: command: {
     name = "org.mirsella.${name}";
     config = {
@@ -231,6 +234,7 @@ in
       source = peerLoad;
       force = true;
     };
+    home.file.".local/bin/split-keyboard-battery".source = keyboardBattery;
     xdg.dataFile = lib.listToAttrs (map (name:
       lib.nameValuePair "plasma/plasmoids/org.mirsella.${name}" {
         source = monitorApplet name;
@@ -394,8 +398,8 @@ in
             totalSensors = "[]";
           };
         }))
-        (desktopWidget 3 1 (monitorWidget "computer-load" "${peerLoad} --json"))
-        (desktopWidget 4 1 (monitorWidget "keyboard-battery" "${keyboardBattery}"))
+        (desktopWidget 3 1 (monitorWidget "computer-load" "${localBin "peer-load"} --json"))
+        (desktopWidget 4 1 (monitorWidget "keyboard-battery" (localBin "split-keyboard-battery")))
       ];
 
       shortcuts = {

@@ -46,8 +46,13 @@ assert lib.assertMsg (lib.all (home:
   let
     widgets = home.programs.plasma.desktop.widgets;
     hasWidget = name: lib.any (widget:
+      let
+        # Plasma keeps this until the next login, so it must run a Home
+        # Manager link that activations repoint, not a store path GC can drop.
+        executable = lib.head (lib.splitString " " widget.config.General.command);
+      in
       widget.name == "org.mirsella.${name}"
-      && widget.config.General.command != ""
+      && home.home.file ? ${lib.removePrefix "${home.home.homeDirectory}/" executable}
     ) widgets && home.xdg.dataFile ? "plasma/plasmoids/org.mirsella.${name}";
   in
   hasWidget "computer-load"
