@@ -1,22 +1,3 @@
-diff --git a/agent/account_usage.py b/agent/account_usage.py
---- a/agent/account_usage.py
-+++ b/agent/account_usage.py
-@@ -186,10 +186,13 @@
- def _codex_backend_urls(base_url: str) -> tuple[str, str, str]:
-     """Codex backend endpoints (usage, reset-credits list, consume). Mirrors the Codex CLI's PathStyle
-     split: ``/backend-api`` bases use the ChatGPT ``/wham/`` paths; everything else ``/api/codex/``."""
-     normalized = (base_url or "").strip().rstrip("/") or "https://chatgpt.com/backend-api/codex"
--    normalized = normalized.removesuffix("/codex")
--    prefix = normalized + ("/wham" if "/backend-api" in normalized else "/api/codex")
-+    if normalized == "http://127.0.0.1:17321/sleev/hermes/codex":
-+        prefix = normalized  # Sleev already uses /codex to select the upstream provider.
-+    else:
-+        normalized = normalized.removesuffix("/codex")
-+        prefix = normalized + ("/wham" if "/backend-api" in normalized else "/api/codex")
-     return (prefix + "/usage", prefix + "/rate-limit-reset-credits", prefix + "/rate-limit-reset-credits/consume")
-
-
- class NoCodexUsageCredential(RuntimeError):
 diff --git a/hermes_cli/config_providers.py b/hermes_cli/config_providers.py
 --- a/hermes_cli/config_providers.py
 +++ b/hermes_cli/config_providers.py

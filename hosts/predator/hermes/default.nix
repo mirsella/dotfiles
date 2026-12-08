@@ -272,14 +272,9 @@ let
       "lm-studio" "lm_studio" "ollama" "local" "vllm" "llamacpp" "llama.cpp" "llama-cpp"
     ]
   );
-  codexModel = {
-    provider = "openai-codex";
-    model = "gpt-6.2-sol";
-    base_url = "";
-    api_key = "";
-  };
+  claudeModel = model: { provider = claudeProvider; inherit model; base_url = ""; api_key = ""; };
   reasoningEffort = "high";
-  aux = lib.genAttrs [ "vision" "compression" "skills_hub" "approval" "review" "mcp" "title_generation" "memory_query_rewrite" "tts_audio_tags" "voice_chat" "triage_specifier" "kanban_decomposer" "profile_describer" "goal_judge" "curator" "monitor" "background_review" "moa_reference" "moa_aggregator" ] (_: codexModel // {
+  aux = lib.genAttrs [ "vision" "compression" "skills_hub" "approval" "review" "mcp" "title_generation" "memory_query_rewrite" "tts_audio_tags" "voice_chat" "triage_specifier" "kanban_decomposer" "profile_describer" "goal_judge" "curator" "monitor" "background_review" "moa_reference" "moa_aggregator" ] (_: claudeModel "sonnet" // {
     reasoning_effort = reasoningEffort;
   });
   defaults = {
@@ -476,7 +471,6 @@ in {
         # The native delivery policy otherwise rejects our /var/lib workspace.
         # Keep the exception below the state root, away from auth and history.
         HERMES_MEDIA_ALLOW_DIRS = "${state}/workspace";
-        HERMES_CODEX_BASE_URL = "http://127.0.0.1:17321/sleev/hermes/codex";
         CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND = claudeCommand;
         CAMOFOX_URL = "http://127.0.0.1:9378";
         CAMOFOX_USER_ID = "home-browser";
@@ -527,20 +521,19 @@ in {
         security.allow_lazy_installs = false;
         agent.disabled_toolsets = [ "browser-unsupported" ];
         agent.reasoning_effort = reasoningEffort;
-        agent.reasoning_overrides.${codexModel.model} = reasoningEffort;
         # Kyllene manages the pinned Herald Push install; keep it enabled across switches.
         plugins.enabled = [ "browser-policy" "camofox" "next-prompt" "herald-push" ];
-        # Opus 5.5 on the Claude subscription; auxiliary tasks stay on Codex.
+        # Opus 5.5 on the Claude subscription; auxiliary tasks use Sonnet and Haiku.
         model = { provider = claudeProvider; default = "opus"; base_url = ""; api_key = ""; };
         # Never spill into paid extra usage once the plan limit is reached.
         plugins.entries.${claudeProvider}.settings.extra_usage = "stop";
         auxiliary = aux // {
           openrouter_model = "";
-          next_prompt = codexModel // { reasoning_effort = "low"; };
+          next_prompt = claudeModel "haiku" // { reasoning_effort = "low"; };
         };
         fallback_providers = [];
         custom_providers = [];
-        providers = lib.genAttrs disabledProviders (_: { enabled = false; }) // { openai-codex.enabled = true; };
+        providers = lib.genAttrs disabledProviders (_: { enabled = false; });
         auth.adopt_external_logins = false;
         skills.external_dirs = [ "${ownerHome}/.agents/skills" "${ownerHome}/.codex/skills" ];
         skills.disabled = [ "personal-accounts" ];

@@ -444,7 +444,8 @@ ssh -t predator 'claude auth login'
 ```
 
 It stops sending requests once the plan limit is reached instead of drawing
-paid extra usage. Auxiliary tasks stay on the Codex login.
+paid extra usage. Auxiliary tasks use Sonnet, and next-prompt suggestions use
+Haiku, on the same login.
 
 ### Hex voice dictation
 

@@ -45,7 +45,7 @@ thread reply. Do not enable the Slack messaging gateway.
 
 # Host automation
 
-Use only the configured Codex subscription model through Sleev, including auxiliary and
+Use only the configured Claude subscription models, including auxiliary and
 delegated work. Do not add providers/keys or bypass this policy with another client.
 
 You run as `mirsella` with the owner's home, SSH keys and passwordless sudo.

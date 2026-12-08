@@ -391,15 +391,14 @@ assert lib.assertMsg (
     && server.services.hermes-agent.settings.plugins.entries.claude-subscription-directsdk-experimental.settings.extra_usage == "stop"
     && server.services.hermes-agent.environment.CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND == lib.getExe flake.nixosConfigurations.predator.pkgs.claude-code
     && server.services.hermes-agent.settings.agent.reasoning_effort == "high"
-    && server.services.hermes-agent.settings.agent.reasoning_overrides."gpt-6.2-sol" == "high"
    && server.services.hermes-agent.settings.fallback_providers == []
    && server.services.hermes-agent.settings.custom_providers == []
-   && server.services.hermes-agent.settings.providers.openai-codex.enabled
    && lib.all (name: !server.services.hermes-agent.settings.providers.${name}.enabled)
-     [ "openrouter" "openai" "openai-api" "opencode-go" "chatgpt" "opencode" "opencode-zen" "zen" "custom" "auto" "anthropic" ]
+     [ "openrouter" "openai" "openai-api" "openai-codex" "opencode-go" "chatgpt" "opencode" "opencode-zen" "zen" "custom" "auto" "anthropic" ]
     && lib.all (name:
       let slot = server.services.hermes-agent.settings.auxiliary.${name}; in
-      slot.provider == "openai-codex" && slot.model == "gpt-6.2-sol"
+      slot.provider == "claude-subscription-directsdk-experimental"
+      && slot.model == (if name == "next_prompt" then "haiku" else "sonnet")
       && slot.reasoning_effort == (if name == "next_prompt" then "low" else "high")
       && slot.api_key == "" && slot.base_url == ""
     ) (builtins.attrNames (builtins.removeAttrs server.services.hermes-agent.settings.auxiliary [ "openrouter_model" ]))
@@ -412,7 +411,7 @@ assert lib.assertMsg (
   && !server.services.hermes-agent.settings.security.allow_lazy_installs
   && server.systemd.services.hermes-agent.environment.HOME == "/home/mirsella"
   && server.systemd.services.hermes-agent.environment.HERMES_MANAGED == "false"
-  && server.services.hermes-agent.environment.HERMES_CODEX_BASE_URL == "http://127.0.0.1:17321/sleev/hermes/codex"
+  && !(server.services.hermes-agent.environment ? HERMES_CODEX_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENCODE_ZEN_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENAI_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENCODE_GO_BASE_URL)

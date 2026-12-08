@@ -335,7 +335,7 @@ fn publish_fresh_credentials(login: (&Path, &[u8]), secrets: (&Path, &[u8])) -> 
 
 fn gateway_environment(text: &str) -> Result<BTreeMap<String, String>> {
     let mut gateway = parse_environment(text)?;
-    // Hermes runs on the ChatGPT Codex login. Reuse must not keep API
+    // Hermes runs on the Claude subscription login. Reuse must not keep API
     // inference credentials from earlier provider configurations.
     for key in [
         "OPENCODE_GO_API_KEY",
