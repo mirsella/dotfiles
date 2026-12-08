@@ -341,6 +341,10 @@ assert lib.assertMsg (
   lib.all (home: home.programs.claude-code.mcpServers ? computer_use) workstationHomes
   && !(server.home-manager.users.mirsella.programs.claude-code.mcpServers ? computer_use)
 ) "Desktop Computer Use must stay off Predator";
+assert lib.assertMsg (
+  lib.all (home: !(home.programs.claude-code.settings.env ? OPENCODE_BROWSER_HEADLESS)) workstationHomes
+  && server.home-manager.users.mirsella.programs.claude-code.settings.env.OPENCODE_BROWSER_HEADLESS == "true"
+) "Claude's browser must run headless only on Predator";
 assert lib.assertMsg
   (lib.all (
     home:

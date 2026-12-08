@@ -145,7 +145,13 @@ in
       };
     };
     settings.syncClaudeAiSkills = false;
-    settings.env = { MCP_TIMEOUT = "40000"; MCP_TOOL_TIMEOUT = "540000"; };
+    settings.env = {
+      MCP_TIMEOUT = "40000";
+      MCP_TOOL_TIMEOUT = "540000";
+    } // lib.optionalAttrs (!workstation) {
+      # Headless hosts have no graphical session for a headed browser.
+      OPENCODE_BROWSER_HEADLESS = "true";
+    };
     settings.hooks = {
       PreToolUse = [{
         matcher = "^mcp__(browser|plugin_hm_browser)__.*$";
