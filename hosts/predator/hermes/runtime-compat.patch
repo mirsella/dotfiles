@@ -37,6 +37,28 @@ diff --git a/hermes_cli/plugins_discovery.py b/hermes_cli/plugins_discovery.py
          if shadowed is not None and shadowed.source == "bundled" and manifest.source in {"user", "project"}:
              own_dir = Path(manifest.path).name if manifest.path else ""
              bundled_dir = Path(shadowed.path).name if shadowed.path else ""
+diff --git a/providers/plugin_reload.py b/providers/plugin_reload.py
+--- a/providers/plugin_reload.py
++++ b/providers/plugin_reload.py
+@@ -27,6 +27,7 @@
+ import logging
+ import os
+ import shutil
++import stat
+ import sys
+ import tempfile
+ import threading
+@@ -156,6 +157,10 @@
+     private = Path(tempfile.mkdtemp(prefix=".copy-", dir=target.parent))
+     try:
+         shutil.copytree(plugin_dir, private / plugin_dir.name, ignore=_SNAPSHOT_IGNORE)
++        # A read-only source (a Nix store path) copies read-only directories, which can neither move to
++        # another parent nor be removed with the snapshot root.
++        for root, _dirs, _files in os.walk(private / plugin_dir.name):
++            os.chmod(root, os.stat(root).st_mode | stat.S_IWUSR)
+         os.rename(private / plugin_dir.name, target)
+     except OSError:
+         if not target.is_dir():  # another scan publishing the same copy first is fine
 diff --git a/terminal_backends/local_env_policy.py b/terminal_backends/local_env_policy.py
 --- a/terminal_backends/local_env_policy.py
 +++ b/terminal_backends/local_env_policy.py
