@@ -55,7 +55,7 @@
     hermes-release-stamp.follows = "hermes-agent";
     # Workstation-local input; the portable flake does not require this checkout.
     sleev-offline = {
-      url = "git+file:///home/mirsella/.t3/projects/sleev?dir=nix";
+      url = "git+file:///home/mirsella/.t3/projects/sleev?dir=offline-proxy";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

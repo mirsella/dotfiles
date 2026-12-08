@@ -582,17 +582,17 @@
         ]
       },
       "locked": {
-        "dir": "nix",
-        "lastModified": 1796288536,
-        "narHash": "sha256-KQ7tNUECBpWTH9yJ8oRSNJR6iK5Yw/arwGVA8OneoYQ=",
+        "dir": "offline-proxy",
+        "lastModified": 1796752283,
+        "narHash": "sha256-sx7y1K4DHCAf0lb1ikF46ixRfeDjVO/Er7/dobC5XQs=",
         "ref": "refs/heads/main",
-        "rev": "91da6275286fe456c0308d4e3d77c2976aafb606",
-        "revCount": 3,
+        "rev": "119fae71c21823e1dd79445007ec8590b99116a1",
+        "revCount": 9,
         "type": "git",
         "url": "file:///home/mirsella/.t3/projects/sleev"
       },
       "original": {
-        "dir": "nix",
+        "dir": "offline-proxy",
         "type": "git",
         "url": "file:///home/mirsella/.t3/projects/sleev"
       }

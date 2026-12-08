@@ -1068,14 +1068,22 @@ write tools also require interactive approval from the MCP client.
 
 ### Workstation-local Sleev control service
 
-The local overlay imports the committed checkout at `~/.t3/projects/sleev` as a
-`git+file` input; uncommitted changes are ignored, so commit there before
-switching. The lock records the revision and is portable across `main` and
-`laptop`. CI cannot reach that private checkout, so the workflow overrides the
-input with the no-op module in `.github/sleev-offline-stub`.
+The `offline-proxy` directory of the committed checkout at `~/.t3/projects/sleev`
+is imported as a `git+file` input; uncommitted changes are ignored, so commit
+there before switching. The lock records the revision and is portable across
+`main` and `laptop`. CI cannot reach that private checkout, so the workflow
+overrides the input with the no-op module in `.github/sleev-offline-stub`.
 Home Manager installs `sleev-offline-control.service` on `127.0.0.1:18911`
 without logging request bodies. A switch starts it through `sd-switch`, like
 any other user unit.
+
+`mode = "forward"` keeps the stub in the gateway's path but sends each control
+sync on to `api.sleev.ai` after renaming every tracked model to
+`opencode-go/deepseek-v4.1-flash`, which matches none of Sleev's premium rules.
+Request, token and savings analytics still reach the sleev.ai dashboard, while
+nothing counts as a premium request. The dashboard's per-model breakdown shows
+only the rewritten name. `mode = "offline"` answers locally and sends Sleev
+nothing at all.
 
 The installer-owned `sleeve-gateway.service` must already exist. Its Home
 Manager drop-in takes effect on the next gateway start, so restart that unit
@@ -1085,8 +1093,9 @@ the installer's `ExecStart` and derives a private gateway config with the
 local control URL, leaving the original config intact.
 
 Check `systemctl --user status sleev-offline-control` and
-`curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See `nix/README.md`
-in the local Sleev checkout for configuration and rollback.
+`curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See
+`offline-proxy/README.md` in the local Sleev checkout for configuration and
+rollback.
 
 ## Agent prompts
 

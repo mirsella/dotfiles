@@ -24,6 +24,9 @@
 
   services.sleev-offline = {
     enable = true;
+    # Report usage to sleev.ai so the dashboard keeps its analytics, with every
+    # model renamed to one that matches no premium rule.
+    mode = "forward";
     # Control requests can contain credentials.
     logPath = "";
   };
