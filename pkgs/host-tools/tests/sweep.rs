@@ -690,12 +690,9 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
     assert!(edited.exists(), "a recent edit keeps the build");
     assert!(building.exists(), "a running build keeps its directory");
     let kept = scratch.join("idle");
+    // Deleting the build moves the folder's time but is no addition; this
+    // fresh fixture cannot show that, `tree_scan`'s removal test does.
     assert!(kept.exists(), "the workspace stays for its own retention");
-    assert_eq!(
-        kept.metadata()?.modified()?,
-        old,
-        "deleting the build is not activity"
-    );
     drop(lock);
     Ok(())
 }

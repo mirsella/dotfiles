@@ -1278,7 +1278,7 @@ pub(crate) fn inspect_tree(
         metadata.is_dir() && metadata.dev() == device,
         "not a local directory"
     );
-    keep_unless!(metadata.modified()? < cutoff, "changed recently");
+    keep_unless!(tree_scan::last_change(folder)? < cutoff, "changed recently");
     check_in_use(folder)?;
     let own_git = linked.then(|| folder.join(".git"));
     let scan = if tree_scan::remembering() {
@@ -1563,7 +1563,7 @@ pub(crate) struct Precheck {
 }
 
 pub(crate) fn precheck_worktree(worktree: &Path, cutoff: SystemTime) -> Result<Precheck> {
-    let recent = worktree.symlink_metadata()?.modified()? >= cutoff;
+    let recent = tree_scan::last_change(worktree)? >= cutoff;
     let plain = !worktree.join(".git").is_file();
     let locked = !plain && locked(worktree).unwrap_or(false);
     let activity = if plain { None } else { git_activity(worktree) };

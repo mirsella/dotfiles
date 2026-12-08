@@ -103,9 +103,13 @@ leave T3's worktree cleanup rules unset.
   rewrites the index and with it the folder's time. Times inside package
   caches (`target`, `node_modules`, `.build`, `.cargo`, `.gradle`,
   `.pnpm-store`, or a directory with `CACHEDIR.TAG`) do not count either:
-  pruners such as `kache clean` delete there long after the last build. The
-  folder holding a removed cache still changes.
-  In-place edits count when Git reports the file changed. Walk directories only for
+  pruners such as `kache clean` delete there long after the last build.
+  Removals are not activity: a folder counts only up to its own creation or
+  the newest change among its remaining entries, so a pruned cache or a
+  removed checkout leaves its parent's idle time alone. A removal inside a
+  subfolder still counts when the parent's last change was also a removal.
+  Without creation times, removals count. In-place edits count when Git
+  reports the file changed. Walk directories only for
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.
 

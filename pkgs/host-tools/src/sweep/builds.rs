@@ -200,8 +200,7 @@ fn directories(root: &Path, device: u64, workspaces: &BTreeSet<&Path>) -> Vec<Pa
     found
 }
 
-/// Delete each build directory no Cargo build holds, keeping the time of
-/// the folder that held it: a deleted cache is not activity.
+/// Delete each build directory no Cargo build holds.
 fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
     let show = |path: &Path| match home {
         Some(home) => format!("~/{}", relative(path, home)),
@@ -224,11 +223,8 @@ fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
             if !info.is_dir() || info.dev() != build.device {
                 return Ok(false);
             }
-            let parent = build.path.parent().context("no parent")?;
-            let time = parent.symlink_metadata()?.modified()?;
             salvage::remove_dir_all_parallel(&build.path)
                 .with_context(|| format!("delete {}", build.path.display()))?;
-            fs::File::open(parent)?.set_modified(time)?;
             Ok(true)
         })();
         match result {

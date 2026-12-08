@@ -584,11 +584,13 @@ fn measure(
             continue;
         }
         let scan = tree_scan::remembered(&row.path);
+        // Removals change a workspace's size, though they are not activity.
         let own = row
             .path
             .symlink_metadata()
             .and_then(|info| info.modified())
             .ok();
+        let added = tree_scan::last_change(&row.path).ok();
         let git = row
             .kind
             .linked()
@@ -602,7 +604,7 @@ fn measure(
             .max();
         if row.settled && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_)) {
             let newest = scan.as_ref().map(|scan| scan.newest);
-            let files = [newest, own, git, row.file_activity]
+            let files = [newest, added, git, row.file_activity]
                 .into_iter()
                 .flatten()
                 .max();
@@ -766,10 +768,7 @@ impl Sources {
                     Some(precheck) => precheck.idle_and_clean(),
                     None => {
                         !linked
-                            && candidate
-                                .path
-                                .symlink_metadata()
-                                .and_then(|info| info.modified())
+                            && tree_scan::last_change(&candidate.path)
                                 .is_ok_and(|time| time < cutoff)
                     }
                 };

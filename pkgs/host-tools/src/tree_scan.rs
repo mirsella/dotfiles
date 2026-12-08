@@ -5,11 +5,13 @@
 //! By default only directories are stat'ed: the listing already gives every
 //! entry's type, and a directory's time moves whenever something inside it is
 //! created, renamed or deleted, which is how builds, editors and agents write.
+//! Only additions are activity: cache pruners and sweep itself delete long
+//! after the last use. See [`last_change`].
 //! Nested `.git` directories, and a bare repository's linked-worktree folders,
 //! are not walked for times: any `git status` rewrites the index, so their HEAD
 //! and reflog times stand for them. Times inside package caches, such as
 //! `target` or a directory with a `CACHEDIR.TAG`, are not activity either:
-//! cache pruners such as `kache clean` delete there long after the last use.
+//! builds and pruners change them without anyone working there.
 //! Sizes need every file, so only `sweep`'s listing asks for them.
 //!
 //! While a run remembers, the threads it hands work to share one scan per
@@ -113,6 +115,136 @@ fn cache_tag(path: &Path) -> bool {
         && head == SIGNATURE
 }
 
+/// Whether an entry's own change can be an addition to its directory. Git
+/// folders and caches change on their own, so they never are.
+fn may_add(name: &OsStr) -> bool {
+    name != ".git" && !CACHES.contains(&name.as_encoded_bytes())
+}
+
+/// When an inode last changed, including being created or renamed.
+fn changed(info: &fs::Metadata) -> SystemTime {
+    let seconds = u64::try_from(info.ctime()).unwrap_or(0);
+    let nanos = u32::try_from(info.ctime_nsec()).unwrap_or(0);
+    SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanos)
+}
+
+/// A directory's own times.
+#[derive(Clone, Copy)]
+struct Stamp {
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(info: &fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self {
+            modified: info.modified()?,
+            created: info.created().ok(),
+        })
+    }
+}
+
+/// An added entry's change time may trail its folder's by a clock tick. Once
+/// the newest addition comes this close, the folder's own time stands.
+const SLACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When a directory last gained an entry. Its time moves when an entry is
+/// added or removed, and an added entry changes about as recently as that.
+/// So without one, the directory's time drops to the newest change among its
+/// entries, or to its creation. Entries are looked at only while that could
+/// matter. A removal inside a child folder also changes that child, so it
+/// still counts here when this folder's last change was a removal too.
+struct Additions {
+    modified: SystemTime,
+    /// The newest addition seen: the directory's creation or an entry's change.
+    latest: SystemTime,
+    /// Entries still to look at, whether each is a directory, and its change
+    /// time when already known. A directory may be a tagged cache.
+    unseen: Vec<(std::ffi::OsString, bool, Option<SystemTime>)>,
+}
+
+impl Additions {
+    fn new(stamp: Stamp) -> Self {
+        Self {
+            modified: stamp.modified,
+            // Without a creation time, nothing tells a removal apart.
+            latest: stamp.created.unwrap_or(stamp.modified),
+            unseen: Vec::new(),
+        }
+    }
+
+    fn saw(&mut self, name: &OsStr, dir: bool, info: &fs::Metadata) {
+        let time = changed(info);
+        if dir {
+            self.unseen.push((name.to_owned(), true, Some(time)));
+        } else {
+            self.latest = self.latest.max(time);
+        }
+    }
+
+    fn later(&mut self, name: &OsStr, dir: bool) {
+        if !self.settled(self.latest) {
+            self.unseen.push((name.to_owned(), dir, None));
+        }
+    }
+
+    /// Leave an entry that changes without being worked in out.
+    fn forget(&mut self, name: &str) {
+        self.unseen.retain(|(entry, _, _)| entry != name);
+    }
+
+    fn settled(&self, latest: SystemTime) -> bool {
+        latest + SLACK >= self.modified
+    }
+
+    /// The time, or None when it is no newer than `floor`.
+    fn time(self, directory: &Path, floor: Option<SystemTime>) -> Option<SystemTime> {
+        if floor.is_some_and(|floor| self.modified <= floor) {
+            return None;
+        }
+        let mut latest = self.latest;
+        for (name, dir, time) in &self.unseen {
+            if self.settled(latest) {
+                break;
+            }
+            let path = directory.join(name);
+            let time = match *time {
+                Some(time) => time,
+                // An entry that cannot be checked may be the addition.
+                None => match path.symlink_metadata() {
+                    Ok(info) => changed(&info),
+                    Err(_) => return Some(self.modified),
+                },
+            };
+            if time > latest && !(*dir && cache_tag(&path.join("CACHEDIR.TAG"))) {
+                latest = time;
+            }
+        }
+        Some(if self.settled(latest) {
+            self.modified
+        } else {
+            latest
+        })
+    }
+}
+
+/// When `directory` last gained an entry, as a walk counts it. Unlike the
+/// walk, it ignores a `CACHEDIR.TAG` on `directory` itself and does not skip
+/// entries on other devices; both only keep a workspace longer.
+pub(crate) fn last_change(directory: &Path) -> std::io::Result<SystemTime> {
+    let mut additions = Additions::new(Stamp::of(&directory.symlink_metadata()?)?);
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if may_add(&name) {
+            additions.later(&name, entry.file_type()?.is_dir());
+        }
+    }
+    Ok(additions
+        .time(directory, None)
+        .expect("only a floor hides the time"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GitScan {
     Save,
@@ -124,9 +256,9 @@ enum GitScan {
     Worktrees,
 }
 
-/// A directory to read, and its own time when that may count as activity:
-/// whether it does depends on whether its listing tags it as a cache.
-type Job = (PathBuf, GitScan, Option<SystemTime>);
+/// A directory to read, and its own times when they may count as activity:
+/// whether they do depends on what its listing shows.
+type Job = (PathBuf, GitScan, Option<Stamp>);
 
 struct Walk<'a> {
     device: u64,
@@ -176,11 +308,11 @@ impl Walk<'_> {
     fn work(&self) -> Found {
         let mut found = Found::default();
         let mut stack = Vec::new();
-        while let Some((directory, git, time)) = stack.pop().or_else(|| self.take()) {
+        while let Some((directory, git, stamp)) = stack.pop().or_else(|| self.take()) {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let children = self.read(&directory, git, time, &mut found);
+            let children = self.read(&directory, git, stamp, &mut found);
             self.pending.fetch_add(children.len(), Ordering::AcqRel);
             stack.extend(children);
             if found.error.is_some()
@@ -229,7 +361,7 @@ impl Walk<'_> {
         &self,
         directory: &Path,
         git: GitScan,
-        time: Option<SystemTime>,
+        stamp: Option<Stamp>,
         found: &mut Found,
     ) -> Vec<Job> {
         let mut subdirectories = Vec::new();
@@ -237,8 +369,8 @@ impl Walk<'_> {
             Ok(entries) => entries,
             // Files another user owns, such as a container's data.
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                if let Some(time) = time {
-                    found.saw(time, || directory.to_owned());
+                if let Some(stamp) = stamp {
+                    found.saw(stamp.modified, || directory.to_owned());
                 }
                 found.unreadable.push(directory.to_owned());
                 return subdirectories;
@@ -255,10 +387,10 @@ impl Walk<'_> {
         // A directory holding HEAD, objects and refs is a bare repository.
         let mut bare = [false; 3];
         let mut checkout = false;
-        let mut registrations = None;
         let mut tagged = false;
         // Held back until the listing shows whether this directory is a tagged cache.
-        let mut newest = time.map(|time| (time, directory.to_owned()));
+        let mut additions = stamp.map(Additions::new);
+        let mut newest_file: Option<(SystemTime, PathBuf)> = None;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -287,7 +419,11 @@ impl Walk<'_> {
                     _ => {}
                 }
             }
+            let addition = git == GitScan::Save && may_add(&name);
             if kind.is_symlink() {
+                if addition && let Some(additions) = &mut additions {
+                    additions.later(&name, false);
+                }
                 continue;
             }
             let is_git = name == OsStr::new(".git");
@@ -306,6 +442,9 @@ impl Walk<'_> {
             // Without sizes, a file's own time is not needed: the directory's
             // time covers every file created, renamed or deleted in it.
             if !kind.is_dir() && !self.sizes {
+                if addition && let Some(additions) = &mut additions {
+                    additions.later(&name, false);
+                }
                 continue;
             }
             // Stat relative to the open directory, not by full path.
@@ -336,20 +475,20 @@ impl Walk<'_> {
             // Inside a Git folder only HEAD and the reflog count: any
             // `git status` rewrites the index, and with it the folder's time.
             let git_folder = is_git || git == GitScan::Worktrees;
-            let cache = CACHES.contains(&name.as_encoded_bytes());
-            let mut own_time = None;
-            if !git_folder
-                && !cache
-                && git == GitScan::Save
-                && let Ok(time) = info.modified()
-            {
-                if kind.is_dir() && name == "worktrees" {
-                    registrations = Some((time, entry.path()));
-                } else if kind.is_dir() {
+            let mut own = None;
+            if addition {
+                if let Some(additions) = &mut additions {
+                    additions.saw(&name, kind.is_dir(), &info);
+                }
+                if kind.is_dir() {
                     // The directory counts its own time once it is read.
-                    own_time = Some(time);
-                } else if newest.as_ref().is_none_or(|(newest, _)| time > *newest) {
-                    newest = Some((time, entry.path()));
+                    own = Stamp::of(&info).ok();
+                } else if let Ok(time) = info.modified()
+                    && newest_file
+                        .as_ref()
+                        .is_none_or(|(newest, _)| time > *newest)
+                {
+                    newest_file = Some((time, entry.path()));
                 }
             }
             if kind.is_dir() {
@@ -360,24 +499,35 @@ impl Walk<'_> {
                     let path = entry.path();
                     let child_git = if git_folder || git == GitScan::Ignore {
                         GitScan::Ignore
-                    } else if cache {
+                    } else if CACHES.contains(&name.as_encoded_bytes()) {
                         GitScan::Cache
                     } else {
                         git
                     };
-                    subdirectories.push((path, child_git, own_time));
+                    subdirectories.push((path, child_git, own));
                 }
             }
         }
         if tagged {
-            for (_, git, time) in &mut subdirectories {
-                *time = None;
+            for (_, git, stamp) in &mut subdirectories {
+                *stamp = None;
                 if *git == GitScan::Save {
                     *git = GitScan::Cache;
                 }
             }
-        } else if let Some((time, path)) = newest {
-            found.saw(time, || path);
+        } else {
+            if bare == [true; 3]
+                && let Some(additions) = &mut additions
+            {
+                additions.forget("worktrees");
+            }
+            let floor = found.newest.as_ref().map(|(time, _)| *time);
+            if let Some(time) = additions.and_then(|additions| additions.time(directory, floor)) {
+                found.saw(time, || directory.to_owned());
+            }
+            if let Some((time, path)) = newest_file {
+                found.saw(time, || path);
+            }
         }
         if checkout && (git == GitScan::Save || git == GitScan::Cache) {
             let root_scratch = self
@@ -389,15 +539,14 @@ impl Walk<'_> {
         }
         if bare == [true; 3] {
             found.bare.push(directory.to_owned());
-            for (path, git, _) in &mut subdirectories {
+            // The registrations' folder changes only as worktrees come and
+            // go. The entries inside still count, including new worktrees.
+            for (path, git, stamp) in &mut subdirectories {
                 if path.file_name() == Some(OsStr::new("worktrees")) {
                     *git = GitScan::Worktrees;
+                    *stamp = None;
                 }
             }
-            // Removing a Git registration is not new activity in its owner.
-            // The entries inside still count, including newly added worktrees.
-        } else if !tagged && let Some((time, path)) = registrations {
-            found.saw(time, || path);
         }
         subdirectories
     }
@@ -441,20 +590,19 @@ pub(crate) fn scan(
     sizes: bool,
 ) -> Result<Scan> {
     let _active = Active::enter();
-    let info = root.symlink_metadata()?;
+    let stamp = Stamp::of(&root.symlink_metadata()?)?;
     let walk = Walk {
         device,
         own_git,
         stop_at,
         sizes,
-        shared: Mutex::new(vec![(root.to_owned(), GitScan::Save, None)]),
+        shared: Mutex::new(vec![(root.to_owned(), GitScan::Save, Some(stamp))]),
         ready: Condvar::new(),
         idle: AtomicUsize::new(0),
         pending: AtomicUsize::new(1),
         stop: AtomicBool::new(false),
     };
     let mut found = Found::default();
-    found.saw(info.modified()?, || root.to_owned());
     std::thread::scope(|scope| {
         let threads: Vec<_> = (0..workers())
             .map(|_| scope.spawn(|| walk.work()))
@@ -466,7 +614,11 @@ pub(crate) fn scan(
     if let Some(error) = found.error {
         return Err(error);
     }
-    let (newest, newest_path) = found.newest.expect("the root was recorded");
+    // The root's read records it, unless the root vanished; its own time
+    // then stands in, and `vanished` keeps the workspace.
+    let (newest, newest_path) = found
+        .newest
+        .unwrap_or_else(|| (stamp.modified, root.to_owned()));
     found.checkouts.sort();
     found.bare.sort();
     found.problems.sort();
@@ -830,10 +982,54 @@ mod tests {
             let found = scan(&root, device, None, None, sizes)?;
             assert_eq!(found.newest_path, root.join("src"));
         }
-        // The folder holding a cache still moves when the cache itself goes.
-        age(&root.join(".scratch"), pruned)?;
-        let found = scan(&root, device, None, None, false)?;
-        assert_eq!(found.newest_path, root.join(".scratch"));
+        Ok(())
+    }
+
+    #[test]
+    fn removals_are_not_activity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        let start = SystemTime::now() - Duration::from_secs(1);
+        for dir in ["src", ".scratch/gone", "target"] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        fs::write(root.join("src/main.rs"), "")?;
+        fs::write(root.join("src/old.rs"), "")?;
+        fs::write(root.join(".git"), "gitdir: elsewhere\n")?;
+        fs::write(temp.path().join("moved.rs"), "")?;
+        if root.metadata()?.created().is_err() {
+            // Without creation times, a removal cannot be told apart.
+            return Ok(());
+        }
+        let device = root.metadata()?.dev();
+        let newest =
+            |sizes| -> Result<SystemTime> { Ok(scan(&root, device, None, None, sizes)?.newest) };
+        for sizes in [false, true] {
+            assert!(newest(sizes)? >= start, "new entries are activity");
+        }
+        std::thread::sleep(SLACK + Duration::from_millis(500));
+        let removed = SystemTime::now() - Duration::from_millis(100);
+        // A cache added and entries removed are no addition; a file moved in is.
+        fs::create_dir(root.join(".scratch/kept"))?;
+        fs::write(
+            root.join(".scratch/kept/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )?;
+        fs::remove_dir(root.join(".scratch/gone"))?;
+        fs::remove_file(root.join("src/old.rs"))?;
+        fs::remove_dir(root.join("target"))?;
+        fs::rename(temp.path().join("moved.rs"), root.join("src/moved.rs"))?;
+        assert!(last_change(&root.join(".scratch"))? < removed);
+        assert!(last_change(&root.join("src"))? >= removed);
+        // Folders last changed long after their newest addition.
+        let later = SystemTime::now() + Duration::from_secs(86_400);
+        for folder in ["", ".scratch", "src"] {
+            age(&root.join(folder), later)?;
+        }
+        for sizes in [false, true] {
+            let time = newest(sizes)?;
+            assert!(time >= removed && time < later, "{time:?}");
+        }
         Ok(())
     }
 
