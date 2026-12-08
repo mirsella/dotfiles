@@ -80,7 +80,6 @@ assert lib.assertMsg (lib.all (home:
   && lib.elem "hex.service" home.systemd.user.services.hex-model.Unit.PartOf
   && lib.any (lib.hasInfix "/bin/host-tools hex-model --hex ") home.systemd.user.services.hex-model.Service.ExecStart
   && lib.hasInfix "Hidden=true" home.xdg.configFile."autostart/anomaly.hex.desktop".text
-  && home.home.file ? ".t3/userdata/speech/models/cohere-transcribe-03-2026-Q8_0.gguf"
 ) workstationHomes
   && !(server.home-manager.users.mirsella.systemd.user.services ? hex)
 ) "Hex must autostart only on workstations, with one login owner and the Nix-owned executable";

@@ -1351,6 +1351,11 @@ fn survey(home: &Path, cutoff: SystemTime, keeps: &Keeps, now: SystemTime) -> Re
 }
 
 fn status(home: &Path, json: bool) -> Result<()> {
+    // The listing only reads, so a reader that closes the pipe early
+    // (`sweep | head`) can end it quietly, as coreutils do, instead of making
+    // println! panic on EPIPE.
+    // SAFETY: restores the default disposition; no handler code runs.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
     let rows = survey(home, cutoff(now, RETENTION_DAYS)?, &keeps, now)?;

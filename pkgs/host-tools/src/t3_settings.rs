@@ -84,7 +84,7 @@ impl Bundle {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PortableProject {
     workspace_root: String,
@@ -444,6 +444,118 @@ impl SettingsFile {
         util::atomic_write(&self.path, &json_bytes(&self.value)?)?;
         Ok(true)
     }
+}
+
+/// Hex owns the dictation dictionary; T3's own bundle leaves
+/// `speechCustomWords` out. Each Hex term keeps its sounds-like spellings and
+/// the phrases Hex replaces with it as aliases, within T3's limits: 100
+/// entries, 8 aliases, 1-50 characters, and no spelling used twice.
+fn hex_dictionary(hex: &Value) -> Result<Value> {
+    fn add<'a>(entries: &mut Vec<(&'a str, Vec<&'a str>)>, term: &'a str, aliases: Vec<&'a str>) {
+        let same = |known: &&str| known.trim().to_lowercase() == term.trim().to_lowercase();
+        if let Some(entry) = entries.iter_mut().find(|(known, _)| same(known)) {
+            entry.1.extend(aliases);
+        } else {
+            entries.push((term, aliases));
+        }
+    }
+    let mut entries = Vec::new();
+    for word in hex["vocabulary"].as_array().into_iter().flatten() {
+        if let Some(term) = word.as_str() {
+            add(&mut entries, term, Vec::new());
+            continue;
+        }
+        let term = word["term"]
+            .as_str()
+            .context("Hex vocabulary entry needs a term")?;
+        let aliases = word["sounds_like"].as_array().into_iter().flatten();
+        add(
+            &mut entries,
+            term,
+            aliases.filter_map(Value::as_str).collect(),
+        );
+    }
+    let replacements = hex.pointer("/dictation_processing/default_mode/replacements");
+    for replacement in replacements.and_then(Value::as_array).into_iter().flatten() {
+        let (Some(output), Some(phrase)) = (
+            replacement["output"].as_str(),
+            replacement["matched_phrase"].as_str(),
+        ) else {
+            bail!("Hex replacement needs matched_phrase and output strings");
+        };
+        add(&mut entries, output, vec![phrase]);
+    }
+    // T3 measures JavaScript string length, which counts UTF-16 units.
+    let fits = |spelling: &str| (1..=50).contains(&spelling.trim().encode_utf16().count());
+    let mut seen = BTreeSet::new();
+    let mut words = Vec::new();
+    for (term, aliases) in entries {
+        if words.len() == 100 {
+            eprintln!(
+                "warning: T3 keeps 100 dictionary terms; leaving out {term:?} and later Hex terms"
+            );
+            break;
+        }
+        if !fits(term) || !seen.insert(term.trim().to_lowercase()) {
+            eprintln!("warning: leaving Hex term {term:?} out of T3: too long or already listed");
+            continue;
+        }
+        let mut kept = Vec::new();
+        for alias in aliases {
+            if kept.len() < 8 && fits(alias) && seen.insert(alias.trim().to_lowercase()) {
+                kept.push(alias);
+            } else if !seen.contains(&alias.trim().to_lowercase()) {
+                eprintln!(
+                    "warning: leaving alias {alias:?} of {term:?} out of T3: T3 takes 8 aliases of up to 50 characters"
+                );
+            }
+        }
+        words.push(json!({"term": term, "aliases": kept}));
+    }
+    Ok(Value::Array(words))
+}
+
+/// Copies Hex's dictionary into T3 after every apply and sync, since the sync
+/// decision never looks at this field. A Hex problem only warns: the T3
+/// settings themselves already landed, and the chezmoi hook must go on to
+/// sync Hex.
+fn copy_hex_dictionary(home: &Path, base_dir: &Path, dry_run: bool) {
+    if let Err(error) = apply_hex_dictionary(home, base_dir, dry_run) {
+        eprintln!("warning: left T3's dictation dictionary unchanged: {error:#}");
+    }
+}
+
+fn apply_hex_dictionary(home: &Path, base_dir: &Path, dry_run: bool) -> Result<()> {
+    let path = home.join(".config/hex/portable-settings.json");
+    let hex: Value = match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("Parsing {}", path.display()))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+    };
+    let dir = base_dir.join("userdata");
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let words = hex_dictionary(&hex)?;
+    let mut client = SettingsFile::read(dir.join("client-settings.json"), object())?;
+    if client.value.get("speechCustomWords") == Some(&words) {
+        return Ok(());
+    }
+    let count = words.as_array().map_or(0, Vec::len);
+    if dry_run {
+        println!("t3-settings: would copy {count} Hex dictionary terms into T3 (dry run)");
+        return Ok(());
+    }
+    client
+        .value
+        .as_object_mut()
+        .context("T3 client settings must be an object")?
+        .insert("speechCustomWords".to_owned(), words);
+    client.write()?;
+    println!("t3-settings: copied {count} Hex dictionary terms into T3");
+    Ok(())
 }
 
 fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -948,6 +1060,40 @@ fn capture(
     };
     transform_paths(&mut bundle, home, true);
     Ok(bundle)
+}
+
+/// Carries over bundle projects whose checkout is absent on this host, so a
+/// capture here does not drop projects that only exist on another machine.
+/// Removing such a project from the shared bundle is a manual edit.
+/// The projects sync treats as this host's view of projects checked out only
+/// elsewhere: those of the last synced bundle. Taking them from the incoming
+/// bundle would make another host's project edit look like a local one and
+/// turn every such update into a conflict.
+fn synced_projects(load: &StateLoad, incoming: &Bundle) -> Vec<PortableProject> {
+    let StateLoad::Present(state) = load else {
+        return incoming.projects.clone();
+    };
+    serde_json::from_value(state.bundle["projects"].clone()).unwrap_or_else(|error| {
+        eprintln!(
+            "warning: sync state has unreadable projects ({error}); comparing against the incoming bundle's"
+        );
+        incoming.projects.clone()
+    })
+}
+
+fn keep_absent_projects(live: &mut Bundle, shared: &[PortableProject], home: &Path) {
+    let before = live.projects.len();
+    for project in shared {
+        if !expand_path(&project.workspace_root, home).is_dir()
+            && !live.projects[..before]
+                .iter()
+                .any(|own| own.workspace_root == project.workspace_root)
+        {
+            live.projects.push(project.clone());
+        }
+    }
+    live.projects
+        .sort_by(|a, b| a.workspace_root.cmp(&b.workspace_root));
 }
 
 fn transform_paths(bundle: &mut Bundle, home: &Path, capture: bool) {
@@ -1707,12 +1853,16 @@ fn sync_apply_and_snapshot(
 ) -> Result<()> {
     let before = live_val.clone().unwrap_or_else(|| json!({}));
     let bundle_version = bundle.version;
+    let shared_projects = bundle.projects.clone();
     apply(policy, bundle, home, base_dir, false, false, false)?;
     // The common operation only needs the post-apply snapshot and the diff
     // against it; a failed re-read falls back to the intended bundle values
     // with unknown live content.
     let live = match capture(policy, home, base_dir, defaults, bundle_version) {
-        Ok(fresh) => Some(bundle_value(&fresh)?),
+        Ok(mut fresh) => {
+            keep_absent_projects(&mut fresh, &shared_projects, home);
+            Some(bundle_value(&fresh)?)
+        }
         Err(error) => {
             eprintln!("warning: applied the bundle but could not re-read live settings: {error:#}");
             None
@@ -1785,19 +1935,15 @@ fn sync(
         prune_defaults(&mut bundle.server, &defaults.server);
     }
     let bundle_val = bundle_value(&bundle)?;
+    let mut load = load_state(home);
     let live_bundle = if base_dir.join("userdata").try_exists()? {
-        Some(capture(
-            policy,
-            home,
-            base_dir,
-            defaults.as_ref(),
-            bundle.version,
-        )?)
+        let mut live = capture(policy, home, base_dir, defaults.as_ref(), bundle.version)?;
+        keep_absent_projects(&mut live, &synced_projects(&load, &bundle), home);
+        Some(live)
     } else {
         None
     };
     let live_val = live_bundle.as_ref().map(bundle_value).transpose()?;
-    let mut load = load_state(home);
     let raw_state = match &load {
         StateLoad::Present(state) => Some((state.bundle.clone(), state.live.clone())),
         _ => None,
@@ -2095,12 +2241,19 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             }
             let output = output.unwrap_or(default_bundle);
             let output = capture_destination(&output, &base_dir)?;
-            let bundle = capture(&policy, &home, &base_dir, None, SNAPSHOT_VERSION)?;
+            let mut bundle = capture(&policy, &home, &base_dir, None, SNAPSHOT_VERSION)?;
+            let old = read_bundle_file(&output).unwrap_or_else(|error| {
+                eprintln!(
+                    "warning: could not read the previous bundle ({error:#}); projects checked out only on other hosts drop out of this capture"
+                );
+                None
+            });
+            if let Some(old) = &old {
+                keep_absent_projects(&mut bundle, &old.projects, &home);
+            }
             validate_bundle(&policy, &bundle)?;
             let new_val = bundle_value(&bundle)?;
-            let before: Value = read_bundle_file(&output)
-                .ok()
-                .flatten()
+            let before: Value = old
                 .and_then(|old| bundle_value(&old).ok())
                 .unwrap_or(Value::Null);
             if write_bundle_file(&output, &base_dir, &bundle)? {
@@ -2140,6 +2293,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                 true,
                 remove_absent,
             )?;
+            copy_hex_dictionary(&home, &base_dir, dry_run);
         }
         Operation::Sync {
             input,
@@ -2164,6 +2318,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                 allow_version_mismatch,
                 no_capture,
             )?;
+            copy_hex_dictionary(&home, &base_dir, dry_run);
         }
     }
     Ok(())
@@ -2456,7 +2611,6 @@ mod tests {
             "client",
             json!({
                 "speechCorrectionWord": "correct",
-                "speechCustomWords": ["OpenCode"],
                 "speechLanguage": "auto",
                 "speechPostProcessingPrompt": {"mode": "custom", "customInstructions": "Keep punctuation"},
                 "speechRemoveFillerWords": true,
@@ -2801,6 +2955,115 @@ mod tests {
                 Some(&json!({"driver":"opencode"}))
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn hex_owns_the_t3_dictation_dictionary() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let base_dir = home.join(".t3");
+        let client = base_dir.join("userdata/client-settings.json");
+        fs::create_dir_all(client.parent().unwrap())?;
+        fs::write(&client, r#"{"speechLanguage":"en","speechCustomWords":[]}"#)?;
+        let hex = home.join(".config/hex/portable-settings.json");
+        fs::create_dir_all(hex.parent().unwrap())?;
+        fs::write(
+            &hex,
+            json!({
+                "vocabulary": [
+                    "Claude",
+                    {"term": "T3 Code", "sounds_like": ["Tiffy code", "G3 Code"]},
+                    {"term": "too long", "sounds_like": ["x".repeat(51)]},
+                ],
+                "dictation_processing": {"default_mode": {"replacements": [
+                    {"matched_phrase": "tiffy CODE", "output": "T3 Code"},
+                    {"matched_phrase": "comparaison", "output": "comparison"},
+                    {"matched_phrase": "cloud", "output": "claude"},
+                ]}},
+            })
+            .to_string(),
+        )?;
+        apply_hex_dictionary(home, &base_dir, false)?;
+        let live: Value = serde_json::from_slice(&fs::read(&client)?)?;
+        assert_eq!(live["speechLanguage"], "en");
+        assert_eq!(
+            live["speechCustomWords"],
+            json!([
+                {"term": "Claude", "aliases": ["cloud"]},
+                {"term": "T3 Code", "aliases": ["Tiffy code", "G3 Code"]},
+                {"term": "too long", "aliases": []},
+                {"term": "comparison", "aliases": ["comparaison"]},
+            ])
+        );
+        assert!(
+            Policy::new()
+                .validate("client", &json!({"speechCustomWords": []}))
+                .is_err(),
+            "the T3 bundle must not carry a second copy of the dictionary"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_keeps_projects_only_another_host_has_checked_out() {
+        let home = tempfile::tempdir().unwrap();
+        for dir in ["dev/here", "dev/dropped"] {
+            fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let project = |root: &str, title: &str| json!({"workspace_root": root, "attributes": {"title": title}, "settings": {}});
+        let bundle = |projects: Vec<Value>| -> Bundle {
+            serde_json::from_value(json!({"version":2,"client":{},"server":{},"desktop":{},"providers":{},"keybindings":[],"projects":projects})).unwrap()
+        };
+        let shared = bundle(vec![
+            project("~/dev/dropped", "dropped"),
+            project("~/dev/elsewhere", "elsewhere"),
+            project("~/dev/here", "stale title"),
+        ]);
+        let mut live = bundle(vec![project("~/dev/here", "here")]);
+        keep_absent_projects(&mut live, &shared.projects, home.path());
+        let kept: Vec<_> = live
+            .projects
+            .iter()
+            .map(|p| {
+                (
+                    p.workspace_root.as_str(),
+                    p.attributes["title"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [("~/dev/elsewhere", "elsewhere"), ("~/dev/here", "here")]
+        );
+    }
+
+    #[test]
+    fn another_hosts_project_update_applies_without_a_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("dev/here")).unwrap();
+        let project = |root: &str| json!({"workspace_root": root, "attributes": {"title": root}, "settings": {}});
+        let bundle = |a: u32, projects: Vec<Value>| -> Bundle {
+            serde_json::from_value(json!({"version":2,"client":{"a":a},"server":{},"desktop":{},"providers":{},"keybindings":[],"projects":projects})).unwrap()
+        };
+        let synced = bundle(1, vec![project("~/dev/gone"), project("~/dev/here")]);
+        let load = StateLoad::Present(SyncState {
+            version: SYNC_STATE_VERSION,
+            bundle: bundle_value(&synced).unwrap(),
+            live: Some(bundle_value(&synced).unwrap()),
+        });
+        // Another host dropped ~/dev/gone, added ~/dev/new and changed a
+        // setting; none of those checkouts exist here.
+        let incoming = bundle(2, vec![project("~/dev/here"), project("~/dev/new")]);
+        let mut live = bundle(1, vec![project("~/dev/here")]);
+        keep_absent_projects(&mut live, &synced_projects(&load, &incoming), home.path());
+        assert_eq!(
+            decide(
+                &load,
+                Some(&bundle_value(&live).unwrap()),
+                &bundle_value(&incoming).unwrap()
+            ),
+            Decision::ApplyBundle
         );
     }
 

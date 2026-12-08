@@ -40,7 +40,9 @@
     "fontSizePrompt": 14,
     "fontSizeTerminal": 12,
     "fontSmoothing": true,
+    "githubStarPromptDismissed": true,
     "glassOpacity": 80,
+    "htmlPreviewWidth": "chat",
     "inAppNotificationsEnabled": true,
     "language": "en",
     "loadBalancingEnabled": true,
@@ -59,8 +61,10 @@
     "screenReaderWindowTitle": false,
     "sendShortcut": "enter",
     "showSkillsInSlashMenu": true,
+    "sideThreadOpenTarget": "panel",
     "sidebarProjectGroupingMode": "repository",
     "sidebarProjectSortOrder": "updated_at",
+    "sidebarRowLayout": {},
     "sidebarThreadSortOrder": "updated_at",
     "sidebarWorkingShelfEnabled": true,
     "snapShotAnimations": true,
@@ -78,7 +82,6 @@
     },
     "snapShotSound": "soft-pop",
     "speechCorrectionWord": "",
-    "speechCustomWords": [],
     "speechLanguage": "en",
     "speechPostProcessingPrompt": {
       "customInstructions": "",
@@ -94,6 +97,7 @@
       "openIn": false,
       "tasks": true
     },
+    "threadDetailsOrder": [],
     "threadDetailsUsageEnabled": false,
     "timestampFormat": "24-hour",
     "toolCallVisibility": "showAll",
@@ -123,22 +127,19 @@
         "provider": "opencode"
       },
       {
-        "model": "openai/gpt-6.2-astra",
-        "provider": "opencode"
-      },
-      {
-        "model": "openai/gpt-6.2-sol",
-        "provider": "opencode"
-      },
-      {
         "model": "claude-agent/opus",
         "provider": "opencode"
       },
       {
         "model": "claude-agent/claude-fable-5-2[1m]",
         "provider": "opencode"
+      },
+      {
+        "model": "claude-agent/haiku",
+        "provider": "opencode"
       }
     ],
+    "githubStarPromptDismissed": true,
     "guestSharingEnabled": true,
     "idleCompaction": "beforeCacheExpires",
     "linkedEnvironmentsEnabled": true,
@@ -444,7 +445,7 @@
         "time": "18:00"
       }
     ],
-    "speechModelId": "handy-computer/cohere-transcribe-03-2026-gguf",
+    "speechModelId": "handy-computer/parakeet-tdt-0.6b-v3-gguf",
     "speechPostProcessingModelSelection": {
       "instanceId": "opencode",
       "model": "opencode/deepseek-v4.1-flash-free",
@@ -474,7 +475,8 @@
         "inputCostPerMillionTokens": 0.3,
         "outputCostPerMillionTokens": 1.2
       }
-    }
+    },
+    "workflowsEnabled": true
   },
   "desktop": {
     "localEnvironmentEnabled": false,
@@ -488,14 +490,16 @@
         "idleCompaction": "beforeCacheExpires"
       },
       "driver": "claudeAgent",
-      "enabled": true
+      "enabled": true,
+      "usageAccess": "allowed"
     },
     "codex": {
       "config": {
         "binaryPath": "~/.local/bin/codex"
       },
       "driver": "codex",
-      "enabled": true
+      "enabled": true,
+      "usageAccess": "allowed"
     },
     "opencode": {
       "config": {
@@ -503,7 +507,8 @@
       },
       "displayName": "OpenCode",
       "driver": "opencode",
-      "enabled": true
+      "enabled": true,
+      "usageAccess": "allowed"
     }
   },
   "keybindings": [
@@ -971,6 +976,24 @@
   ],
   "projects": [
     {
+      "workspace_root": "~/.t3/projects/sleev",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "sleev"
+      },
+      "settings": {}
+    },
+    {
+      "workspace_root": "~/Documents/xiaomi-mom",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "xiaomi-mom"
+      },
+      "settings": {}
+    },
+    {
       "workspace_root": "~/dev/COCFARM",
       "attributes": {
         "faviconPath": null,
@@ -1076,6 +1099,15 @@
       "settings": {}
     },
     {
+      "workspace_root": "~/dev/news-scraper",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "news-scraper"
+      },
+      "settings": {}
+    },
+    {
       "workspace_root": "~/dev/opencode-queue",
       "attributes": {
         "faviconPath": null,
@@ -1114,6 +1146,15 @@
       "settings": {
         "defaultThreadEnvMode": "worktree"
       }
+    },
+    {
+      "workspace_root": "~/dev/wiko",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "wiko"
+      },
+      "settings": {}
     },
     {
       "workspace_root": "~/dev/y2s",

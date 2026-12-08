@@ -95,12 +95,17 @@
     "voiceMicrophones": false,
     "toolCallVisibility": true,
     "speechCorrectionWord": true,
-    "speechCustomWords": [true],
+    "speechCustomWords": false,
     "speechPostProcessingPrompt": {"mode": true, "customInstructions": true},
     "speechRemoveFillerWords": true,
     "speechSilenceFiltering": true,
     "speechTranslateToEnglish": true,
-    "voiceShortcutMode": true
+    "voiceShortcutMode": true,
+    "githubStarPromptDismissed": true,
+    "htmlPreviewWidth": true,
+    "sideThreadOpenTarget": true,
+    "sidebarRowLayout": {"*": [true]},
+    "threadDetailsOrder": [true]
   },
   "server": {
     "providerInstances": false,
@@ -157,7 +162,10 @@
     "idleCompaction": true,
     "compactIdleThreads": true,
     "speechPostProcessingModelSelection": "$model",
-    "responseStreamingMode": true
+    "responseStreamingMode": true,
+    "githubStarPromptDismissed": true,
+    "workflowsEnabled": true,
+    "providerDisplayNamesMigrated": false
   },
   "desktop": {
     "mainWindowBounds": false,
@@ -179,6 +187,7 @@
     "driver": true,
     "displayName": true,
     "enabled": true,
+    "usageAccess": true,
     "config": {"enabled": true, "setupMode": true, "binaryPath": true, "serverUrl": true, "serverPassword": false, "launchArgs": false, "homePath": true, "shadowHomePath": true, "autoCompactWindow": true, "idleCompaction": true}
   },
   "keybindings": [{"key": true, "command": true, "when": true}],

@@ -24,9 +24,6 @@ in
   home.file.".local/bin/hex-settings".source = pkgs.writeShellScript "hex-settings" ''
     exec ${settings} "$@"
   '';
-  # Both applications verify the same Cohere Q8_0 artifact. Keep one copy on disk.
-  home.file.".t3/userdata/speech/models/cohere-transcribe-03-2026-Q8_0.gguf".source =
-    config.lib.file.mkOutOfStoreSymlink "${supportDir}/models/cohere-transcribe-03-2026-Q8_0.gguf";
 
   xdg.dataFile."applications/anomaly.hex.desktop".source = "${desktop}/share/applications/anomaly.hex.desktop";
 
