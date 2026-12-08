@@ -1090,7 +1090,9 @@ Manager drop-in takes effect on the next gateway start, so restart that unit
 after a switch that changes the module:
 `systemctl --user restart sleeve-gateway`. The wrapper reads
 the installer's `ExecStart` and derives a private gateway config with the
-local control URL, leaving the original config intact.
+local control URL, leaving the original config intact. The drop-in also sets
+`Restart=always`: the gateway exited 0 when the laptop's disk filled, and the
+installer's `Restart=on-failure` left it stopped.
 
 Check `systemctl --user status sleev-offline-control` and
 `curl -fsS http://127.0.0.1:17321/__sleev_local/health`. See the
