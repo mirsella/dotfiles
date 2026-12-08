@@ -44,6 +44,18 @@ first heavy build of a crate measured only in quick builds. Dev builds of
 workspace crates are incremental and take no permit, so the cautious start
 costs them nothing.
 
+`nightly-capped-units.patch` lets nightly Cargo's dependency units share one
+entry across lint flags, as stable Cargo's already do. Nightly passes every
+dependency `--force-warn=unused_crate_dependencies` with
+`--json=unused-externs-silent`; upstream keys every lint flag of a unit with any
+`--force-warn`, so `cargo clippy`, `-D warnings` rustflags and plain checks
+missed each other's dependency entries. With JSON unused externs on, rustc
+never raises that lint: it prints one `unused_extern` record at the forced
+level, and silent mode never fails. The patch keys that pair and its own
+emission class, and drops the capped lint levels as for stable units. Either
+half alone, loud `unused-externs`, or any other forced lint still keys every
+flag.
+
 Both hosts keep 150 GiB, executable caching off, and no remote. There is no
 local shadow eviction policy. Compare same-host build lanes with matched
 inputs; distinguish Cargo freshness, cache restores, compiler work and waits.
