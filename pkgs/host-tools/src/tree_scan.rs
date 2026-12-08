@@ -7,8 +7,10 @@
 //! created, renamed or deleted, which is how builds, editors and agents write.
 //! Nested `.git` directories, and a bare repository's linked-worktree folders,
 //! are not walked for times: any `git status` rewrites the index, so their HEAD
-//! and reflog times stand for them. Sizes need every file, so only `sweep`'s
-//! listing asks for them.
+//! and reflog times stand for them. Times inside package caches, such as
+//! `target` or a directory with a `CACHEDIR.TAG`, are not activity either:
+//! cache pruners such as `kache clean` delete there long after the last use.
+//! Sizes need every file, so only `sweep`'s listing asks for them.
 //!
 //! While a run remembers, the threads it hands work to share one scan per
 //! workspace and one look at running processes.
@@ -122,7 +124,9 @@ enum GitScan {
     Worktrees,
 }
 
-type Job = (PathBuf, GitScan);
+/// A directory to read, and its own time when that may count as activity:
+/// whether it does depends on whether its listing tags it as a cache.
+type Job = (PathBuf, GitScan, Option<SystemTime>);
 
 struct Walk<'a> {
     device: u64,
@@ -172,11 +176,11 @@ impl Walk<'_> {
     fn work(&self) -> Found {
         let mut found = Found::default();
         let mut stack = Vec::new();
-        while let Some((directory, git)) = stack.pop().or_else(|| self.take()) {
+        while let Some((directory, git, time)) = stack.pop().or_else(|| self.take()) {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let children = self.read(&directory, git, &mut found);
+            let children = self.read(&directory, git, time, &mut found);
             self.pending.fetch_add(children.len(), Ordering::AcqRel);
             stack.extend(children);
             if found.error.is_some()
@@ -221,12 +225,21 @@ impl Walk<'_> {
     }
 
     /// Read one directory; returns its subdirectories to walk.
-    fn read(&self, directory: &Path, git: GitScan, found: &mut Found) -> Vec<Job> {
+    fn read(
+        &self,
+        directory: &Path,
+        git: GitScan,
+        time: Option<SystemTime>,
+        found: &mut Found,
+    ) -> Vec<Job> {
         let mut subdirectories = Vec::new();
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             // Files another user owns, such as a container's data.
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                if let Some(time) = time {
+                    found.saw(time, || directory.to_owned());
+                }
                 found.unreadable.push(directory.to_owned());
                 return subdirectories;
             }
@@ -244,6 +257,8 @@ impl Walk<'_> {
         let mut checkout = false;
         let mut registrations = None;
         let mut tagged = false;
+        // Held back until the listing shows whether this directory is a tagged cache.
+        let mut newest = time.map(|time| (time, directory.to_owned()));
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -321,14 +336,20 @@ impl Walk<'_> {
             // Inside a Git folder only HEAD and the reflog count: any
             // `git status` rewrites the index, and with it the folder's time.
             let git_folder = is_git || git == GitScan::Worktrees;
+            let cache = CACHES.contains(&name.as_encoded_bytes());
+            let mut own_time = None;
             if !git_folder
-                && git != GitScan::Ignore
+                && !cache
+                && git == GitScan::Save
                 && let Ok(time) = info.modified()
             {
                 if kind.is_dir() && name == "worktrees" {
                     registrations = Some((time, entry.path()));
-                } else {
-                    found.saw(time, || entry.path());
+                } else if kind.is_dir() {
+                    // The directory counts its own time once it is read.
+                    own_time = Some(time);
+                } else if newest.as_ref().is_none_or(|(newest, _)| time > *newest) {
+                    newest = Some((time, entry.path()));
                 }
             }
             if kind.is_dir() {
@@ -339,21 +360,24 @@ impl Walk<'_> {
                     let path = entry.path();
                     let child_git = if git_folder || git == GitScan::Ignore {
                         GitScan::Ignore
-                    } else if CACHES.contains(&name.as_encoded_bytes()) {
+                    } else if cache {
                         GitScan::Cache
                     } else {
                         git
                     };
-                    subdirectories.push((path, child_git));
+                    subdirectories.push((path, child_git, own_time));
                 }
             }
         }
         if tagged {
-            for (_, git) in &mut subdirectories {
+            for (_, git, time) in &mut subdirectories {
+                *time = None;
                 if *git == GitScan::Save {
                     *git = GitScan::Cache;
                 }
             }
+        } else if let Some((time, path)) = newest {
+            found.saw(time, || path);
         }
         if checkout && (git == GitScan::Save || git == GitScan::Cache) {
             let root_scratch = self
@@ -365,14 +389,14 @@ impl Walk<'_> {
         }
         if bare == [true; 3] {
             found.bare.push(directory.to_owned());
-            for (path, git) in &mut subdirectories {
+            for (path, git, _) in &mut subdirectories {
                 if path.file_name() == Some(OsStr::new("worktrees")) {
                     *git = GitScan::Worktrees;
                 }
             }
             // Removing a Git registration is not new activity in its owner.
             // The entries inside still count, including newly added worktrees.
-        } else if let Some((time, path)) = registrations {
+        } else if !tagged && let Some((time, path)) = registrations {
             found.saw(time, || path);
         }
         subdirectories
@@ -423,7 +447,7 @@ pub(crate) fn scan(
         own_git,
         stop_at,
         sizes,
-        shared: Mutex::new(vec![(root.to_owned(), GitScan::Save)]),
+        shared: Mutex::new(vec![(root.to_owned(), GitScan::Save, None)]),
         ready: Condvar::new(),
         idle: AtomicUsize::new(0),
         pending: AtomicUsize::new(1),
@@ -755,6 +779,61 @@ mod tests {
             true,
         )?;
         assert!(stopped.newest > old);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_pruning_is_not_activity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        for dir in [
+            "src",
+            "target/debug",
+            ".scratch/build/deps",
+            "node_modules/dep",
+        ] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        fs::write(
+            root.join(".scratch/build/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )?;
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        for entry in [
+            "",
+            "src",
+            ".scratch",
+            ".scratch/build",
+            ".scratch/build/CACHEDIR.TAG",
+            ".scratch/build/deps",
+            "node_modules",
+            "node_modules/dep",
+            "target",
+            "target/debug",
+        ] {
+            age(&root.join(entry), old)?;
+        }
+        age(&root.join("src"), old + Duration::from_secs(30))?;
+        // A pruner deleting build outputs touches only the folders inside caches.
+        let pruned = old + Duration::from_secs(600);
+        for entry in [
+            "target",
+            "target/debug",
+            "node_modules/dep",
+            ".scratch/build",
+            ".scratch/build/deps",
+        ] {
+            age(&root.join(entry), pruned)?;
+        }
+        let device = root.metadata()?.dev();
+        for sizes in [false, true] {
+            let found = scan(&root, device, None, None, sizes)?;
+            assert_eq!(found.newest_path, root.join("src"));
+        }
+        // The folder holding a cache still moves when the cache itself goes.
+        age(&root.join(".scratch"), pruned)?;
+        let found = scan(&root, device, None, None, false)?;
+        assert_eq!(found.newest_path, root.join(".scratch"));
         Ok(())
     }
 

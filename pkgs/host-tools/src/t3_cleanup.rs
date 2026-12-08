@@ -84,8 +84,76 @@ const CATALOG: &str = "
         )
       )";
 
-/// The catalog, or None when T3 has no state database yet.
-fn read_catalog(database: &Path) -> Result<Option<Vec<CatalogEntry>>> {
+/// Thread shells rebuilt from T3's database, for when its server is down. The
+/// stored thread lacks the live fields, so they come from the runs, requests
+/// and messages tables. Nothing runs while the server is down, but a run it
+/// never finished or a request it never resolved still counts as busy, as does
+/// any status this code does not know. The database does not record why a
+/// run failed, so a thread whose last run failed is treated like one stopped by
+/// a usage limit that resets within a week, or at its stored `limitRecovery`
+/// reset if that is later. T3 keeps background tasks and guest messages only
+/// in memory, so they are gone while the server is down. Older threads were
+/// stored before `pinnedAt` and `unsettledAt` existed; T3 reads them as null.
+const OFFLINE_THREADS: &str = "
+    WITH runs AS (
+      SELECT thread_id,
+        MAX(requested_at) AS requested,
+        MAX(json_extract(payload_json, '$.startedAt')) AS started,
+        MAX(completed_at) AS completed,
+        SUM(status NOT IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back'))
+          AS open
+      FROM orchestration_v2_projection_runs GROUP BY thread_id
+    ), latest AS (
+      -- SQLite takes the other columns from the row with the highest ordinal.
+      SELECT thread_id, status, COALESCE(completed_at, requested_at) AS ended, MAX(ordinal)
+      FROM orchestration_v2_projection_runs GROUP BY thread_id
+    ), requests AS (
+      SELECT thread_id, MIN(runtime_request_id) AS id
+      FROM orchestration_v2_projection_runtime_requests
+      WHERE status NOT IN ('cancelled', 'expired', 'resolved') GROUP BY thread_id
+    ), messages AS (
+      -- T3 orders a thread's latest user message by its update time.
+      SELECT thread_id, MAX(MAX(created_at, COALESCE(updated_at, created_at))) AS latest
+      FROM orchestration_v2_projection_messages WHERE role = 'user' GROUP BY thread_id
+    ), threads AS (
+      SELECT thread_id,
+        json_insert(payload_json, '$.pinnedAt', NULL, '$.unsettledAt', NULL) AS payload,
+        -- An unreadable reset stays as is, so parsing it fails and keeps the thread.
+        COALESCE(
+          strftime('%Y-%m-%dT%H:%M:%SZ', json_extract(payload_json, '$.limitRecovery.resetAt')),
+          json_extract(payload_json, '$.limitRecovery.resetAt')
+        ) AS recovery
+      FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+    ), limits AS (
+      SELECT thread_id, MAX(
+        COALESCE(threads.recovery, ''),
+        CASE WHEN latest.status = 'failed'
+          THEN strftime('%Y-%m-%dT%H:%M:%SZ', latest.ended, '+7 days') ELSE '' END
+      ) AS reset
+      FROM threads LEFT JOIN latest USING (thread_id)
+    )
+    SELECT json_set(t.payload,
+      '$.status', CASE WHEN runs.open > 0 THEN 'running' ELSE 'idle' END,
+      '$.activeRunId', NULL,
+      '$.activityRunStatus', NULL,
+      '$.pendingRuntimeRequest', requests.id,
+      '$.pendingBackgroundTasks', json('[]'),
+      '$.pendingGuestMessageCount', 0,
+      '$.lastErrorClass', CASE WHEN limits.reset != '' THEN 'usage_limit' END,
+      '$.usageLimitResetAt', NULLIF(limits.reset, ''),
+      '$.latestUserMessageAt', messages.latest,
+      '$.latestRunRequestedAt', runs.requested,
+      '$.latestRunStartedAt', runs.started,
+      '$.latestRunCompletedAt', runs.completed
+    ) AS thread
+    FROM threads t
+    JOIN limits USING (thread_id)
+    LEFT JOIN runs USING (thread_id)
+    LEFT JOIN requests USING (thread_id)
+    LEFT JOIN messages USING (thread_id)";
+
+/// Rows of `sql` from T3's database, or None when T3 has none yet.
+fn query<T: serde::de::DeserializeOwned>(database: &Path, sql: &str) -> Result<Option<Vec<T>>> {
     match fs::symlink_metadata(database) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -95,16 +163,39 @@ fn read_catalog(database: &Path) -> Result<Option<Vec<CatalogEntry>>> {
         Command::new("sqlite3")
             .args(["-readonly", "-json", "-cmd", ".timeout 3000"])
             .arg(database)
-            .arg(CATALOG),
-    )
-    .context("Read T3 workspace catalog")?;
+            .arg(sql),
+    )?;
     // sqlite3 emits no bytes for an empty result set.
     if output.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    serde_json::from_slice(&output)
-        .map(Some)
-        .context("Parse T3 workspace catalog")
+    Ok(Some(serde_json::from_slice(&output)?))
+}
+
+/// The catalog, or None when T3 has no state database yet.
+fn read_catalog(database: &Path) -> Result<Option<Vec<CatalogEntry>>> {
+    query(database, CATALOG).context("Read T3 workspace catalog")
+}
+
+/// A shell of every thread, built from the database while T3's server is down.
+fn offline_shell(database: &Path) -> Result<Option<Value>> {
+    #[derive(Deserialize)]
+    struct Row {
+        thread: String,
+    }
+    let Some(rows) = query::<Row>(database, OFFLINE_THREADS).context("Read T3 threads")? else {
+        return Ok(None);
+    };
+    let threads = rows
+        .into_iter()
+        .map(|row| serde_json::from_str(&row.thread))
+        .collect::<serde_json::Result<Vec<Value>>>()
+        .context("Parse T3 threads")?;
+    Ok(Some(serde_json::json!({
+        "schemaVersion": 2,
+        "threads": threads,
+        "archivedThreads": [],
+    })))
 }
 
 struct Binding {
@@ -125,6 +216,8 @@ pub struct State {
     threads: Option<BTreeMap<String, Value>>,
     /// Without its database T3's bindings are unknown, so nothing is removable.
     cataloged: bool,
+    /// Whether to rebuild the threads from the database while no server runs.
+    offline: bool,
     revoking: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -137,11 +230,14 @@ impl Drop for State {
 }
 
 impl State {
-    pub fn read(base: &Path) -> Result<Self> {
+    /// With `offline`, a stopped server's threads come from its database
+    /// instead of keeping every workspace a thread is bound to.
+    pub fn read(base: &Path, offline: bool) -> Result<Self> {
         // Read the catalog first: a binding created in between then shows up
         // in the shell and is checked, and one the catalog lists that a later
         // shell lacks belongs to a thread T3 no longer has.
-        let catalog = read_catalog(&base.join("userdata/statev2.sqlite"))?;
+        let database = base.join("userdata/statev2.sqlite");
+        let catalog = read_catalog(&database)?;
         let (shell, revoking) = match Session::open_for_cleanup(base)? {
             Some(session) => {
                 let shell = session.shell(Duration::from_secs(60));
@@ -152,9 +248,11 @@ impl State {
                     Some(std::thread::spawn(move || drop(session))),
                 )
             }
+            None if offline => (offline_shell(&database)?, None),
             None => (None, None),
         };
         let mut state = Self::new(base, catalog, shell)?;
+        state.offline = offline;
         state.revoking = revoking;
         Ok(state)
     }
@@ -169,6 +267,7 @@ impl State {
             sessions: Vec::new(),
             threads: None,
             cataloged: catalog.is_some(),
+            offline: false,
             revoking: None,
         };
         let catalog = catalog.unwrap_or_default();
@@ -233,7 +332,7 @@ impl State {
 
     /// Re-read T3 right before a removal.
     pub fn refresh(&mut self) -> Result<()> {
-        *self = Self::read(&self.base)?;
+        *self = Self::read(&self.base, self.offline)?;
         Ok(())
     }
 
@@ -263,7 +362,10 @@ impl State {
             return Ok(());
         }
         let Some(threads) = &self.threads else {
-            return Err(keep("T3 is not running, so its threads cannot be checked"));
+            return Err(keep(
+                "T3 is not running, so its threads cannot be checked; \
+                 `sweep clean --t3-offline` checks them from T3's database",
+            ));
         };
         let mut owners = Vec::new();
         for Binding { id, raw, resolved } in bindings {
@@ -632,6 +734,111 @@ mod tests {
             ]
         );
         assert_eq!(state.thread_links(&folder, 1)[1], "2 more");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_threads_come_from_the_database() -> Result<()> {
+        let (base, folder) = fixture()?;
+        let database = base.path().join("statev2.sqlite");
+        let mut sql = String::from(
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT,
+               payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER,
+               status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT,
+               thread_id TEXT, status TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT,
+               created_at TEXT, updated_at TEXT);",
+        );
+        let ids = [
+            "done",
+            "running",
+            "asking",
+            "failed",
+            "recovering",
+            "deleted",
+        ];
+        for id in ids {
+            let mut payload = thread(&folder.join(id), id);
+            payload["title"] = json!(format!("Title {id}"));
+            // The stored thread has none of the live fields.
+            for key in [
+                "status",
+                "activeRunId",
+                "activityRunStatus",
+                "pendingRuntimeRequest",
+                "pendingBackgroundTasks",
+                "pendingGuestMessageCount",
+                "lastErrorClass",
+                "usageLimitResetAt",
+                "latestUserMessageAt",
+                "latestRunRequestedAt",
+                "latestRunStartedAt",
+                "latestRunCompletedAt",
+            ] {
+                payload.as_object_mut().unwrap().remove(key);
+            }
+            if id == "done" {
+                // Stored before T3 had these fields.
+                payload.as_object_mut().unwrap().remove("pinnedAt");
+                payload.as_object_mut().unwrap().remove("unsettledAt");
+            }
+            if id == "recovering" {
+                payload["limitRecovery"] = json!({"resetAt": "2026-01-06T00:00:00.000Z"});
+            }
+            let deleted = if id == "deleted" {
+                "'2026-01-02'"
+            } else {
+                "NULL"
+            };
+            sql += &format!(
+                "INSERT INTO orchestration_v2_projection_threads
+                 VALUES ('{id}', {deleted}, '{payload}');
+                 INSERT INTO orchestration_v2_projection_runs VALUES ('{id}', 1, 'completed',
+                   '2026-01-01T01:00:00Z', '2026-01-01T02:00:00Z',
+                   '{{\"startedAt\": \"2026-01-01T01:30:00Z\"}}');"
+            );
+        }
+        sql += "INSERT INTO orchestration_v2_projection_runs VALUES ('running', 2, 'running',
+                  '2026-01-01T03:00:00Z', NULL, '{}');
+                INSERT INTO orchestration_v2_projection_runs VALUES ('failed', 2, 'failed',
+                  '2026-01-03T00:00:00Z', '2026-01-03T00:01:00Z', '{}');
+                INSERT INTO orchestration_v2_projection_runtime_requests
+                  VALUES ('request', 'asking', 'pending');
+                INSERT INTO orchestration_v2_projection_runtime_requests
+                  VALUES ('old', 'done', 'resolved');
+                INSERT INTO orchestration_v2_projection_messages
+                  VALUES ('done', 'user', '2026-01-01T00:30:00Z', '2026-01-01T00:40:00Z');
+                INSERT INTO orchestration_v2_projection_messages
+                  VALUES ('done', 'assistant', '2026-01-04T00:00:00Z', NULL);";
+        util::command_output(Command::new("sqlite3").arg(&database).arg(sql))?;
+
+        let shell = offline_shell(&database)?.unwrap();
+        let threads = &shell["threads"];
+        assert_eq!(threads.as_array().unwrap().len(), 5);
+        let done = threads
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "done")
+            .unwrap();
+        assert_eq!(done["title"], "Title done");
+        assert_eq!(done["status"], "idle");
+        assert_eq!(done["latestUserMessageAt"], "2026-01-01T00:40:00Z");
+        assert_eq!(done["latestRunStartedAt"], "2026-01-01T01:30:00Z");
+        assert_eq!(done["latestRunCompletedAt"], "2026-01-01T02:00:00Z");
+        let catalog = ids[..5]
+            .iter()
+            .map(|id| bound(id, &folder.join(id)))
+            .collect();
+        let state = State::new(base.path(), Some(catalog), Some(shell))?;
+        for id in ids[..5].iter() {
+            let path = folder.join(id);
+            fs::create_dir_all(&path)?;
+            let kept = kept(state.check(&path, cutoff(), Kind::T3Scratch));
+            assert_eq!(kept, *id != "done", "{id}");
+        }
         Ok(())
     }
 

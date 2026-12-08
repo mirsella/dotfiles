@@ -177,7 +177,7 @@ fn auto(home: &Path) -> Result<()> {
         let keeps = Keeps::load(&dir)?;
         let cutoff = cutoff(SystemTime::now(), RETENTION_DAYS)?;
         println!("Checking workspaces for cleanup…");
-        let (sources, result) = cleanup(home, cutoff, &keeps, None, false, &mut blocked);
+        let (sources, result) = cleanup(home, cutoff, &keeps, None, false, false, &mut blocked);
         links = sources.thread_links(&blocked);
         result
     })();
@@ -373,10 +373,11 @@ fn cleanup(
     keeps: &Keeps,
     only: Option<&BTreeMap<PathBuf, (u64, u64)>>,
     dry_run: bool,
+    t3_offline: bool,
     blocked: &mut Vec<Blocked>,
 ) -> (Sources, Result<()>) {
     let now = SystemTime::now();
-    let mut sources = Sources::list(home);
+    let mut sources = Sources::list(home, t3_offline);
     let held = keeps.holds(&sources.candidates, now);
     if let Some(only) = only {
         sources
@@ -665,6 +666,7 @@ pub(crate) struct Sources {
     loading: Option<Loading>,
     t3: Option<t3_cleanup::State>,
     t3_error: Option<String>,
+    t3_offline: bool,
     sessions: std::result::Result<Vec<(PathBuf, SystemTime)>, String>,
     candidates: Vec<Candidate>,
     failures: Vec<String>,
@@ -673,15 +675,18 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
-    /// List every candidate while T3's state starts loading.
-    pub(crate) fn list(home: &Path) -> Self {
+    /// List every candidate while T3's state starts loading. With
+    /// `t3_offline`, a stopped T3 server's threads come from its database.
+    pub(crate) fn list(home: &Path, t3_offline: bool) -> Self {
         let base = home.join(".t3");
         let (loading, t3_error) = match Self::t3_present(&base) {
             Ok(false) => (None, None),
             Ok(true) => {
                 let base = base.clone();
                 (
-                    Some(std::thread::spawn(move || t3_cleanup::State::read(&base))),
+                    Some(std::thread::spawn(move || {
+                        t3_cleanup::State::read(&base, t3_offline)
+                    })),
                     None,
                 )
             }
@@ -700,6 +705,7 @@ impl Sources {
             loading,
             t3: None,
             t3_error,
+            t3_offline,
             candidates,
             failures,
             prechecked: Default::default(),
@@ -881,7 +887,7 @@ impl Sources {
             None if self.t3_error.is_none() => {
                 Self::t3_present(&self.t3_base).and_then(|present| {
                     if present {
-                        self.t3 = Some(t3_cleanup::State::read(&self.t3_base)?);
+                        self.t3 = Some(t3_cleanup::State::read(&self.t3_base, self.t3_offline)?);
                     }
                     Ok(())
                 })
@@ -1011,6 +1017,12 @@ pub enum Command {
         /// Show what would go without removing anything.
         #[arg(short = 'n', long)]
         dry_run: bool,
+        /// When T3's server is down, check its threads from T3's database
+        /// instead of keeping every workspace a thread is bound to. A run or
+        /// request T3 never finished still keeps its workspace. A running
+        /// server is always asked directly.
+        #[arg(long)]
+        t3_offline: bool,
     },
     /// Prune XDG Trash entries deleted at least seven days ago.
     Trash {
@@ -1321,10 +1333,16 @@ fn confirm(question: &str) -> Result<bool> {
 }
 
 /// Classify every candidate against `cutoff`, sizes and estimates included.
-fn survey(home: &Path, cutoff: SystemTime, keeps: &Keeps, now: SystemTime) -> Result<Vec<Row>> {
+fn survey(
+    home: &Path,
+    cutoff: SystemTime,
+    keeps: &Keeps,
+    now: SystemTime,
+    t3_offline: bool,
+) -> Result<Vec<Row>> {
     // Checks, estimates and sizes share one scan per workspace.
     let _scans = tree_scan::remember();
-    let mut sources = Sources::list(home);
+    let mut sources = Sources::list(home, t3_offline);
     let held = keeps.holds(&sources.candidates, now);
     let first = sources.first_pass(cutoff, &held);
     let checked: Vec<_> = sources.candidates.iter().zip(&first).collect();
@@ -1358,7 +1376,7 @@ fn status(home: &Path, json: bool) -> Result<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
-    let rows = survey(home, cutoff(now, RETENTION_DAYS)?, &keeps, now)?;
+    let rows = survey(home, cutoff(now, RETENTION_DAYS)?, &keeps, now, false)?;
     let rows = sorted(&rows);
     if json {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
@@ -1404,6 +1422,7 @@ fn clean(
     within: Option<&str>,
     yes: bool,
     dry_run: bool,
+    t3_offline: bool,
 ) -> Result<()> {
     let now = SystemTime::now();
     let deadline = within
@@ -1423,7 +1442,7 @@ fn clean(
         println!("Selecting workspaces forecast to go within {within}.");
     }
     let keeps = Keeps::load(&dir)?;
-    let rows = survey(home, idle_since, &keeps, now)?;
+    let rows = survey(home, idle_since, &keeps, now, t3_offline)?;
     let (due, excluded): (Vec<_>, Vec<_>) =
         sorted(&rows).into_iter().partition(|row| match deadline {
             Some(deadline) => forecast(row, now).is_some_and(|due| due <= deadline),
@@ -1500,7 +1519,15 @@ fn clean(
         None => idle_since,
     };
     let mut blocked = Vec::new();
-    let (_, result) = cleanup(home, idle_since, &keeps, Some(&paths), false, &mut blocked);
+    let (_, result) = cleanup(
+        home,
+        idle_since,
+        &keeps,
+        Some(&paths),
+        false,
+        t3_offline,
+        &mut blocked,
+    );
     for entry in &blocked {
         println!("Kept {}: {}", entry.path.display(), entry.reason);
     }
@@ -1637,7 +1664,15 @@ pub fn run(command: Option<Command>, list: List) -> Result<()> {
             within,
             yes,
             dry_run,
-        } => clean(&home, age.as_deref(), within.as_deref(), yes, dry_run),
+            t3_offline,
+        } => clean(
+            &home,
+            age.as_deref(),
+            within.as_deref(),
+            yes,
+            dry_run,
+            t3_offline,
+        ),
         Command::Trash { prune } => maintenance::trash(&home, prune),
         Command::Caches { prune } => maintenance::caches(&home, prune),
         Command::Maintenance => maintenance::auto(&home),

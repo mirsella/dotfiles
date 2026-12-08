@@ -38,6 +38,13 @@ leave T3's worktree cleanup rules unset.
   Owner activity restarts the three days. Active owners and unreadable owner
   state keep the workspace. An explicit
   `sweep clean AGE` overrides the idle period; ownership checks still apply.
+  While T3's server is down, its threads cannot be checked, so every
+  workspace a thread is bound to stays. `sweep clean --t3-offline` reads them
+  from T3's database instead: an unfinished run or unresolved request keeps
+  the workspace, and so does a thread whose last run failed, for a week,
+  because the database does not record whether a usage limit stopped it.
+  A server that is starting counts as down until it writes its runtime file,
+  so do not start T3 while this runs.
 - Before removing a workspace, save what Git would lose. Up to 100 MiB of
   uncommitted changes (excluding ignored files) and a detached unreferenced
   `HEAD` go on a never-pushed `sweep/wip/<date>-<name>` branch using a
@@ -93,7 +100,11 @@ leave T3's worktree cleanup rules unset.
   paths (HEAD, reflog), T3 thread activity and OpenCode sessions. Nothing
   else in a Git folder, nested `.git` or a bare repository's linked-worktree
   folder, counts: any `git status`, such as a Git UI opened only to look,
-  rewrites the index and with it the folder's time.
+  rewrites the index and with it the folder's time. Times inside package
+  caches (`target`, `node_modules`, `.build`, `.cargo`, `.gradle`,
+  `.pnpm-store`, or a directory with `CACHEDIR.TAG`) do not count either:
+  pruners such as `kache clean` delete there long after the last build. The
+  folder holding a removed cache still changes.
   In-place edits count when Git reports the file changed. Walk directories only for
   an idle, clean worktree, while loading T3 state. Cache sizes in
   `sizes.json` until those activity signs change.
