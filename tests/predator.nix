@@ -199,7 +199,7 @@ assert lib.assertMsg (
   && capacityPolicy.critical_percent == 90
   && capacityPolicy.root_filesystem == { warning_percent = 70; critical_percent = 90; }
   && capacityPolicy.reminder_hours == 24
-  && capacityPolicy.key_file == server.sops.secrets.nextcloud-resend.path
+  && capacityPolicy.key_file == server.sops.secrets.cloudflare-email.path
   && lib.hasInfix " zfs-capacity /etc/zfs-capacity.json"
     server.systemd.services.zfs-capacity-alerts.serviceConfig.ExecStart
   && server.systemd.services.zfs-capacity-alerts.serviceConfig.StateDirectoryMode == "0700"

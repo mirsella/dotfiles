@@ -32,9 +32,9 @@ let
     };
     jwt.secret = secret "jwt_secret";
     smtp = {
-      host = "smtp.resend.com";
+      host = "smtp.mx.cloudflare.net";
       port = 465;
-      username = "resend";
+      username = "api_token";
       password = secret "smtp_password";
       email = "noreply@voxride.com";
       sender-name = "Ente Photos (Predator)";
@@ -64,8 +64,8 @@ in
         ++ lib.optional (name == "ente_s3_password") "podman-ente_s3.service";
     }) // {
     ente_smtp_password = {
-      sopsFile = ../../secrets/nextcloud.yaml;
-      key = "resend_api_key";
+      sopsFile = ../../secrets/email.yaml;
+      key = "cloudflare_email_token";
       restartUnits = [ "podman-ente_api.service" ];
     };
   };

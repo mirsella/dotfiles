@@ -20,20 +20,20 @@ let
     inherit device;
     options = "${flags} -s (S/../.././12|L/../../7/${longHour})";
   };
-  # SMART and ZED share the Resend key used by Nextcloud/Beszel.
+  # SMART and ZED share the Cloudflare Email Sending token with Nextcloud, Ente and Beszel.
   mail = pkgs.writeShellApplication {
-    name = "storage-resend-mail";
+    name = "storage-mail";
     text = ''
       exec ${pkgs.host-tools}/bin/host-tools storage-mail \
-        ${lib.escapeShellArg config.sops.secrets.nextcloud-resend.path} \
+        ${lib.escapeShellArg config.sops.secrets.cloudflare-email.path} \
         ${lib.escapeShellArg recipient} "$@"
     '';
   };
   alert = pkgs.writeShellApplication {
-    name = "smartd-resend-alert";
+    name = "smartd-mail-alert";
     text = ''
       exec ${pkgs.host-tools}/bin/host-tools smart-alert \
-        ${lib.escapeShellArg config.sops.secrets.nextcloud-resend.path} \
+        ${lib.escapeShellArg config.sops.secrets.cloudflare-email.path} \
         ${lib.escapeShellArg recipient}
     '';
   };
@@ -47,7 +47,7 @@ let
       critical_percent = 90;
     };
     reminder_hours = 24;
-    key_file = config.sops.secrets.nextcloud-resend.path;
+    key_file = config.sops.secrets.cloudflare-email.path;
     inherit recipient;
   };
 in
@@ -57,7 +57,7 @@ in
   services.smartd = {
     enable = true;
     autodetect = false;
-    # Use the Resend callback instead of the module's wall notification callback.
+    # Mail through Cloudflare Email Sending instead of the module's wall callback.
     notifications.wall.enable = false;
     notifications.mail.enable = false;
     # Avoid toggling vendor-specific offline collection.
@@ -110,7 +110,7 @@ in
   };
 
   services.zfs.zed = {
-    # The callback sends directly through Resend, without a local MTA.
+    # The callback sends directly through Cloudflare Email Sending, without a local MTA.
     enableMail = false;
     settings = {
       ZED_EMAIL_ADDR = [ recipient ];
@@ -158,7 +158,7 @@ in
     sopsFile = ../../secrets/beszel.yaml;
     key = "superuser_password";
   };
-  sops.secrets.nextcloud-resend.restartUnits = [ "beszel-setup.service" ];
+  sops.secrets.cloudflare-email.restartUnits = [ "beszel-setup.service" ];
 
   # PocketBase has no declarative NixOS options for SMTP, users or systems.
   systemd.services.beszel-setup = {
@@ -176,7 +176,7 @@ in
       Type = "oneshot";
       # sops-nix uses try-restart, so successful setup must remain active.
       RemainAfterExit = true;
-      ExecStart = "${pkgs.host-tools}/bin/host-tools beszel-setup ${config.sops.secrets.beszel-superuser.path} ${config.sops.secrets.nextcloud-resend.path}";
+      ExecStart = "${pkgs.host-tools}/bin/host-tools beszel-setup ${config.sops.secrets.beszel-superuser.path} ${config.sops.secrets.cloudflare-email.path}";
     };
   };
 }

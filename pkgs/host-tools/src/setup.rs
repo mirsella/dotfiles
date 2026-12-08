@@ -111,11 +111,11 @@ impl BeszelApi {
     }
 }
 
-pub fn beszel(password: &Path, resend: &Path) -> Result<()> {
+pub fn beszel(password: &Path, smtp_token: &Path) -> Result<()> {
     let password = util::read(password)?.trim().to_owned();
-    let resend = util::read(resend)?.trim().to_owned();
+    let smtp_token = util::read(smtp_token)?.trim().to_owned();
     ensure!(
-        !password.is_empty() && !resend.is_empty(),
+        !password.is_empty() && !smtp_token.is_empty(),
         "empty Beszel credential"
     );
     let mut api = BeszelApi {
@@ -162,7 +162,7 @@ pub fn beszel(password: &Path, resend: &Path) -> Result<()> {
         Method::PATCH,
         "/api/settings",
         json!({
-            "smtp":{"enabled":true,"host":"smtp.resend.com","port":465,"username":"resend","authMethod":"PLAIN","tls":true,"localName":"","password":resend},
+            "smtp":{"enabled":true,"host":"smtp.mx.cloudflare.net","port":465,"username":"api_token","authMethod":"PLAIN","tls":true,"localName":"","password":smtp_token},
             "meta":{"senderName":"Beszel","senderAddress":"noreply@voxride.com"}
         }),
     )?;

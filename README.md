@@ -1205,11 +1205,12 @@ SMART checks all six physical disks, runs daily short self-tests at noon and
 weekly long tests on Sunday: SSDs and `tank3` at 13:00, `tank1` at 14:00,
 `tank2` at 15:00 and `tank4` at 16:00.
 Temperature emails start at 55 C for HDDs and 80 C for SSDs.
-SMART sends warnings through Resend to
+SMART sends warnings through Cloudflare Email Sending to
 `mirsella@protonmail.com`. USB disks can reconnect
 without stopping monitoring of the other disks. ZED emails device faults,
-I/O errors, checksum errors and scrub failures using the same Resend key as
-Nextcloud. The kernel-journal watcher also sends USB connection errors to Telegram.
+I/O errors, checksum errors and scrub failures using the same Cloudflare
+Email Sending token as Nextcloud, Ente and Beszel. The kernel-journal watcher
+also sends USB connection errors to Telegram.
 All three pools receive a monthly scrub; Sanoid retains daily and weekly snapshots.
 These snapshots and database dumps are on-machine backups, not off-machine copies.
 
@@ -1246,9 +1247,9 @@ These archives contain private keys. Restore them as root with their original pe
 `db-backup.service` publishes Nextcloud and Immich dumps and the Nextcloud
 configuration under `/srv/backup/recovery/db/latest` at 23:00.
 `ente-db-backup.service` saves the Ente dump and Museum configuration under
-`/srv/backup/recovery/ente/latest` at 23:05. It emails failures through Resend
-without blocking the other database backups. Each job atomically publishes
-`latest` and retains 7 complete bundles. Ente's objects are in `fast/data`;
+`/srv/backup/recovery/ente/latest` at 23:05. It emails failures through Cloudflare
+Email Sending without blocking the other database backups. Each job atomically
+publishes `latest` and retains 7 complete bundles. Ente's objects are in `fast/data`;
 the database dump and the later restic snapshot are not a single recovery point.
 
 Ente's PostgreSQL container reads `db_password` from SOPS when initializing a

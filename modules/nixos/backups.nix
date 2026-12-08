@@ -105,7 +105,7 @@ in
         Type = "oneshot";
         StandardInput = "text";
         StandardInputText = "The Ente database backup failed on Predator. See journalctl -u ente-db-backup.service.";
-        ExecStart = ''${pkgs.host-tools}/bin/host-tools storage-mail ${config.sops.secrets.nextcloud-resend.path} mirsella@protonmail.com "Predator: Ente database backup failed"'';
+        ExecStart = ''${pkgs.host-tools}/bin/host-tools storage-mail ${config.sops.secrets.cloudflare-email.path} mirsella@protonmail.com "Predator: Ente database backup failed"'';
       };
     };
   };

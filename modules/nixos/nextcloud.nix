@@ -2,9 +2,11 @@
 {
   imports = [ ./nextcloud-preferences.nix ];
 
-  sops.secrets.nextcloud-resend = {
-    sopsFile = ../../secrets/nextcloud.yaml;
-    key = "resend_api_key";
+  # Cloudflare Email Sending token on the Voxride account, shared by every
+  # Predator mail sender. Nextcloud owns it because PHP reads it directly.
+  sops.secrets.cloudflare-email = {
+    sopsFile = ../../secrets/email.yaml;
+    key = "cloudflare_email_token";
     owner = "nextcloud";
     restartUnits = [
       "nextcloud-setup.service"
@@ -46,11 +48,11 @@
       overwritewebroot = "/nextcloud";
       "overwrite.cli.url" = "https://mirsella.mooo.com/nextcloud";
       mail_smtpmode = "smtp";
-      mail_smtphost = "smtp.resend.com";
+      mail_smtphost = "smtp.mx.cloudflare.net";
       mail_smtpport = 465;
       mail_smtpsecure = "ssl";
       mail_smtpauth = true;
-      mail_smtpname = "resend";
+      mail_smtpname = "api_token";
       mail_from_address = "noreply";
       mail_domain = "voxride.com";
       enabledPreviewProviders = [
@@ -81,7 +83,7 @@
         license = "agpl3Plus";
       };
     };
-    secrets.mail_smtppassword = config.sops.secrets.nextcloud-resend.path;
+    secrets.mail_smtppassword = config.sops.secrets.cloudflare-email.path;
   };
 
   systemd.services.nextcloud-setup = {

@@ -508,32 +508,61 @@ pub fn hardware_alerts() -> Result<()> {
     result
 }
 
-pub fn mail(key_file: &Path, recipient: &str, subject: &str, text: &str) -> Result<()> {
-    let key = util::read(key_file)?.trim().to_owned();
-    ensure!(!key.is_empty(), "empty Resend key");
+/// Voxride Cloudflare account; voxride.com is onboarded for Email Sending.
+const CLOUDFLARE_ACCOUNT: &str = "134e4467cff63f3f476f4ff88290b396";
+
+pub fn mail(token_file: &Path, recipient: &str, subject: &str, text: &str) -> Result<()> {
+    let token = util::read(token_file)?.trim().to_owned();
+    ensure!(!token.is_empty(), "empty Cloudflare Email Sending token");
     let result = (|| -> Result<()> {
-        let mut response = util::agent(30).post("https://api.resend.com/emails")
-            .header("Authorization", format!("Bearer {key}"))
-            .send_json(json!({"from":"Predator storage <noreply@voxride.com>","to":[recipient],"subject":subject,"text":text}))?;
+        let mut response = util::agent(30)
+            .post(format!(
+                "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT}/email/sending/send"
+            ))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(json!({"from":{"name":"Predator storage","address":"noreply@voxride.com"},"to":[recipient],"subject":subject,"text":text}))?;
+        let status = response.status();
+        let data: Value = response.body_mut().read_json().unwrap_or(Value::Null);
         ensure!(
-            response.status().is_success(),
-            "Resend HTTP {}",
-            response.status()
+            status.is_success() && data["success"] == true,
+            "Cloudflare Email Sending HTTP {status}: {}",
+            data["errors"]
         );
-        let data: Value = response.body_mut().read_json()?;
-        ensure!(
-            data["id"].is_string(),
-            "Resend did not acknowledge delivery"
-        );
-        println!("Storage notification accepted by Resend");
+        accepted(recipient, &data["result"])?;
+        println!("Storage notification accepted by Cloudflare Email Sending");
         Ok(())
     })();
-    result.map_err(|e| anyhow!("{}", format!("{e:#}").replace(&key, "[redacted]")))
+    result.map_err(|e| anyhow!("{}", format!("{e:#}").replace(&token, "[redacted]")))
+}
+
+/// Success only counts when Cloudflare delivered or queued this recipient.
+fn accepted(recipient: &str, result: &Value) -> Result<()> {
+    let listed = |field: &str| {
+        result[field]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|address| address == recipient))
+    };
+    ensure!(
+        result["message_id"].is_string() && (listed("delivered") || listed("queued")),
+        "Cloudflare Email Sending did not accept {recipient}: {result}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_requires_cloudflare_to_deliver_or_queue_the_recipient() {
+        let to = "me@example.com";
+        let result = |field: &str| json!({"message_id":"<id@voxride.com>", field:[to]});
+        assert!(accepted(to, &result("delivered")).is_ok());
+        assert!(accepted(to, &result("queued")).is_ok());
+        assert!(accepted(to, &result("permanent_bounces")).is_err());
+        assert!(accepted(to, &result("suppressed_recipients")).is_err());
+        assert!(accepted(to, &json!({"delivered":[to]})).is_err());
+    }
 
     #[test]
     fn classifies_kernel_hardware_warnings() {
