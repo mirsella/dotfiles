@@ -12,13 +12,25 @@ def waitforjob [job_number: int = 1] {
 
 def notif [...args] {
   let message = if ($args | is-empty) { "empty" } else { $args | str join " " }
-  
+
+  # Desktop sessions get these from environment.d; SSH logins do not, so fall
+  # back to the same Home Manager secret. Hosts without it, such as predator,
+  # have no Telegram setup by design.
+  let file = ($env.HOME | path join .config telegram.env)
+  let creds = if ($env.TgId? | is-not-empty) { $env } else if ($file | path exists) {
+    open --raw $file | lines | parse --regex '^(?<key>Tg\w+)=(?<value>.*)$' | transpose --header-row --as-record
+  } else { return }
+  if ($creds.TgId? | is-empty) or ($creds.TgToken? | is-empty) {
+    print --stderr $"notif: TgId or TgToken is missing from the environment and ($file); not sending"
+    return
+  }
+
   let data = {
-    chat_id: $env.TgId
+    chat_id: $creds.TgId
     text: $message
   } | to json
-  
-  http post $"https://api.telegram.org/bot($env.TgToken)/sendMessage" --content-type "application/json" $data -m 2sec
+
+  http post $"https://api.telegram.org/bot($creds.TgToken)/sendMessage" --content-type "application/json" $data -m 2sec
   | get ok result.text 
   | to json -r
 }
