@@ -39,7 +39,13 @@
   };
 
   systemd.user.services.ryzenadj-laptop = lib.mkIf (!isNixOS) {
-    Unit.Description = "Maintain RyzenAdj limits and recover stuck performance throttling";
+    Unit = {
+      Description = "Maintain RyzenAdj limits and recover stuck performance throttling";
+      # After a kernel upgrade, ryzen_smu exists only for the new kernel until
+      # reboot; give up instead of retrying modprobe every 5 s indefinitely.
+      StartLimitIntervalSec = 120;
+      StartLimitBurst = 5;
+    };
     Service = {
       Type = "simple";
       ExecStartPre = "/usr/bin/sudo -n /usr/bin/modprobe ryzen_smu";
