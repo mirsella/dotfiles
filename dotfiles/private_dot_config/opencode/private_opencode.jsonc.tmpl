@@ -39,10 +39,9 @@
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
 {{- $workstation := or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") -}}
-{{- $allowedProviders := list "claude-agent" "openai" "opencode" -}}
+{{- $allowedProviders := list "claude-agent" "openai" "opencode" "anthropic" -}}
 {{- if $workstation -}}
   {{- $allowedProviders = append $allowedProviders "llama.cpp" -}}
-  {{- $allowedProviders = append $allowedProviders "anthropic" -}}
 {{- end -}}
 {
   "$schema": "https://opencode.ai/v2/config.json",
@@ -118,6 +117,7 @@
         }
       }
     },
+    {{- end }}
     // The monthly Claude Platform promotional credit, used for T3's text
     // generation. The grant rejects Claude Code traffic. Claude Code reads
     // ANTHROPIC_API_KEY, so a separate variable keeps it on the subscription.
@@ -126,7 +126,6 @@
         "apiKey": "{env:ANTHROPIC_GRANT_API_KEY}"
       }
     },
-    {{- end }}
     "openai": {
       "settings": {
         "chunkTimeout": 180000,
