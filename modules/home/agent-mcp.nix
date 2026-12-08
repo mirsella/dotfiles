@@ -67,6 +67,10 @@ let
           (lib.getExe pkgs.notion-mcp-server)
         ]
         else if google then bridge ++ [
+          # Older clients that declare elicitation still get Workspace's
+          # approval flow, which only exists in MCP 2026-07-28, instead of
+          # results with data omitted.
+          "--protocol" "auto"
           "--authorization-server" "https://accounts.google.com"
           "--disable-resource-parameter"
           "--static-oauth-client-info" "@${credentialDir}/${server.credential}"
@@ -83,6 +87,9 @@ let
           seed_revision=$(${lib.getExe' pkgs.coreutils "sha256sum"} < "$MCP_REMOTE_REFRESH_SEED")
           # A replaced seed must not reuse tokens cached under a previous grant.
           MCP_REMOTE_CONFIG_DIR="$MCP_REMOTE_CONFIG_DIR/''${seed_revision%% *}"
+          # Workspace policy asks before agents read external data. Clients
+          # often cannot show that question, so remember approval per tool.
+          export MCP_REMOTE_APPROVAL_CHOICE=ALLOW_TOOL_ALWAYS
         ''}
         ${lib.optionalString (name == "slack") ''
           ${lib.getExe' pkgs.coreutils "mkdir"} -p ${lib.escapeShellArgs [ "${config.xdg.cacheHome}/agent-mcp/slack" slackUploadDir ]}

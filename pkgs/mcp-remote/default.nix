@@ -27,13 +27,19 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   postPatch = ''
     cp ${./compact-guidance.ts} src/lib/compact-guidance.ts
     cp ${./compact-guidance.test.ts} src/lib/compact-guidance.test.ts
+    cp ${./approval-choice.ts} src/lib/approval-choice.ts
+    cp ${./approval-choice.test.ts} src/lib/approval-choice.test.ts
     substituteInPlace src/proxy.ts \
       --replace-fail "import { EventEmitter } from 'events'" \
         "import { EventEmitter } from 'events'
-    import { compactGuidance } from './lib/compact-guidance'" \
+    import { compactGuidance } from './lib/compact-guidance'
+    import { approvalChoice } from './lib/approval-choice'" \
       --replace-fail '    await localTransport.start()' \
         '    if (process.env.MCP_REMOTE_COMPACT_GUIDANCE) {
           compactGuidance(localTransport, process.env.MCP_REMOTE_COMPACT_GUIDANCE)
+        }
+        if (process.env.MCP_REMOTE_APPROVAL_CHOICE) {
+          approvalChoice(localTransport, process.env.MCP_REMOTE_APPROVAL_CHOICE)
         }
         await localTransport.start()'
 
@@ -68,7 +74,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    pnpm exec vitest run src/lib/compact-guidance.test.ts
+    pnpm exec vitest run src/lib/compact-guidance.test.ts src/lib/approval-choice.test.ts
     runHook postCheck
   '';
   installPhase = ''

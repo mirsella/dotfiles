@@ -1024,6 +1024,13 @@ MCP protocol `2026-07-28`.
 Gmail, Calendar, Docs, Drive, Sheets and Notion have separate `-personal` and
 `-voxride` servers. Chat, People, Slides and Tasks are configured but disabled
 for both Google accounts.
+Workspace asks before an agent reads external data. The Google bridges answer
+that question with `ALLOW_TOOL_ALWAYS`, so Google remembers the approval for
+each tool. Without this, OpenCode waits forever on a prompt that it never shows.
+The bridges use `--protocol auto` so that clients on older MCP versions that
+declare elicitation get the same approval flow. Older clients without
+elicitation still get results with content omitted under
+`DATA_PROTECTION_POLICY`.
 Both PostHog connections use CLI mode: `exec` discovers and runs commands on
 demand. `posthog` uses the Le Média Positif key; `posthog-voxride` uses a
 separate OAuth grant per host, scoped to Mighty Minions. The bridge keeps its
