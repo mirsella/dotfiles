@@ -2630,6 +2630,83 @@ mod tests {
     }
 
     #[test]
+    fn multi_repo_workspace_saves_and_unregisters_each_nested_worktree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = fs::canonicalize(temp.path())?;
+        let (a, b) = (base.join("a"), base.join("b"));
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        let (_, repo_a) = repository(&a)?;
+        let (_, repo_b) = repository(&b)?;
+        // Like .t3/worktrees/<project>/<id>: no Git on top, one linked
+        // worktree per repository inside.
+        let root = base.join("worktrees");
+        let idle = root.join("dev/idle");
+        let busy = root.join("dev/busy");
+        add_worktree(&repo_a, &idle.join("a"), Some("feat-a"))?;
+        run_git(
+            &idle.join("a"),
+            &["commit", "--quiet", "--allow-empty", "-m", "unpushed"],
+        )?;
+        add_worktree(&repo_b, &idle.join("b"), None)?;
+        fs::write(idle.join("b/wip.txt"), "wip")?;
+        add_worktree(&repo_a, &busy.join("a"), None)?;
+        add_worktree(&repo_b, &busy.join("b"), Some("busy-b"))?;
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(10 * 86_400);
+        for path in [&root, &repo_a.join(".git"), &repo_b.join(".git")] {
+            age(path, old)?;
+        }
+        // A commit in one nested worktree keeps its idle sibling too.
+        run_git(
+            &busy.join("b"),
+            &["commit", "--quiet", "--allow-empty", "-m", "recent"],
+        )?;
+        age(&busy, old)?;
+        let cutoff = now - Duration::from_secs(2 * 86_400);
+        let candidates = folder_candidates(Kind::T3Worktree, &root, 2)?;
+        assert_eq!(candidates.len(), 2);
+        let mut blocked = Vec::new();
+        run(
+            candidates,
+            cutoff,
+            &|candidate, cutoff| {
+                check_worktree(&candidate.path, candidate.device, cutoff, || Ok(()), None)
+            },
+            false,
+            &mut blocked,
+        )?;
+        assert!(blocked.is_empty(), "{blocked:#?}");
+        assert!(!idle.exists() && busy.exists());
+        let wip = |repo: &Path| {
+            git(
+                repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    "refs/heads/sweep/wip/",
+                ],
+            )
+        };
+        for (repo, name) in [(&repo_a, "a"), (&repo_b, "b")] {
+            // Each idle registration went with the folder; the busy ones stayed.
+            let listed = git(repo, &["worktree", "list", "--porcelain"])?;
+            assert!(
+                !listed.contains(idle.to_str().unwrap())
+                    && listed.contains(busy.join(name).to_str().unwrap()),
+                "{listed}"
+            );
+        }
+        // A branch already holds the unpushed commit, so nothing more is saved;
+        // the uncommitted file became a WIP branch.
+        assert_eq!(wip(&repo_a)?, "");
+        let saved = wip(&repo_b)?;
+        assert_eq!(git(&repo_b, &["show", &format!("{saved}:wip.txt")])?, "wip");
+        let _ = fs::remove_dir_all(BUNDLES.with(|dir| dir.clone()));
+        Ok(())
+    }
+
+    #[test]
     fn git_status_refreshing_the_index_is_not_activity() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
