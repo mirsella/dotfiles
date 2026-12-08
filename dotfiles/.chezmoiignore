@@ -53,8 +53,6 @@ update-system-backup.sh
 .config/opencode/plugins/**
 .config/opencode/chunks/
 .config/opencode/chunks/**
-.config/opencode/credit-routing/
-.config/opencode/credit-routing/**
 .config/opencode/compact-skill-catalog.path
 .config/opencode/mcp-on-demand.path
 .local/bin/opencode-idle-watchdog
@@ -67,7 +65,6 @@ update-system-backup.sh
 # SOPS owns the shared snapshot; CodexBar owns its writable credential config.
 # Never capture these plaintext files with chezmoi.
 .local/bin/codexbar
-.config/codexbar/opencode.env
 .config/codexbar/shared-config.json
 .config/codexbar/config.json
 .config/codexbar/config.json.lock
@@ -144,8 +141,6 @@ update-system-backup.sh
 .local/state/hex-settings/**
 {{- if not (or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop")) }}
 .config/hex/portable-settings.json
-.config/claude-credit-router/
-.config/claude-credit-router/**
 {{- end }}
 
 # Never manage dependency trees.

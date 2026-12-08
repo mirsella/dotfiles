@@ -284,11 +284,8 @@ in
                 cliPath = "~/.local/bin/codexbar";
                 configMigrated = true;
                 configSourcesMigrated = true;
-                enabledProviders = "codex,opencodego,claude";
-                providerSources = "opencodego=api";
+                enabledProviders = "codex,claude";
                 showApiCredits = true;
-                openaiCreditProjectId = "proj_V8UqSU2ezu1cpyNYnAEZBxDJ";
-                openaiCreditBudget = 100;
                 hideCritters = true;
                 panelDisplayMode = "logos";
                 panelPercentSource = "weekly";

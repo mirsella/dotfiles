@@ -29,12 +29,7 @@
     "diffLayout": "stacked",
     "effortDisplay": "label",
     "environmentIdentificationMode": "artwork",
-    "favorites": [
-      {
-        "model": "opencode-go/step-5-preview-free",
-        "provider": "opencode"
-      }
-    ],
+    "favorites": [],
     "followUpBehavior": "queue",
     "fontFamilyCode": "",
     "fontFamilyComposer": "",
@@ -95,8 +90,8 @@
     "speechTranslateToEnglish": false,
     "threadDetailsItems": {
       "context": true,
-      "openIn": false,
       "machineLoad": true,
+      "openIn": false,
       "tasks": true
     },
     "threadDetailsUsageEnabled": false,
@@ -411,8 +406,7 @@
           "opencode/claude-haiku-5-5",
           "opencode/claude-opus-5-5",
           "opencode/claude-sonnet-5",
-          "opencode/claude-sonnet-5-5",
-          "opencode-go/claude-haiku-5-5"
+          "opencode/claude-sonnet-5-5"
         ],
         "modelOrder": []
       }
@@ -467,7 +461,7 @@
     },
     "textGenerationModelSelection": {
       "instanceId": "opencode",
-      "model": "opencode/hy4-flash-free"
+      "model": "anthropic/claude-haiku-5-5"
     },
     "usageModelAliases": {
       "deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
@@ -513,6 +507,11 @@
     }
   },
   "keybindings": [
+    {
+      "command": "thread.steerQueuedMessage",
+      "key": "ctrl+enter",
+      "when": "!terminalFocus && (!editableFocus || composerFocus) && (isMac || !composerFocus || composerEmpty)"
+    },
     {
       "command": "composer.sendAndNextThread",
       "key": "mod+enter",

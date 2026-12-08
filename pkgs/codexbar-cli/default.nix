@@ -10,11 +10,14 @@
 }:
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "codexbar-cli";
-  version = "0.82.0";
+  # 0.85.0 segfaults in ProviderPluginHTTPResponse.fetch for the claudeplatform
+  # and openai providers, which blanks the widget's Claude API credit row.
+  # Keep 0.84.0 until a later release passes `usage --provider claudeplatform`.
+  version = "0.84.0";
 
   src = fetchurl {
     url = "https://github.com/steipete/CodexBar/releases/download/v${finalAttrs.version}/CodexBarCLI-v${finalAttrs.version}-linux-x86_64.tar.gz";
-    hash = "sha256-3hsIPg3c4rkusuLUUCbz+I2InZdIdugf3p332D4ZNj4=";
+    hash = "sha256-cksL6w0nac/G/BVY8ngrW4EutzoUBYK5cW+vZirbrqA=";
   };
   sourceRoot = ".";
   nativeBuildInputs = [ autoPatchelfHook makeWrapper ];

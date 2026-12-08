@@ -284,16 +284,14 @@ assert lib.assertMsg (lib.all
 ) "Desktop homes must share Git signing keys and install secrets only through Home Manager";
 assert lib.assertMsg (
   lib.all (home:
-    home.sops.secrets.codexbar_opencode_env.path == "${home.home.homeDirectory}/.config/codexbar/opencode.env"
-    && home.sops.secrets.codexbar_opencode_env.mode == "0600"
-    && home.sops.secrets.codexbar_config.path == "${home.home.homeDirectory}/.config/codexbar/shared-config.json"
+    home.sops.secrets.codexbar_config.path == "${home.home.homeDirectory}/.config/codexbar/shared-config.json"
     && home.sops.secrets.codexbar_config.mode == "0600"
     && home.sops.secrets.codexbar_config.key == "config_json"
     && home.home.file.".local/bin/codexbar".force
+    && home.home.file.".local/bin/codexbar".source == lib.getExe flake.packages.x86_64-linux.codexbar-cli
   ) workstationHomes
-  && !(server.home-manager.users.mirsella.sops.secrets ? codexbar_opencode_env)
   && !(server.home-manager.users.mirsella.sops.secrets ? codexbar_config)
-) "CodexBar must keep its private environment, shared snapshot and launcher on workstations only";
+) "CodexBar must keep its shared snapshot and launcher on workstations only";
 assert lib.assertMsg
   (lib.all (
     home:

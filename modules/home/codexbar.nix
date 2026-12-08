@@ -5,19 +5,10 @@
   pkgs,
   ...
 }:
-let
-  executable = if isNixOS then lib.getExe pkgs.codexbar-cli else "/usr/bin/codexbar";
-  launcher = pkgs.writeShellScript "codexbar" ''
-    set -eu
-    . ${lib.escapeShellArg config.sops.secrets.codexbar_opencode_env.path}
-    : "''${OPENCODE_API_KEY:?CodexBar OpenCode Go key is missing}"
-    export OPENCODE_API_KEY
-    exec ${lib.escapeShellArg executable} "$@"
-  '';
-in
 {
-  # Pacman owns the CLI on Arch. The widget comes from Nix on every host so
-  # the local pace patch applies until upstream ships it.
+  # Arch may also have pacman's codexbar-cli on PATH; the widget ignores it and
+  # calls ~/.local/bin/codexbar. The widget comes from Nix on every host so the
+  # local patches apply until upstream ships them.
   home.packages = [ pkgs.codexbar-plasmoid ] ++ lib.optionals isNixOS [ pkgs.codexbar-cli ];
 
   # Plasma can search /usr/share before the Nix profile, selecting an unpatched
@@ -25,16 +16,11 @@ in
   xdg.dataFile."plasma/plasmoids/com.github.psimaker.codexbar".source =
     "${pkgs.codexbar-plasmoid}/share/plasma/plasmoids/com.github.psimaker.codexbar";
 
+  # The widget calls this path, so every host gets the pinned Nix CLI even when
+  # pacman installs a newer /usr/bin/codexbar on Arch.
   home.file.".local/bin/codexbar" = {
-    source = launcher;
+    source = lib.getExe pkgs.codexbar-cli;
     force = true;
-  };
-
-  sops.secrets.codexbar_opencode_env = {
-    sopsFile = ../../secrets/codexbar.yaml;
-    key = "opencode_env";
-    path = "${config.xdg.configHome}/codexbar/opencode.env";
-    mode = "0600";
   };
 
   # CodexBar atomically replaces its writable config. Keep the SOPS snapshot

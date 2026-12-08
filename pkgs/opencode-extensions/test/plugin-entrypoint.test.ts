@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 for (const name of [
-  "claude-promotional-credits",
   "compact-skill-catalog",
   "git-no-ext-diff",
   "mcp-on-demand",

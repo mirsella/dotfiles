@@ -15,7 +15,7 @@ let
     XDG_RUNTIME_DIR = ownerRuntime;
     DBUS_SESSION_BUS_ADDRESS = "unix:path=${ownerRuntime}/bus";
   };
-  blockedInferenceEnvironment = [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_API_KEY" "ANTHROPIC_TOKEN" "CLAUDE_CODE_OAUTH_TOKEN" ];
+  blockedInferenceEnvironment = [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_API_KEY" "ANTHROPIC_GRANT_API_KEY" "ANTHROPIC_TOKEN" "CLAUDE_CODE_OAUTH_TOKEN" ];
   state = "/var/lib/hermes";
   webappPort = 9120;
   publicHost = "hermes.mirsella.mooo.com";
@@ -119,6 +119,20 @@ let
   } ''
     cp -r "$src/camofox" "$out"
   '';
+  # Nous's provider drives the unmodified Claude Code CLI with the owner's own
+  # `claude auth login`; Hermes never sees the subscription credentials.
+  claudeSubscriptionPlugin = pkgs.runCommand "claude-subscription-directsdk" {
+    src = pkgs.fetchFromGitHub {
+      owner = "NousResearch";
+      repo = "hermes-official-plugins";
+      rev = "6620f7ca295d86cc622e9dc4d5817fd5a695297f";
+      hash = "sha256-YxZ5+TSOeLy4JCdPPpwNwBQBLB2+WevKd8fXcjsXc7E=";
+    };
+  } ''
+    cp -r "$src/claude-subscription-directsdk" "$out"
+  '';
+  claudeProvider = "claude-subscription-directsdk-experimental";
+  claudeCommand = lib.getExe pkgs.claude-code;
   nextPromptPlugin = pkgs.runCommand "next-prompt" {
     nativeBuildInputs = [ pkgs.jq ];
     src = pkgs.fetchFromGitHub {
@@ -283,6 +297,7 @@ let
     makeWrapper ${package}/bin/hermes "$out/bin/hermes" \
       --set HERMES_HOME ${state}/.hermes --set HERMES_MANAGED false \
       --set HERMES_RUNTIME_DIR ${pkgs.emptyDirectory} \
+      --set CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND ${claudeCommand} \
       ${lib.concatMapStringsSep " \\\n      " (name: "--unset ${name}") blockedInferenceEnvironment}
   '';
   hermesMaintenanceIdle = pkgs.writeTextFile {
@@ -451,7 +466,7 @@ in {
         mkdir -p "$out"
         cp ${./browser-policy/plugin.yaml} "$out/plugin.yaml"
         cp ${./browser-policy/__init__.py} "$out/__init__.py"
-      '') nextPromptPlugin ];
+      '') nextPromptPlugin claudeSubscriptionPlugin ];
       extraPackages = [ tools ];
       environment = {
         HERMES_MANAGED = "false";
@@ -462,6 +477,7 @@ in {
         # Keep the exception below the state root, away from auth and history.
         HERMES_MEDIA_ALLOW_DIRS = "${state}/workspace";
         HERMES_CODEX_BASE_URL = "http://127.0.0.1:17321/sleev/hermes/codex";
+        CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND = claudeCommand;
         CAMOFOX_URL = "http://127.0.0.1:9378";
         CAMOFOX_USER_ID = "home-browser";
         CAMOFOX_SESSION_KEY = "home-browser";
@@ -514,7 +530,10 @@ in {
         agent.reasoning_overrides.${codexModel.model} = reasoningEffort;
         # Kyllene manages the pinned Herald Push install; keep it enabled across switches.
         plugins.enabled = [ "browser-policy" "camofox" "next-prompt" "herald-push" ];
-        model = (removeAttrs codexModel [ "model" ]) // { default = codexModel.model; };
+        # Opus 5.5 on the Claude subscription; auxiliary tasks stay on Codex.
+        model = { provider = claudeProvider; default = "opus"; base_url = ""; api_key = ""; };
+        # Never spill into paid extra usage once the plan limit is reached.
+        plugins.entries.${claudeProvider}.settings.extra_usage = "stop";
         auxiliary = aux // {
           openrouter_model = "";
           next_prompt = codexModel // { reasoning_effort = "low"; };
@@ -679,7 +698,7 @@ in {
     systemd.services.caddy.wants = [ "network-online.target" ];
     systemd.services.caddy.requires = lib.optional cfg.messaging "hermes-network-isolation.service";
     systemd.services.caddy.after = lib.optional cfg.messaging "hermes-network-isolation.service";
-    environment.systemPackages = [ pkgs.host-tools pkgs.sops pkgs.ssh-to-age pkgs.sleev ownerCli ]
+    environment.systemPackages = [ pkgs.host-tools pkgs.sops pkgs.ssh-to-age pkgs.sleev pkgs.claude-code ownerCli ]
       ++ lib.optional cfg.messaging hermesMaintenanceIdle;
     services.caddy.virtualHosts.${publicHost}.extraConfig = ''
       @retiredDashboard path /dashboard /dashboard/*

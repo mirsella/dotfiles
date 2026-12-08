@@ -386,8 +386,10 @@ assert lib.assertMsg (
    && server.services.hermes-agent.settings.web == { backend = "firecrawl"; keyless_fallback = false; }
    && server.services.hermes-agent.settings.agent.disabled_toolsets == [ "browser-unsupported" ]
     && server.services.hermes-agent.settings.plugins.enabled == [ "browser-policy" "camofox" "next-prompt" "herald-push" ]
-   && server.services.hermes-agent.settings.model.provider == "openai-codex"
-    && server.services.hermes-agent.settings.model.default == "gpt-6.2-sol"
+   && server.services.hermes-agent.settings.model.provider == "claude-subscription-directsdk-experimental"
+    && server.services.hermes-agent.settings.model.default == "opus"
+    && server.services.hermes-agent.settings.plugins.entries.claude-subscription-directsdk-experimental.settings.extra_usage == "stop"
+    && server.services.hermes-agent.environment.CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND == lib.getExe flake.nixosConfigurations.predator.pkgs.claude-code
     && server.services.hermes-agent.settings.agent.reasoning_effort == "high"
     && server.services.hermes-agent.settings.agent.reasoning_overrides."gpt-6.2-sol" == "high"
    && server.services.hermes-agent.settings.fallback_providers == []
@@ -415,9 +417,9 @@ assert lib.assertMsg (
    && !(server.services.hermes-agent.environment ? OPENAI_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENCODE_GO_BASE_URL)
    && lib.all (name: lib.elem name server.systemd.services.hermes-agent.serviceConfig.UnsetEnvironment)
-     [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" ]
+     [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_GRANT_API_KEY" ]
   && server.services.hermes-agent.environment.TELEGRAM_ALLOW_ALL_USERS == "false"
-  && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" "next-prompt" ]
+  && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" "next-prompt" "claude-subscription-directsdk" ]
   && lib.hasInfix ''"$bundled/camofox"'' server.services.hermes-agent.package.postInstall
   && server.services.hermes-agent.package.hermesVenv.drvPath
     != flake.inputs.hermes-agent.packages.x86_64-linux.messaging.hermesVenv.drvPath

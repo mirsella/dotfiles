@@ -143,7 +143,8 @@ Restart the timer after the deployment if it was active before.
 
 For the current Arch installations, use `homeConfigurations.main` or
 `homeConfigurations.laptop` with standalone Home Manager. Pacman/AUR still own
-their application binaries, except Hex and the writable agent installs below. NixOS
+their application binaries, except Hex, the CLI behind the `~/.local/bin/codexbar`
+launcher (pinned in `pkgs/codexbar-cli`) and the writable agent installs below. NixOS
 supplies other binaries from Nix packages.
 Chezmoi continues to own editable application dotfiles; NixOS installation and
 fan configuration do not run chezmoi hooks.
@@ -177,30 +178,27 @@ fresh when Plasma restarts.
 
 ### CodexBar
 
-Main and laptop share the OpenCode Go key in `secrets/codexbar.yaml`, encrypted
-with SOPS for the existing age recipients. Home Manager decrypts it into
-`~/.config/codexbar/opencode.env` with mode `0600`. The managed
-`~/.local/bin/codexbar` launcher loads that file only for CodexBar. Chezmoi owns
-the provider settings in `~/.config/codexbar/config.json`; keep API keys out of
-that JSON file.
+The widget shows the Codex and Claude subscriptions and the Claude Platform
+promotional credit. `secrets/codexbar.yaml` holds the shared CodexBar config
+snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
+of `~/.config/codexbar/config.json`.
 
 NixOS installs the pinned CLI and Plasma widget through the workstation profile.
-Home Manager installs the widget on Arch too, carrying the local all-window pace
-patch until upstream releases it. On Arch, install the CLI natively before
-activating Home Manager:
+Home Manager installs the patched widget on Arch too, and the widget's
+`~/.local/bin/codexbar` launcher runs the pinned Nix CLI on every host (0.85.0
+crashes on the Claude Platform probe). A pacman `codexbar-cli` is optional. On
+Arch, activate Home Manager:
 
 ```sh
-paru -S --needed codexbar-cli
 home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
 "$home_profile/activate"
 chezmoi apply ~/.config/codexbar/config.json
-codexbar usage --provider opencodego --source api --format json
+codexbar usage --provider claude --format json
 ```
 
 After pulling dotfiles updates on another workstation, repeat the activation
-and chezmoi apply. Home Manager reloads the secret automatically. The key needs
-no browser login there. Refresh the Plasma widget after changing its credentials. Codex still
-uses each machine's own local login.
+and chezmoi apply. Refresh the Plasma widget after changing its credentials.
+Codex and Claude use each machine's own local login.
 
 ### OpenCode, Codex, Claude Code and T3 Code
 
@@ -435,6 +433,18 @@ On Predator, verify with `hermes mcp test t3-laptop` and
 refresh its tools. T3 grants expire after 30 days; repeat the login to renew
 them, or revoke access under **Settings → Sharing & access** on the relevant
 T3 environment. Tokens stay in Hermes's private cache.
+
+Hermes's main model is Opus 5.5 on the Claude subscription, through Nous's
+`claude-subscription-directsdk` provider plugin (pinned in Nix). The plugin
+drives the unmodified Claude Code CLI with the owner's own login, so sign in
+once on Predator:
+
+```sh
+ssh -t predator 'claude auth login'
+```
+
+It stops sending requests once the plan limit is reached instead of drawing
+paid extra usage. Auxiliary tasks stay on the Codex login.
 
 ### Hex voice dictation
 
@@ -888,11 +898,14 @@ uses the native package updater.
 
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins`, native MCP/permission/provider shapes, and Sleev provider
-headers beside `settings.baseURL` for `openai` and `opencode-go`. The `opencode`
+headers beside `settings.baseURL` for `openai`. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
 OpenCode's `claude-agent` provider uses the Claude Code login and its own
 `settings.baseURL` for Sleev. Connect `claude-agent` in OpenCode on each
-machine. Sleev's v2 setup leaves automatic compaction at its default.
+machine. On workstations, the `anthropic` provider spends the monthly Claude
+Platform promotional credit through `ANTHROPIC_GRANT_API_KEY` from
+`secrets/services.yaml`; T3 uses it only as its text generation model. The grant
+rejects Claude Code traffic, so native sessions stay on the subscription. Sleev's v2 setup leaves automatic compaction at its default.
 Terminal plugins use absolute file URLs because native CLI plugin paths resolve
 from the working directory.
 Runtime TUI preference changes write to `cli.json`; save them in its chezmoi

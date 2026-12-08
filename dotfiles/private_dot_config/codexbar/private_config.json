@@ -5,9 +5,8 @@
       "id" : "codex"
     },
     {
-      "enabled" : true,
-      "id" : "opencodego",
-      "source" : "api"
+      "enabled" : false,
+      "id" : "opencodego"
     },
     {
       "enabled" : false,

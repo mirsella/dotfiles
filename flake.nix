@@ -120,15 +120,16 @@
       customPackages = (import ./pkgs pkgs) // inputPackages pkgs;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
-      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "opencode" "codexbar-cli" "codexbar-plasmoid" ];
+      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "opencode" "codexbar-plasmoid" ];
       # These build from this checkout or pin their own sources; nix-update
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
       # Hex tracks the flake input `hex`, which `nix flake update` advances.
       # Slack stays on the reviewed fork commit until upstream supports uploads.
+      # codexbar-cli stays on 0.84.0; see its package for the 0.85.0 crash.
       localPackages = [
         "agent-tools"
-        "claude-credit-router"
+        "codexbar-cli"
         "context7-account-broker"
         "hex"
         "host-tools"
@@ -249,7 +250,6 @@
         predator = ./tests/predator.nix;
       } // {
         codexbar-plasmoid = pkgs.codexbar-plasmoid;
-        claude-credit-router = pkgs.claude-credit-router;
         opencode-extensions = pkgs.opencode-extensions;
         leanrea-decompile = pkgs.runCommandCC "leanrea-decompile-test" {
           nativeBuildInputs = [ pkgs.leanrea pkgs.binutils pkgs.hermes-dec ];
@@ -319,7 +319,7 @@
         name = "fmt";
         runtimeInputs = [ pkgs.rustfmt pkgs.findutils ];
         text = ''
-          find pkgs/host-tools/src pkgs/claude-credit-router/src pkgs/claude-credit-router/tests -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
+          find pkgs/host-tools/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
         '';
       };
       devShells.x86_64-linux.default = pkgs.mkShell {

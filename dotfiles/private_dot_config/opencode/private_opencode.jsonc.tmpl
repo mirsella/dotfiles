@@ -42,12 +42,13 @@
 {{- $allowedProviders := list "claude-agent" "openai" "opencode" -}}
 {{- if $workstation -}}
   {{- $allowedProviders = append $allowedProviders "llama.cpp" -}}
+  {{- $allowedProviders = append $allowedProviders "anthropic" -}}
 {{- end -}}
 {
   "$schema": "https://opencode.ai/v2/config.json",
   "model": "claude-agent/opus",
   "plugins": [
-{{ if $workstation }}    { "package": "{file:~/.config/opencode/credit-routing/claude.path}" },
+{{ if $workstation -}}
 {{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
 {{ end }}    { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
@@ -117,6 +118,14 @@
         }
       }
     },
+    // The monthly Claude Platform promotional credit, used for T3's text
+    // generation. The grant rejects Claude Code traffic. Claude Code reads
+    // ANTHROPIC_API_KEY, so a separate variable keeps it on the subscription.
+    "anthropic": {
+      "settings": {
+        "apiKey": "{env:ANTHROPIC_GRANT_API_KEY}"
+      }
+    },
     {{- end }}
     "openai": {
       "settings": {
@@ -124,31 +133,8 @@
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/codex"
       }
     },
-    // Keep OpenCode's free models direct; Sleev support remains unverified.
-    // Keep opencode free of Sleev headers and baseURL overrides; openai,
-    // opencode-go and claude-agent still route through the gateway.
-    "opencode-go": {
-      "settings": {
-        "baseURL": "http://127.0.0.1:17321/sleev/opencode/opencode-go"
-      },
-      "models": {
-        "deepseek-v4.1-flash": {
-          "settings": {
-            "baseURL": "http://127.0.0.1:17321/sleev/opencode/opencode-go"
-          }
-        },
-        "muse-spark-1.3-contributor": {
-          "settings": {
-            "baseURL": "http://127.0.0.1:17321/sleev/opencode/opencode-go"
-          }
-        },
-        "beam-free": {
-          "settings": {
-            "baseURL": "http://127.0.0.1:17321/sleev/opencode/opencode-go"
-          }
-        }
-      }
-    },
+    // Keep OpenCode's free models direct, without Sleev headers or baseURL
+    // overrides; Sleev support remains unverified.
     "claude-agent": {
       "settings": {
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/anthropic"

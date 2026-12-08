@@ -17,7 +17,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ./pnpm-lock.yaml
       ./pnpm-workspace.yaml
       ./build.mjs
-      ./lib
       ./plugins
       ./test
     ];
@@ -57,7 +56,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       mkdir "$out/share/opencode/$2"
       echo "export { default } from '../runtime/$1.js';" > "$out/share/opencode/$2/server.js"
     }
-    installPlugin claude-promotional-credits credit-routing-claude
     installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin inkling-compaction inkling-compaction
     installPlugin mcp-on-demand mcp-on-demand

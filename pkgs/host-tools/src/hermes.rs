@@ -333,18 +333,14 @@ fn publish_fresh_credentials(login: (&Path, &[u8]), secrets: (&Path, &[u8])) -> 
     Ok(())
 }
 
-fn go_gateway_environment(text: &str) -> Result<BTreeMap<String, String>> {
+fn gateway_environment(text: &str) -> Result<BTreeMap<String, String>> {
     let mut gateway = parse_environment(text)?;
-    ensure!(
-        gateway
-            .get("OPENCODE_GO_API_KEY")
-            .is_some_and(|key| !key.is_empty()),
-        "OpenCode Go API key is absent"
-    );
-    // Hermes spends only the Go subscription. Reuse must not reintroduce
-    // inference credentials from the earlier multi-provider configuration.
+    // Hermes runs on the ChatGPT Codex login. Reuse must not keep API
+    // inference credentials from earlier provider configurations.
     for key in [
+        "OPENCODE_GO_API_KEY",
         "OPENCODE_ZEN_API_KEY",
+        "OPENCODE_API_KEY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
     ] {
@@ -396,11 +392,6 @@ pub fn provision(root: &Path, converter: &Path, reuse: bool) -> Result<()> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .context("HOME is absent")?;
-        let auth: Value =
-            serde_json::from_slice(&fs::read(home.join(".local/share/opencode/auth.json"))?)?;
-        let model_key = auth["opencode-go"]["key"]
-            .as_str()
-            .context("OpenCode Go API key is absent")?;
         let access = random()?;
         let admin = random()?;
         let cookies = random()?;
@@ -423,13 +414,13 @@ pub fn provision(root: &Path, converter: &Path, reuse: bool) -> Result<()> {
             )?,
         ));
         json!({
-            "hermes_gateway_env":environment([("OPENCODE_GO_API_KEY",model_key),("CAMOFOX_API_KEY",&gate),("HERMES_BROWSER_KEY",&gate),("TELEGRAM_ALLOW_ALL_USERS","false"),("GATEWAY_ALLOW_ALL_USERS","false")])?,
+            "hermes_gateway_env":environment([("CAMOFOX_API_KEY",gate.as_str()),("HERMES_BROWSER_KEY",&gate),("TELEGRAM_ALLOW_ALL_USERS","false"),("GATEWAY_ALLOW_ALL_USERS","false")])?,
             "hermes_browser_env":environment([("CAMOFOX_ACCESS_KEY",access.as_str()),("CAMOFOX_ADMIN_KEY",&admin),("CAMOFOX_API_KEY",&cookies)])?,
             "hermes_control_env":environment([("CAMOFOX_ACCESS_KEY",access.as_str()),("CAMOFOX_ADMIN_KEY",&admin),("HERMES_BROWSER_KEY",&gate),("HERMES_VIEWER_KEY",&viewer)])?,
             "hermes_caddy_env":environment([("HERMES_VIEWER_PASSWORD_HASH",hash.trim()),("HERMES_VIEWER_KEY",&viewer)])?
         })
     };
-    let mut gateway = go_gateway_environment(
+    let mut gateway = gateway_environment(
         values["hermes_gateway_env"]
             .as_str()
             .context("Gateway environment is absent")?,
@@ -876,7 +867,7 @@ mod tests {
 
     #[test]
     fn telegram_reuse_restores_private_intake_without_rotating_credentials() {
-        let mut gateway = parse_environment("OPENCODE_GO_API_KEY=existing-go\nOPENCODE_ZEN_API_KEY=existing-zen\nHERMES_BROWSER_KEY=existing-browser\nTELEGRAM_ALLOW_ALL_USERS=true\nGATEWAY_ALLOW_ALL_USERS=true\nHERMES_ALLOW_ALL_USERS=true\nTELEGRAM_ALLOWED_USERS=other\n").unwrap();
+        let mut gateway = parse_environment("HERMES_BROWSER_KEY=existing-browser\nTELEGRAM_ALLOW_ALL_USERS=true\nGATEWAY_ALLOW_ALL_USERS=true\nHERMES_ALLOW_ALL_USERS=true\nTELEGRAM_ALLOWED_USERS=other\n").unwrap();
         reuse_telegram(&mut gateway, "verified-bot", "932980505");
         assert_eq!(gateway["TELEGRAM_ALLOW_ALL_USERS"], "false");
         assert_eq!(gateway["GATEWAY_ALLOW_ALL_USERS"], "false");
@@ -884,8 +875,6 @@ mod tests {
         assert_eq!(gateway["TELEGRAM_BOT_TOKEN"], "verified-bot");
         assert_eq!(gateway["TELEGRAM_ALLOWED_USERS"], "932980505");
         assert_eq!(gateway["TELEGRAM_HOME_CHANNEL"], "932980505");
-        assert_eq!(gateway["OPENCODE_GO_API_KEY"], "existing-go");
-        assert_eq!(gateway["OPENCODE_ZEN_API_KEY"], "existing-zen");
         assert_eq!(gateway["HERMES_BROWSER_KEY"], "existing-browser");
         let saved = gateway.clone();
         reuse_telegram(&mut gateway, "verified-bot", "932980505");
@@ -893,20 +882,15 @@ mod tests {
     }
 
     #[test]
-    fn go_gateway_removes_other_inference_keys_without_rotating_shared_credentials() {
-        let gateway = go_gateway_environment("OPENCODE_GO_API_KEY=existing-go\nOPENCODE_ZEN_API_KEY=old-zen\nOPENAI_API_KEY=old-openai\nOPENROUTER_API_KEY=old-router\nHERMES_BROWSER_KEY=existing-browser\n").unwrap();
-        assert_eq!(gateway["OPENCODE_GO_API_KEY"], "existing-go");
-        assert!(!gateway.contains_key("OPENCODE_ZEN_API_KEY"));
-        assert!(!gateway.contains_key("OPENAI_API_KEY"));
-        assert!(!gateway.contains_key("OPENROUTER_API_KEY"));
-        assert_eq!(gateway["HERMES_BROWSER_KEY"], "existing-browser");
+    fn gateway_removes_inference_keys_without_rotating_shared_credentials() {
+        let gateway = gateway_environment("OPENCODE_GO_API_KEY=old-go\nOPENCODE_ZEN_API_KEY=old-zen\nOPENCODE_API_KEY=old-opencode\nOPENAI_API_KEY=old-openai\nOPENROUTER_API_KEY=old-router\nHERMES_BROWSER_KEY=existing-browser\n").unwrap();
         assert_eq!(
-            go_gateway_environment(&environment(&gateway).unwrap()).unwrap(),
-            gateway
+            gateway.into_iter().collect::<Vec<_>>(),
+            [(
+                "HERMES_BROWSER_KEY".to_string(),
+                "existing-browser".to_string()
+            )]
         );
-        for invalid in ["", "OPENCODE_GO_API_KEY=\n", "OPENCODE_ZEN_API_KEY=zen\n"] {
-            assert!(go_gateway_environment(invalid).is_err());
-        }
     }
 
     #[test]
