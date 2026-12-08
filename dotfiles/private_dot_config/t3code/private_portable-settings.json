@@ -29,7 +29,12 @@
     "diffLayout": "stacked",
     "effortDisplay": "label",
     "environmentIdentificationMode": "artwork",
-    "favorites": [],
+    "favorites": [
+      {
+        "model": "opencode-go/step-5-preview-free",
+        "provider": "opencode"
+      }
+    ],
     "followUpBehavior": "queue",
     "fontFamilyCode": "",
     "fontFamilyComposer": "",
@@ -42,7 +47,7 @@
     "fontSmoothing": true,
     "githubStarPromptDismissed": true,
     "glassOpacity": 80,
-    "htmlPreviewWidth": "chat",
+    "htmlPreviewWidth": "wide",
     "inAppNotificationsEnabled": true,
     "language": "en",
     "loadBalancingEnabled": true,
@@ -53,10 +58,20 @@
     },
     "mathRenderingEnabled": true,
     "notificationMode": "notifications",
-    "panelAnimationDurationMs": 0,
+    "panelAnimationDurationMs": 200,
     "persistComposerContextStrip": true,
     "proactivePanelsEnabled": false,
+    "providerModelPreferences": {},
     "pullRequestLinksOpenInApp": true,
+    "readAloud": {
+      "backgroundPlayback": true,
+      "language": "auto",
+      "model": "",
+      "provider": "off",
+      "skipCodeBlocks": true,
+      "speed": 1,
+      "voice": ""
+    },
     "screenReaderAnnouncements": "status",
     "screenReaderWindowTitle": false,
     "sendShortcut": "enter",
@@ -1150,7 +1165,7 @@
     {
       "workspace_root": "~/dev/wiko",
       "attributes": {
-        "faviconPath": null,
+        "faviconPath": "~/dev/wiko/assets/icon.svg",
         "projectIcon": null,
         "title": "wiko"
       },

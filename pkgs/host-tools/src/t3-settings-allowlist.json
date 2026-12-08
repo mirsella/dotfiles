@@ -105,7 +105,17 @@
     "htmlPreviewWidth": true,
     "sideThreadOpenTarget": true,
     "sidebarRowLayout": {"*": [true]},
-    "threadDetailsOrder": [true]
+    "threadDetailsOrder": [true],
+    "readAloud": {
+      "backgroundPlayback": true,
+      "environmentId": false,
+      "language": true,
+      "model": true,
+      "provider": true,
+      "skipCodeBlocks": true,
+      "speed": true,
+      "voice": true
+    }
   },
   "server": {
     "providerInstances": false,
