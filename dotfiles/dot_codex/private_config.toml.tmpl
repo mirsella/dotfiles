@@ -109,7 +109,7 @@ enabled = true
 {{- end }}
 
 [plugins."browser@browser-mcp"]
-enabled = true
+enabled = {{ or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") }}
 
 [plugins."computer-use@computer-use-mcp"]
 enabled = {{ or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") }}

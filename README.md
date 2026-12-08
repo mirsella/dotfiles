@@ -919,8 +919,10 @@ release on first use; run `opencode-plugin-update` to update them afterward.
 Home Manager pins Browser MCP and Computer Use MCP in
 `dotfiles/private_dot_config/agent-tools/mcp.json`. It supplies the Computer Use
 MCP server and skill to Claude Code. The Browser MCP package at
-`~/.local/share/browser-mcp/current` supplies Claude Code's MCP, hook and skill,
-and serves as the source for Codex's local `browser-mcp` marketplace. A fresh
+`~/.local/share/browser-mcp/current` supplies Claude Code's MCP, hook and skill
+on the workstations, and serves as the source for Codex's local `browser-mcp`
+marketplace on every host. Predator has no browser, so Claude, Codex and
+OpenCode enable the browser only on the workstations. A fresh
 setup needs no development checkout or compiler to start either MCP.
 
 Codex records hook trust per plugin content, so the Codex config template stores

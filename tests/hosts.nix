@@ -339,7 +339,8 @@ assert lib.assertMsg
   "Home Manager must install the workstation watchdogs on both operating systems";
 assert lib.assertMsg (
   let
-    serverClaude = server.home-manager.users.mirsella.programs.claude-code;
+    serverHome = server.home-manager.users.mirsella;
+    serverClaude = serverHome.programs.claude-code;
   in
   lib.all (
     home: home.programs.claude-code.mcpServers ? computer_use && home.programs.claude-code.mcpServers ? browser
@@ -347,6 +348,9 @@ assert lib.assertMsg (
   && !(serverClaude.mcpServers ? computer_use)
   && !(serverClaude.mcpServers ? browser)
   && serverClaude.settings.hooks == { }
+  && !(serverHome.home.file ? ".claude/skills/browser-automation")
+  # Codex's local marketplace still installs the plugin from here.
+  && serverHome.home.file ? ".local/share/browser-mcp/current"
 ) "Desktop Computer Use and the browser must stay off Predator";
 assert lib.assertMsg (lib.all (
   home: hasHomeTool "context7-account-broker" home
