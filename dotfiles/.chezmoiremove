@@ -72,3 +72,6 @@
 
 # GPT Sol review loop retired with the OpenAI subscription.
 .config/opencode/skills/sol-loop
+
+# `sweep --json | from json` replaced the Nushell sweep wrapper.
+.config/nushell/sweep.nu

@@ -7,12 +7,11 @@ leave T3's worktree cleanup rules unset.
 
 ## Inspect and keep work
 
-- `sweep` lists workspaces, branch, path, size and expiry or reason to keep
-  them. `eligible_at` estimates when the required `retention_days` of
-  idleness are met, even if a Git dependency still blocks removal. `due` is
-  the scheduled cleanup time when no blocker remains.
-  `sweep status --json` feeds the sortable Nushell table in
-  `dotfiles/private_dot_config/nushell/sweep.nu`.
+- `sweep` (or `sweep status`) lists workspaces, branch, path, size and expiry
+  or reason to keep them. `sweep --json` prints the same rows as JSON; in
+  Nushell, `sweep --json | from json` gives a sortable table. `eligible_at`
+  estimates when the three idle days are met, even if a Git dependency still
+  blocks removal. `due` is the scheduled cleanup time when no blocker remains.
 - `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`.
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also

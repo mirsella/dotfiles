@@ -59,6 +59,7 @@ for path in ([
 }
 
 for path in [
+  $"($env.HOME)/.nix-profile/bin"
   $"($gem_home)/bin"
   $"($env.HOME)/.local/share/npm/bin"
   $"($go_path)/bin"

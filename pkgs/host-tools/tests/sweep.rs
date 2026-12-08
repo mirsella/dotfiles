@@ -63,7 +63,7 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
     let held = run(&workspace, &["keep", "output/report.txt", "--for", "2d"])?;
     assert!(held.contains("Holding workspace dev/scratch/job."));
 
-    let rows: Vec<Value> = serde_json::from_str(&run(&home, &["status", "--json"])?)?;
+    let rows: Vec<Value> = serde_json::from_str(&run(&home, &["--json"])?)?;
     let row = rows
         .iter()
         .find(|row| row["path"] == "dev/scratch/job")
@@ -129,13 +129,14 @@ fn ownerless_scratch_waits_three_days_and_reports_eligibility() -> Result<()> {
     };
 
     age(2)?;
-    let rows: Vec<Value> = serde_json::from_slice(&run(&["status", "--json"])?)?;
+    let rows: Vec<Value> = serde_json::from_slice(&run(&["--json"])?)?;
     let [row] = rows.as_slice() else {
         panic!("expected one workspace, got {rows:?}");
     };
     assert_eq!(row["state"], "later");
-    assert_eq!(row["retention_days"], 3.0);
-    assert!(row["eligible_at"].is_string());
+    let eligible = chrono::DateTime::parse_from_rfc3339(row["eligible_at"].as_str().unwrap())?;
+    let in_a_day = chrono::Local::now() + chrono::Duration::days(1);
+    assert!((eligible.timestamp() - in_a_day.timestamp()).abs() < 60, "{eligible}");
     run(&["auto"])?;
     assert!(workspace.is_dir());
     age(4)?;

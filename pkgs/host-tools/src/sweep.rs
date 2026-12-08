@@ -478,7 +478,6 @@ pub(crate) struct Row {
     file_activity: Option<SystemTime>,
     /// Its owner no longer holds it, so only idleness decides when it goes.
     settled: bool,
-    retention: Option<Duration>,
     branch: Option<String>,
     /// What removing it saves first.
     plan: Option<String>,
@@ -504,7 +503,6 @@ fn classify(
         eligible_at: None,
         file_activity: checked.and_then(|check| check.file_activity),
         settled: checked.is_some() || owner_settled,
-        retention: None,
         branch: branch(&candidate.path),
         plan: checked.and_then(Fingerprint::plan),
     };
@@ -575,7 +573,6 @@ fn measure(
     let retention = now.duration_since(cutoff).unwrap_or_default();
     let mut walks = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
-        row.retention = row.settled.then_some(retention);
         if matches!(row.when, When::Failed(_)) {
             continue;
         }
@@ -949,33 +946,35 @@ pub struct Prune {
     dry_run: bool,
 }
 
-#[derive(clap::Subcommand)]
-pub enum Command {
-    /// List each workspace's estimated cleanup time or the reason it stays.
+/// Options for the workspace listing, `sweep` or `sweep status`.
+#[derive(clap::Args)]
+pub struct List {
+    /// Emit a JSON array instead of the human-readable table.
     ///
-    /// This is the default when no subcommand is given. The listing shows
-    /// what the hourly timer would do under the standard retention policy.
-    /// It does not remove any workspaces. For a different idle threshold, use
-    /// `sweep clean AGE --dry-run`.
+    /// Paths are relative to HOME. Sizes sum allocated file blocks in bytes;
+    /// shared extents can be counted more than once. `due` and `eligible_at`
+    /// are estimated RFC 3339 timestamps. Unavailable values are null. Check
+    /// stderr for discovery warnings; a listing can be incomplete.
     ///
-    /// JSON states:
+    /// States:
     ///   due      Eligible now.
     ///   later    Not idle long enough yet.
     ///   held     Not idle long enough yet, with an issue that would block cleanup.
     ///   blocked  Idle long enough, but needs attention.
     ///   waiting  Kept by an active owner, a lock, or a hold.
     ///   error    Could not check the workspace.
-    #[command(verbatim_doc_comment)]
-    Status {
-        /// Emit a JSON array instead of the human-readable table.
-        ///
-        /// Paths are relative to HOME. Sizes sum allocated file blocks in
-        /// bytes; shared extents can be counted more than once. Due times are
-        /// estimated RFC 3339 timestamps. Unavailable values are null.
-        /// Check stderr for discovery warnings; a listing can be incomplete.
-        #[arg(long)]
-        json: bool,
-    },
+    #[arg(long, verbatim_doc_comment)]
+    json: bool,
+}
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// List each workspace's estimated cleanup time or the reason it stays.
+    ///
+    /// Same as `sweep` with no subcommand. The listing shows what the hourly
+    /// timer would do. It does not remove any workspaces. For a different idle
+    /// threshold, use `sweep clean AGE --dry-run`.
+    Status(List),
     /// Preview or remove eligible idle workspaces.
     ///
     /// With no AGE, use the same retention as the hourly timer. Supplying AGE
@@ -983,8 +982,8 @@ pub enum Command {
     /// for this run, including T3 scratch and ~/dev/scratch. Cleanup still
     /// respects active use, Git worktree locks, and `sweep keep` holds.
     ///
-    /// Use --within to bring forward workspaces from the `sweep status`
-    /// forecast, for example `sweep clean --within 3d --dry-run`.
+    /// Use --within to bring forward workspaces from the `sweep` forecast,
+    /// for example `sweep clean --within 3d --dry-run`.
     ///
     /// Sweep looks at workspace directory timestamps, Git activity, and agent
     /// session activity. Editing a file in place may not reset the idle timer.
@@ -1048,7 +1047,7 @@ Examples:
     )]
     Keep {
         /// Path to keep. Relative paths resolve from the current directory first,
-        /// then from HOME, as printed by `sweep status`.
+        /// then from HOME, as printed by `sweep`.
         path: Option<PathBuf>,
         /// Time before the hold expires, such as 4h, 2d or 1w.
         #[arg(long = "for", value_name = "DURATION", requires = "path")]
@@ -1216,7 +1215,7 @@ fn row_reason(row: &Row, home: &Path) -> Option<String> {
     Some(reason.replace(&format!("{}/", home.display()), ""))
 }
 
-/// The rows as JSON for `sweep status --json`: sizes in bytes, `due` as the
+/// The rows as JSON for `sweep --json`: sizes in bytes, `due` as the
 /// RFC 3339 time of the hourly run that removes it, when there is one.
 /// `eligible_at` estimates when idleness suffices, even if a blocker remains.
 fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
@@ -1236,7 +1235,6 @@ fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
                 "state": state,
                 "due": due.map(|due| DateTime::<Local>::from(due).to_rfc3339()),
                 "eligible_at": row.eligible_at.map(|time| DateTime::<Local>::from(time).to_rfc3339()),
-                "retention_days": row.retention.map(|span| span.as_secs_f64() / 86_400.0),
                 "size": row.size,
                 "kind": row.kind.label(),
                 "branch": row.branch,
@@ -1261,8 +1259,8 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime, confirming: bool) {
         .unwrap_or(0)
         .max("BRANCH".len());
     println!(
-        "{:<16} {:<16} {:>8} {:>7}  {:<18} {:<width$}  PATH (from ~)",
-        "GOES", "ELIGIBLE (LOCAL)", "MIN IDLE", "SIZE", "KIND", "BRANCH"
+        "{:<16} {:<16} {:>7}  {:<18} {:<width$}  PATH (from ~)",
+        "GOES", "ELIGIBLE (LOCAL)", "SIZE", "KIND", "BRANCH"
     );
     for (row, branch) in rows.iter().zip(&branches) {
         let size = row.size.map_or("-".into(), human_size);
@@ -1271,14 +1269,13 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime, confirming: bool) {
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         });
-        let retention = row.retention.map_or("-".into(), human_span);
         let goes = if confirming {
             "if confirmed".into()
         } else {
             when_label(row, now)
         };
         println!(
-            "{goes:<16} {eligible:<16} {retention:>8} {size:>7}  {:<18} {branch:<width$}  {}",
+            "{goes:<16} {eligible:<16} {size:>7}  {:<18} {branch:<width$}  {}",
             row.kind.label(),
             relative(&row.path, home)
         );
@@ -1288,9 +1285,9 @@ fn print_rows(rows: &[&Row], home: &Path, now: SystemTime, confirming: bool) {
             _ => "",
         };
         if let Some(reason) = row_reason(row, home) {
-            println!("{:<48}↳ {prefix}{reason}", "");
+            println!("{:<39}↳ {prefix}{reason}", "");
         } else if let Some(plan) = &row.plan {
-            println!("{:<48}↳ {plan}", "");
+            println!("{:<39}↳ {plan}", "");
         }
     }
 }
@@ -1390,9 +1387,8 @@ fn status(home: &Path, json: bool) -> Result<()> {
         count(|when| matches!(when, When::Waiting(_))),
     );
     println!(
-        "Retention: {RETENTION_DAYS}d idle for every workspace, owned or not. \
-         Preview with `sweep clean --dry-run` or bring forward a forecast with \
-         `sweep clean --within 3d --dry-run`. Use `sweep keep PATH` to hold the workspace containing PATH."
+        "Workspaces go after {RETENTION_DAYS} idle days. Preview with `sweep clean --dry-run` \
+         or bring forward a forecast with `sweep clean --within 3d --dry-run`. Use `sweep keep PATH` to hold the workspace containing PATH."
     );
     Ok(())
 }
@@ -1627,10 +1623,10 @@ fn unkeep(home: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(command: Option<Command>) -> Result<()> {
+pub fn run(command: Option<Command>, list: List) -> Result<()> {
     let home = fs::canonicalize(std::env::var_os("HOME").context("HOME is unset")?)?;
-    match command.unwrap_or(Command::Status { json: false }) {
-        Command::Status { json } => status(&home, json),
+    match command.unwrap_or(Command::Status(list)) {
+        Command::Status(List { json }) => status(&home, json),
         Command::Clean {
             age,
             within,

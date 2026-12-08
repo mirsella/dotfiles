@@ -210,14 +210,14 @@ enum Commands {
     },
     /// Inspect and clean up idle agent workspaces.
     ///
-    /// Run `sweep` with no arguments to see when each workspace is due for
-    /// cleanup or why it stays. `sweep` is the installed name for `host-tools sweep`.
+    /// Run `sweep` with no subcommand to see when each workspace is due for
+    /// cleanup or why it stays; `sweep status` is the same listing. `sweep` is
+    /// the installed name for `host-tools sweep`.
     ///
-    /// Hourly cleanup:
-    ///   3 idle days: ~/dev/scratch task folders, T3 scratch and worktrees,
-    ///                and OpenCode worktrees.
-    ///   7 idle days: Linked Git worktrees under ~/dev, including worktrees
-    ///                in nested project directories.
+    /// Hourly cleanup removes managed workspaces after 3 idle days:
+    /// ~/dev/scratch task folders, T3 scratch and worktrees, OpenCode
+    /// worktrees, and linked Git worktrees under ~/dev, including worktrees in
+    /// nested project directories.
     ///
     /// Outside the managed roots, sweep leaves primary checkouts and ordinary
     /// directories alone. A checkout's .scratch directory is not a separate
@@ -229,14 +229,17 @@ enum Commands {
     /// It does not make a copy.
     #[command(
         verbatim_doc_comment,
+        args_conflicts_with_subcommands = true,
         after_long_help = "\
 Examples:
-  sweep status --json                     List workspaces for scripting
+  sweep --json | from json                List workspaces as a Nushell table
   sweep clean --dry-run                   Preview the hourly cleanup policy
   sweep keep dev/scratch/task/out --for 2d  Hold an output for two days
   sweep wip                               Find saved Git work"
     )]
     Sweep {
+        #[command(flatten)]
+        list: sweep::List,
         #[command(subcommand)]
         command: Option<sweep::Command>,
     },
@@ -372,7 +375,7 @@ fn run() -> Result<()> {
         ),
         Commands::ZfsCapacity { config, test } => zfs_capacity::run(&config, test),
         Commands::Backup { config } => backup::run(&config),
-        Commands::Sweep { command } => sweep::run(command),
+        Commands::Sweep { list, command } => sweep::run(command, list),
         Commands::NextcloudSetup { config } => setup::nextcloud(&config),
         Commands::RequireMount {
             dataset,
