@@ -35,7 +35,6 @@
   home.packages = [
     pkgs.kache
     pkgs.idle-watchdog
-    pkgs.context7-account-broker
   ]
   ++ lib.optionals isNixOS [
     pkgs.binaryen
@@ -81,10 +80,6 @@
   };
   home.file.".local/bin/t3-idle-watchdog" = {
     source = "${pkgs.idle-watchdog}/bin/t3-idle-watchdog";
-    force = true;
-  };
-  home.file.".local/bin/context7-account-broker" = {
-    source = lib.getExe pkgs.context7-account-broker;
     force = true;
   };
   home.file.".local/bin/plasma-memory-summary" = {

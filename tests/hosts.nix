@@ -348,6 +348,10 @@ assert lib.assertMsg (
   && !(serverClaude.mcpServers ? browser)
   && serverClaude.settings.hooks == { }
 ) "Desktop Computer Use and the browser must stay off Predator";
+assert lib.assertMsg (lib.all (
+  home: hasHomeTool "context7-account-broker" home
+    && lib.hasSuffix "/bin/context7-account-broker" home.home.file.".local/bin/context7-account-broker".source
+) (workstationHomes ++ [ server.home-manager.users.mirsella ])) "Every host's MCP inventory needs the Context7 broker";
 assert lib.assertMsg
   (lib.all (
     home:

@@ -157,8 +157,14 @@ in
       }];
     };
   };
+  # Every host's MCP inventory starts the Context7 broker from this path.
+  home.packages = [ pkgs.context7-account-broker ];
   home.file = {
     "${launcherPath}".source = launcher;
+    ".local/bin/context7-account-broker" = {
+      source = lib.getExe pkgs.context7-account-broker;
+      force = true;
+    };
     # Codex installs its plugin from this stable path.
     ".local/share/browser-mcp/current".source = browserRoot;
   } // lib.optionalAttrs workstation {
