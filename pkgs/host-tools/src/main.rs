@@ -8,6 +8,7 @@ mod browser;
 mod browser_secret;
 mod claude_hook;
 mod codex_plugin;
+mod deploy_plan;
 mod fan_control;
 mod hardware;
 mod hermes;
@@ -52,6 +53,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Plan a deploy (docs/deploy.md): which hosts need which steps, and what
+    /// blocks syncing them. Read-only.
+    DeployPlan {
+        /// The dotfiles checkout to evaluate.
+        #[arg(long, default_value_os_t = deploy_plan::default_flake())]
+        flake: PathBuf,
+    },
     /// Reconnect a paired Android phone using its advertised wireless-debugging port.
     AdbWatch {
         #[arg(long, default_value = "adb")]
@@ -309,6 +317,7 @@ fn run() -> Result<()> {
             idle_minutes.map(|minutes| std::time::Duration::from_secs(minutes * 60)),
         ),
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
+        Commands::DeployPlan { flake } => deploy_plan::run(&flake),
         Commands::FanControl { action } => fan_control::run(action),
         Commands::OpencodeClientEnv { config, command } => opencode::client_env(&config, &command),
         Commands::McpWithCredential {

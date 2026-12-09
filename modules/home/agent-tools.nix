@@ -55,6 +55,10 @@ in
       (pkgs.writeShellScriptBin "sweep" ''
         ${sweepOnly}exec ${lib.getExe pkgs.host-tools} sweep "$@"
       '')
+      # `deploy-plan`: which hosts a deploy changes (docs/deploy.md).
+      (pkgs.writeShellScriptBin "deploy-plan" ''
+        exec ${lib.getExe pkgs.host-tools} deploy-plan "$@"
+      '')
     ];
     home.sessionPath = lib.mkBefore [ "${config.home.homeDirectory}/.local/bin" ];
     home.activation.agentToolsTimers = lib.hm.dag.entryAfter [ "reloadSystemd" ] ''

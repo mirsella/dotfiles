@@ -29,8 +29,12 @@ On each other host, in `~/dev/dotfiles`:
 ## 3. Choose targets
 
 Decide from what actually changes, not from directory guesses alone.
-On each host, `git diff --name-only "$old"..HEAD` lists the files that changed
-there.
+`deploy-plan` (`host-tools deploy-plan`) does this from any host before or
+after step 1: it probes every checkout over SSH, evaluates the local working
+tree, and prints each host's blockers and the targets below. It only reads.
+Run it again after a pull if the local tree differed from what you pushed.
+By hand, `git diff --name-only "$old"..HEAD` on each host lists the files that
+changed there.
 
 | Target | Apply when |
 | --- | --- |
