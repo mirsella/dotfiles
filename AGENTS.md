@@ -20,6 +20,7 @@
 
 | Area | Guidance |
 | --- | --- |
+| "Deploy" | [Deploy](docs/deploy.md): commit and push everything, fast-forward the other checkouts, then apply only on hosts whose built configuration or applied files changed. The request authorizes those steps. |
 | Host rebuilds and recovery | [README](README.md#rebuild). Before any Predator deploy, boot, storage, or backup work, read [Predator rules](hosts/predator/AGENTS.md). `disko.nix` formats all five data disks; use it only for a fresh Predator install. |
 | Main fan control | [Main rules](hosts/main/AGENTS.md) apply to the unit, curves, and Rust controller. |
 | Host tools, tests, and workspace cleanup | [Host tools rules](pkgs/host-tools/AGENTS.md) and [sweep operations](docs/sweep.md). `sweep` alone owns workspace cleanup. |

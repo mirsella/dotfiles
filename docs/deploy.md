@@ -1,0 +1,74 @@
+# Deploy
+
+"Deploy" means: commit the work, sync every host's checkout to it, then apply it
+only on hosts whose built configuration or applied files changed. Hosts:
+`main` and `laptop` (Arch, standalone Home Manager), and `predator` (NixOS).
+Run steps for the current host locally; `ssh <host>` reaches the others. On
+predator the login shell is nu, so wrap commands with
+`ssh predator "bash -c '...'"`. Stop and report on any failed step; do not skip
+it and move on.
+
+## 1. Commit and push
+
+1. Review `git status` and the full diff. Commit everything that belongs in
+   the repository as one or more conventional commits. Leave out stray
+   build output or secrets and say why.
+2. Run the [checks](../README.md#checks) when Nix files changed.
+3. Record `old=$(git rev-parse @{u})`, then `git pull --rebase` and
+   `git push`.
+
+## 2. Sync the other checkouts
+
+On each other host, in `~/dev/dotfiles`:
+
+1. `git status --porcelain` and `git log @{u}..` must both be empty. If the
+   host has uncommitted or unpushed work, stop and report it. Never
+   overwrite it, stash it, or sync the whole tree over it.
+2. Record `old=$(git rev-parse HEAD)`, then `git pull --ff-only`.
+
+## 3. Choose targets
+
+Decide from what actually changes, not from directory guesses alone.
+On each host, `git diff --name-only "$old"..HEAD` lists the files that changed
+there.
+
+| Target | Apply when |
+| --- | --- |
+| Predator system | `nix eval --raw .#nixosConfigurations.predator.config.system.build.toplevel.outPath` differs from `readlink -f /run/current-system` (evaluate on predator) |
+| Home Manager on main or laptop | `nix eval --raw .#homeConfigurations.<host>.activationPackage.outPath` differs from `readlink -f ~/.local/state/nix/profiles/home-manager` on that host |
+| Chezmoi | The range touches `dotfiles/`. Run `chezmoi diff` on each host; apply where it shows changes |
+| Arch root maintenance | The range touches `arch/maintenance/` (main and laptop) |
+| Laptop UKI | The range touches `arch/laptop-boot.nix` or the boot settings it reads |
+
+Hosts with no target are skipped. Say which ones and why.
+
+## 4. Apply
+
+- **Home Manager (main, laptop):**
+  `out=$(nix build .#homeConfigurations.$(hostname).activationPackage --no-link --print-out-paths) && "$out/activate"`
+- **Chezmoi:** `chezmoi apply`. Its hooks sync T3 and Hex settings; a T3 or
+  Hex settings conflict stops the hook. Report it rather than forcing a side.
+- **Arch root maintenance:** `sudo python3 arch/maintenance/apply.py`.
+- **Laptop UKI:** boot-sensitive. Ask before running
+  `sudo /usr/local/libexec/host-tools arch-uki ~/.local/share/arch-uki`. See
+  [Laptop authenticated boot](../README.md#laptop-authenticated-boot-arch).
+- **Main fan or RGB units:** read [Main rules](../hosts/main/AGENTS.md) first.
+- **Predator system:** follow [Predator rules](../hosts/predator/AGENTS.md):
+  1. Record whether `nixos-upgrade.timer` is active, stop it, and wait for
+     any running `nixos-upgrade.service` to finish.
+  2. Build as `mirsella`:
+     `toplevel=$(nix build '/home/mirsella/dev/dotfiles#nixosConfigurations.predator.config.system.build.toplevel' --print-out-paths --no-link)`.
+  3. If `$toplevel/etc/hermes-release-revision` differs from
+     `/etc/hermes-release-revision`, run
+     `sudo systemctl start hermes-backup.service` and confirm it succeeded.
+  4. `sudo predator-boot switch "$toplevel"`. A `RebootRequired` outcome
+     means the new kernel or initrd waits for a manual reboot. Report it, and
+     don't reboot unless asked.
+  5. Restart the timer if it was active before.
+
+## 5. Verify
+
+On each host that was applied, `systemctl --failed` and
+`systemctl --user --failed` show no new failures, and the out path from step 3
+is now the active one. Report per host: applied, skipped (with the reason), or
+failed (with the error).
