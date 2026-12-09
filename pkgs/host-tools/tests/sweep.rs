@@ -9,6 +9,36 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Point every per-user location sweep reads at the test home, so no test
+/// reaches the real Trash, caches or package stores. The mount table holds
+/// only the test home, so no mounted drive's Trash is in reach either.
+trait Isolated {
+    fn isolated(&mut self, home: &std::path::Path) -> &mut Self;
+}
+
+impl Isolated for Command {
+    fn isolated(&mut self, home: &std::path::Path) -> &mut Self {
+        let table = home.join(".mountinfo");
+        fs::write(
+            &table,
+            format!("1 0 0:1 / {} rw - btrfs /dev/test rw\n", home.display()),
+        )
+        .expect("write the test mount table");
+        self.env("HOME", home)
+            .env("SWEEP_MOUNTINFO", table)
+            .env_remove("SWEEP_ONLY")
+            .env_remove("NPM_CONFIG_CACHE")
+            .env_remove("NPM_CONFIG_USERCONFIG")
+            .env_remove("npm_config_userconfig")
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env_remove("npm_config_cache")
+            .env_remove("PNPM_HOME")
+    }
+}
+
 fn age(path: &Path, old: SystemTime) -> Result<()> {
     if path.is_dir() {
         for entry in fs::read_dir(path)? {
@@ -40,7 +70,7 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(cwd)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .output()
     };
@@ -117,7 +147,7 @@ fn ownerless_scratch_waits_three_days_and_reports_eligibility() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .output()?;
         ensure!(
@@ -136,7 +166,10 @@ fn ownerless_scratch_waits_three_days_and_reports_eligibility() -> Result<()> {
     assert_eq!(row["state"], "later");
     let eligible = chrono::DateTime::parse_from_rfc3339(row["eligible_at"].as_str().unwrap())?;
     let in_a_day = chrono::Local::now() + chrono::Duration::days(1);
-    assert!((eligible.timestamp() - in_a_day.timestamp()).abs() < 60, "{eligible}");
+    assert!(
+        (eligible.timestamp() - in_a_day.timestamp()).abs() < 60,
+        "{eligible}"
+    );
     run(&["auto"])?;
     assert!(workspace.is_dir());
     age(4)?;
@@ -177,7 +210,7 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .env("XDG_DATA_HOME", home.join("data"))
             .output()
@@ -200,9 +233,18 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
     assert!(!preview.contains("dev/scratch/outside-window"));
     assert!(!preview.contains("dev/scratch/held"));
     assert!(within.is_dir());
-    assert!(!sweep(&["clean", "1h", "--within", "3d", "--dry-run"])?
-        .status
-        .success());
+    assert!(!sweep(&[
+        "clean",
+        "--only",
+        "workspaces",
+        "--older-than",
+        "1h",
+        "--within",
+        "3d",
+        "--dry-run"
+    ])?
+    .status
+    .success());
 
     run(&["clean", "--within", "1d", "--yes"])?;
     assert!(!already_due.exists());
@@ -266,7 +308,7 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env_remove("GIT_NO_LAZY_FETCH")
@@ -276,7 +318,14 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     };
 
     for args in [
-        &["clean", "6hr", "--dry-run"][..],
+        &[
+            "clean",
+            "--only",
+            "workspaces",
+            "--older-than",
+            "6hr",
+            "--dry-run",
+        ][..],
         &["clean", "--within", "3d", "--dry-run"],
     ] {
         let preview = run(args)?;
@@ -288,7 +337,14 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
         assert!(preview.contains("Remove 1 workspace ("));
     }
     assert!(removable.is_dir());
-    run(&["clean", "6hr", "--yes"])?;
+    run(&[
+        "clean",
+        "--only",
+        "workspaces",
+        "--older-than",
+        "6hr",
+        "--yes",
+    ])?;
     assert!(!removable.exists());
     assert_eq!(fs::read_to_string(checkout.join("file"))?, "local edit\n");
     assert!(git(&checkout, &["branch", "--list", "sweep/wip/*"])?.is_empty());
@@ -312,7 +368,7 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
         "{forecast}"
     );
     assert!(
-        forecast.contains("No workspaces in that forecast can go."),
+        forecast.contains("Nothing in that forecast can go."),
         "{forecast}"
     );
 
@@ -324,10 +380,17 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     fs::File::open(checkout.join("file"))?.set_modified(recent)?;
     let forecast = run(&["clean", "--within", "1d", "--dry-run"])?;
     assert!(
-        forecast.contains("No workspaces in that forecast can go."),
+        forecast.contains("Nothing in that forecast can go."),
         "{forecast}"
     );
-    let cleaned = run(&["clean", "6hr", "--yes"])?;
+    let cleaned = run(&[
+        "clean",
+        "--only",
+        "workspaces",
+        "--older-than",
+        "6hr",
+        "--yes",
+    ])?;
     assert!(cleaned.contains("Saved "));
     assert!(!workspace.exists());
     Ok(())
@@ -373,7 +436,7 @@ fn nested_managed_worktree_saves_its_own_edits() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .env("XDG_DATA_HOME", home.join("data"))
             .output()?;
@@ -405,7 +468,7 @@ fn timer_exits_successfully_when_cleanup_holds_the_lock() -> Result<()> {
     // Keep an implementation that blocks on the lock from hanging the suite.
     let output = Command::new("timeout")
         .args(["5s", env!("CARGO_BIN_EXE_host-tools"), "sweep", "auto"])
-        .env("HOME", temp.path())
+        .isolated(temp.path())
         .env("STATE_DIRECTORY", &state)
         .output()?;
     assert!(output.status.success(), "{output:?}");
@@ -435,7 +498,7 @@ fn dependency_discovery_respects_manual_confirmation() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("XDG_DATA_HOME", home.join("data"))
             .env("STATE_DIRECTORY", home.join("state"))
             .output()?;
@@ -599,9 +662,17 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
         SystemTime::now() - Duration::from_secs(2 * 86_400),
     )?;
     run(Command::new(env!("CARGO_BIN_EXE_host-tools"))
-        .args(["sweep", "clean", "1d", "--yes"])
+        .args([
+            "sweep",
+            "clean",
+            "--only",
+            "workspaces",
+            "--older-than",
+            "1d",
+            "--yes",
+        ])
         .current_dir(&home)
-        .env("HOME", &home)
+        .isolated(&home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("STATE_DIRECTORY", home.join("state"))
         .env(
@@ -667,7 +738,7 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
             .arg("sweep")
             .args(args)
             .current_dir(&home)
-            .env("HOME", &home)
+            .isolated(&home)
             .env("STATE_DIRECTORY", home.join("state"))
             .output()?;
         ensure!(
@@ -678,10 +749,28 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let preview = run(&["builds", "--dry-run"])?;
-    assert!(preview.contains("~/dev/scratch/idle/target ("), "{preview}");
-    assert!(preview.contains("Keeping ~/dev/scratch/edited"), "{preview}");
-    assert!(preview.contains("Keeping ~/dev/scratch/building"), "{preview}");
+    let preview = run(&["clean", "--only", "builds", "--dry-run"])?;
+    assert!(preview.contains("dev/scratch/idle/target"), "{preview}");
+    assert!(
+        !preview.contains("edited") && !preview.contains("building"),
+        "{preview}"
+    );
+    let status = run(&["status", "--only", "builds"])?;
+    let line = |path: &str| {
+        status
+            .lines()
+            .find(|line| line.ends_with(path))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(
+        line("dev/scratch/edited/target").starts_with("in 12h"),
+        "{status}"
+    );
+    assert!(
+        line("dev/scratch/building/target").starts_with("waiting"),
+        "{status}"
+    );
     assert!(idle.exists(), "a preview deletes nothing");
 
     run(&["auto"])?;
@@ -694,5 +783,96 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
     // fresh fixture cannot show that, `tree_scan`'s removal test does.
     assert!(kept.exists(), "the workspace stays for its own retention");
     drop(lock);
+    Ok(())
+}
+
+#[test]
+fn trash_and_caches_go_after_their_retention() -> Result<()> {
+    // Desktop cleanup only touches writable local disks, not the tmpfs `/tmp`.
+    let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let home = temp.path().canonicalize()?;
+    let trash = home.join(".local/share/Trash");
+    let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+    let deleted = |name: &str, date: &str| -> Result<()> {
+        fs::create_dir_all(trash.join("files").join(name))?;
+        fs::write(trash.join("files").join(name).join("data"), "x")?;
+        fs::create_dir_all(trash.join("info"))?;
+        fs::write(
+            trash.join("info").join(format!("{name}.trashinfo")),
+            format!("[Trash Info]\nPath=/somewhere/{name}\nDeletionDate={date}\n"),
+        )?;
+        Ok(())
+    };
+    deleted("old%20one", "2020-01-02T03:04:05")?;
+    let today = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    deleted("fresh", &today)?;
+    // Records whose names would point at `files/` or the Trash itself.
+    for record in [".trashinfo", "..trashinfo", "...trashinfo"] {
+        fs::write(
+            trash.join("info").join(record),
+            "[Trash Info]\nPath=/x\nDeletionDate=2020-01-02T03:04:05\n",
+        )?;
+    }
+    fs::write(
+        trash.join("directorysizes"),
+        "1 1577934245000 old%2520one\n1 1577934245000 fresh\n",
+    )?;
+    let staging = home.join(".cache/bun/@t@");
+    fs::create_dir_all(&staging)?;
+    fs::write(staging.join("old.pile"), "x")?;
+    fs::File::open(staging.join("old.pile"))?.set_modified(old)?;
+    fs::write(staging.join("new.pile"), "x")?;
+    let npm = home.join(".npm/_cacache");
+    fs::create_dir_all(npm.join("content"))?;
+    fs::write(npm.join("content/blob"), "x")?;
+    age(&npm, SystemTime::now() - Duration::from_secs(40 * 86_400))?;
+
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .isolated(&home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let status = run(&["status", "--only", "trash,caches", "--json"])?;
+    let rows: Vec<Value> = serde_json::from_str(&status)?;
+    let mut due: Vec<_> = rows
+        .iter()
+        .filter(|row| row["state"] == "due")
+        .map(|row| row["category"].as_str().unwrap_or_default())
+        .collect();
+    due.sort_unstable();
+    assert_eq!(due, ["caches", "caches", "trash"], "{status}");
+    assert!(
+        rows.iter().all(|row| row["category"] != "workspaces"),
+        "--only narrows the listing: {status}"
+    );
+
+    run(&["clean", "--only", "trash", "--yes"])?;
+    assert!(!trash.join("files/old%20one").exists(), "old Trash goes");
+    assert!(!trash.join("info/old%20one.trashinfo").exists());
+    assert!(trash.join("files/fresh").exists(), "recent Trash stays");
+    assert_eq!(
+        fs::read_to_string(trash.join("directorysizes"))?,
+        "1 1577934245000 fresh\n"
+    );
+    assert!(
+        staging.join("old.pile").exists(),
+        "--only trash leaves caches"
+    );
+
+    run(&["clean", "--yes"])?;
+    assert!(!staging.join("old.pile").exists(), "old Bun leftovers go");
+    assert!(staging.join("new.pile").exists(), "recent Bun files stay");
+    assert!(!npm.exists(), "an npm cache unused for 30 days goes");
     Ok(())
 }

@@ -206,16 +206,21 @@ enum Commands {
     Backup {
         config: PathBuf,
     },
-    /// Inspect and clean up idle agent workspaces.
+    /// Inspect and clean up idle agent workspaces, build directories, old
+    /// Trash and package cache leftovers.
     ///
-    /// Run `sweep` with no subcommand to see when each workspace is due for
-    /// cleanup or why it stays; `sweep status` is the same listing. `sweep` is
-    /// the installed name for `host-tools sweep`.
+    /// Run `sweep` with no subcommand to see when each item is due for
+    /// cleanup or why it stays; `sweep status` is the same listing, and
+    /// `--only` narrows it to some categories. `sweep` is the installed name
+    /// for `host-tools sweep`.
     ///
     /// Hourly cleanup removes managed workspaces after 3 idle days:
     /// ~/dev/scratch task folders, T3 scratch and worktrees, OpenCode
     /// worktrees, and linked Git worktrees under ~/dev, including worktrees in
-    /// nested project directories.
+    /// nested project directories. Their Cargo build directories go after 12
+    /// idle hours. On workstations it also removes Trash entries and Bun and
+    /// Paru leftovers after 7 days, and unused pnpm stores and the npm cache
+    /// after 30.
     ///
     /// Outside the managed roots, sweep leaves primary checkouts and ordinary
     /// directories alone. A checkout's .scratch directory is not a separate
@@ -230,8 +235,11 @@ enum Commands {
         args_conflicts_with_subcommands = true,
         after_long_help = "\
 Examples:
-  sweep --json | from json                List workspaces as a Nushell table
-  sweep clean --dry-run                   Preview the hourly cleanup policy
+  sweep --json | from json                List everything as a Nushell table
+  sweep --only builds                     List Cargo build directories only
+  sweep clean --dry-run                   Preview what the hourly run removes now
+  sweep clean --within 3d                 Bring forward the next 3 days of cleanup
+  sweep clean --only trash --older-than 1d  Empty Trash entries older than a day
   sweep keep dev/scratch/task/out --for 2d  Hold an output for two days
   sweep wip                               Find saved Git work"
     )]

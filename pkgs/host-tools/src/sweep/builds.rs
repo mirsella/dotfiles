@@ -1,13 +1,13 @@
-//! `sweep builds`: delete Cargo build directories in workspaces idle for 12
-//! hours, long before the workspace itself goes. A build recreates them, and
-//! across many agent worktrees they hold most of the disk.
+//! Cargo build directories go once their workspace sits idle for 12 hours,
+//! long before the workspace itself goes. A build recreates them, and across
+//! many agent worktrees they hold most of the disk.
 //!
 //! A workspace qualifies once no file, Git HEAD, T3 thread or OpenCode session
 //! changed within the idle time and no T3 thread runs or waits there. A
 //! directory is a build directory when Cargo's `.rustc_info.json` is at its
-//! root. One a Cargo build locks or another process uses stays.
+//! root. A build directory that Cargo locks or another process uses stays.
 
-use super::{Keeps, Prune, Sources, confirm, human_size, lock, parse_age, relative, state_dir};
+use super::{Keeps, Row, Sources, What, When, human_size, relative};
 use crate::{salvage, tree_scan, worktree_prune};
 use anyhow::{Context, Result};
 use std::{
@@ -19,14 +19,27 @@ use std::{
 };
 
 /// How long a workspace stays idle before its build directories go.
-const IDLE: Duration = Duration::from_secs(12 * 3600);
+pub(super) const IDLE: Duration = Duration::from_secs(12 * 3600);
 /// Cargo writes this at the root of every build directory.
 const MARKER: &str = ".rustc_info.json";
 /// Folders that hold no build directory worth finding.
 const SKIP: &[&str] = &[".git", "node_modules"];
 
-/// Workspaces that keep their build directories, and why.
-type Kept = Vec<(PathBuf, String)>;
+/// Why a workspace keeps its build directories, and since when it has been
+/// busy when only its own activity keeps them.
+struct Busy {
+    reason: String,
+    since: Option<SystemTime>,
+}
+
+impl From<anyhow::Error> for Busy {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            reason: format!("{error:#}"),
+            since: None,
+        }
+    }
+}
 
 /// A build directory to delete.
 struct Build {
@@ -35,105 +48,165 @@ struct Build {
     size: u64,
 }
 
+/// A workspace's build directories, and whether they can go now.
+struct Assessed {
+    builds: Vec<PathBuf>,
+    device: u64,
+    verdict: Result<(), Busy>,
+}
+
 /// The hourly run, under the cleanup lock, after workspace cleanup.
 pub(super) fn auto(sources: &Sources, keeps: &Keeps) -> Result<()> {
     let now = SystemTime::now();
-    let held = keeps.holds(&sources.candidates, now);
     let cutoff = now.checked_sub(IDLE).context("invalid idle time")?;
-    let (builds, _) = find(sources, cutoff, &held)?;
-    remove(&builds, None)
+    remove(&due(sources, keeps, cutoff, now, None)?, None)
 }
 
-/// `sweep builds`: preview, confirm and delete.
-pub(super) fn run(home: &Path, age: Option<&str>, mode: Prune, t3_offline: bool) -> Result<()> {
-    let dir = state_dir(home);
-    let _lock = lock(&dir)?;
-    let now = SystemTime::now();
-    let cutoff = match age {
-        Some(age) => parse_age(age, now)?,
-        None => now.checked_sub(IDLE).context("invalid idle time")?,
-    };
-    let keeps = Keeps::load(&dir)?;
+/// `sweep clean`: delete the build directories `chosen` that are idle since
+/// `cutoff` now that the user confirmed them.
+pub(super) fn clean(
+    home: &Path,
+    keeps: &Keeps,
+    cutoff: SystemTime,
+    chosen: &BTreeSet<PathBuf>,
+    t3_offline: bool,
+) -> Result<()> {
     let mut sources = Sources::list(home, t3_offline);
     sources.join_t3();
-    for failure in &sources.failures {
-        eprintln!("Could not list {failure}");
-    }
-    let held = keeps.holds(&sources.candidates, now);
-    let (builds, kept) = find(&sources, cutoff, &held)?;
-    for (path, reason) in &kept {
-        println!("Keeping ~/{}: {reason}", relative(path, home));
-    }
-    if builds.is_empty() {
-        println!("No idle build directories.");
-        return Ok(());
-    }
-    for build in &builds {
-        println!(
-            "~/{} ({})",
-            relative(&build.path, home),
-            human_size(build.size)
-        );
-    }
-    let total = builds.iter().map(|build| build.size).sum();
-    println!(
-        "{} build directories, {} in file blocks.",
-        builds.len(),
-        human_size(total)
-    );
-    if mode.dry_run || (!mode.yes && !confirm("Delete these build directories?")?) {
-        return Ok(());
-    }
+    let builds = due(&sources, keeps, cutoff, SystemTime::now(), Some(chosen))?;
     remove(&builds, Some(home))
 }
 
-/// The build directories of every idle workspace, with the workspaces
-/// that keep theirs and why.
-fn find(
+/// The build directories idle since `cutoff`, out of `chosen` when given.
+fn due(
+    sources: &Sources,
+    keeps: &Keeps,
+    cutoff: SystemTime,
+    now: SystemTime,
+    chosen: Option<&BTreeSet<PathBuf>>,
+) -> Result<Vec<Build>> {
+    let held = keeps.holds(&sources.candidates, now);
+    let processes = worktree_prune::process_paths()?;
+    let mut builds = Vec::new();
+    for assessed in assess(sources, cutoff, &held, &processes, false) {
+        if assessed.verdict.is_err() {
+            continue;
+        }
+        for path in assessed.builds {
+            if chosen.is_some_and(|chosen| !chosen.contains(&path)) {
+                continue;
+            }
+            let size = tree_scan::scan(&path, assessed.device, None, None, true)
+                .with_context(|| format!("measure {}", path.display()))?
+                .size
+                .unwrap_or_default();
+            builds.push(Build {
+                path,
+                device: assessed.device,
+                size,
+            });
+        }
+    }
+    Ok(builds)
+}
+
+/// Rows for `sweep status` and the `sweep clean` preview: build directories
+/// due now with their size, the rest with when they come due or why they
+/// stay. Workspaces in `going` go whole, so their builds are not listed.
+pub(super) fn rows(
+    sources: &Sources,
+    keeps: &Keeps,
+    idle: Option<Duration>,
+    now: SystemTime,
+    going: &BTreeSet<&Path>,
+) -> Result<Vec<Row>> {
+    let idle = idle.unwrap_or(IDLE);
+    let cutoff = now.checked_sub(idle).context("invalid idle time")?;
+    let held = keeps.holds(&sources.candidates, now);
+    let processes = worktree_prune::process_paths()?;
+    let mut rows = Vec::new();
+    for assessed in assess(sources, cutoff, &held, &processes, true) {
+        for path in assessed.builds {
+            if going.iter().any(|workspace| path.starts_with(workspace)) {
+                continue;
+            }
+            let (when, eligible_at, size) = match &assessed.verdict {
+                Ok(()) => match in_use(&processes, &path) {
+                    Some(reason) => (When::Waiting(reason), None, None),
+                    None => {
+                        let size = tree_scan::scan(&path, assessed.device, None, None, true)
+                            .ok()
+                            .and_then(|scan| scan.size);
+                        (When::Now, None, size)
+                    }
+                },
+                Err(Busy {
+                    since: Some(since), ..
+                }) => (When::Later { blocker: None }, Some(*since + idle), None),
+                Err(Busy { reason, .. }) => (When::Waiting(reason.clone()), None, None),
+            };
+            rows.push(Row {
+                what: What::Build,
+                path,
+                device: assessed.device,
+                identity: None,
+                when,
+                size,
+                eligible_at,
+                file_activity: None,
+                settled: false,
+                branch: None,
+                plan: None,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Each workspace with build directories, checked in parallel. `exact`
+/// finds the newest activity for an estimate instead of stopping at the
+/// first change since `cutoff`.
+fn assess(
     sources: &Sources,
     cutoff: SystemTime,
     held: &(dyn Fn(&Path) -> Option<String> + Sync),
-) -> Result<(Vec<Build>, Kept)> {
+    processes: &[tree_scan::ProcessPath],
+    exact: bool,
+) -> Vec<Assessed> {
     let workspaces: BTreeSet<_> = sources
         .candidates
         .iter()
         .map(|candidate| candidate.path.as_path())
         .collect();
-    let processes = worktree_prune::process_paths()?;
-    let results = tree_scan::parallel(&sources.candidates, |candidate| {
+    tree_scan::parallel(&sources.candidates, |candidate| {
         let builds = directories(&candidate.path, candidate.device, &workspaces);
-        if builds.is_empty() {
-            return Ok(Vec::new());
+        let verdict = if builds.is_empty() {
+            Ok(())
+        } else if let Some(reason) = held(&candidate.path) {
+            Err(Busy {
+                reason,
+                since: None,
+            })
+        } else {
+            idle(sources, candidate, cutoff, exact).and_then(|()| {
+                match builds.iter().find_map(|path| user(processes, path)) {
+                    Some(reason) => Err(Busy {
+                        reason,
+                        since: None,
+                    }),
+                    None => Ok(()),
+                }
+            })
+        };
+        Assessed {
+            builds,
+            device: candidate.device,
+            verdict,
         }
-        if let Some(reason) = held(&candidate.path) {
-            return Err(reason);
-        }
-        idle(sources, candidate, cutoff).map_err(|error| format!("{error:#}"))?;
-        let mut found = Vec::new();
-        for path in builds {
-            if let Some(user) = user(&processes, &path) {
-                return Err(user);
-            }
-            let size = tree_scan::scan(&path, candidate.device, None, None, true)
-                .map_err(|error| format!("measure {}: {error:#}", path.display()))?
-                .size
-                .unwrap_or_default();
-            found.push(Build {
-                path,
-                device: candidate.device,
-                size,
-            });
-        }
-        Ok(found)
-    });
-    let (mut builds, mut kept) = (Vec::new(), Vec::new());
-    for (candidate, result) in sources.candidates.iter().zip(results) {
-        match result {
-            Ok(found) => builds.extend(found),
-            Err(reason) => kept.push((candidate.path.clone(), reason)),
-        }
-    }
-    Ok((builds, kept))
+    })
+    .into_iter()
+    .filter(|assessed| !assessed.builds.is_empty())
+    .collect()
 }
 
 /// Whether nothing used the workspace since `cutoff`.
@@ -141,32 +214,40 @@ fn idle(
     sources: &Sources,
     candidate: &worktree_prune::Candidate,
     cutoff: SystemTime,
-) -> Result<()> {
+    exact: bool,
+) -> Result<(), Busy> {
     let path = &candidate.path;
     sources.check_sessions(path, cutoff)?;
     sources.check_owner(candidate, cutoff, false)?;
     let linked = candidate.kind.linked();
-    if linked
-        && let Some((time, changed)) = worktree_prune::git_activity(path)
-        && time >= cutoff
-    {
-        anyhow::bail!("Git changed {} within the idle time", changed.display());
-    }
+    let git = linked
+        .then(|| worktree_prune::git_activity(path))
+        .flatten()
+        .filter(|(time, _)| *time >= cutoff);
     let own_git = linked.then(|| path.join(".git"));
-    let scan = tree_scan::scan(
-        path,
-        candidate.device,
-        own_git.as_deref(),
-        Some(cutoff),
-        false,
-    )?;
-    if scan.newest >= cutoff {
-        anyhow::bail!(
-            "{} changed within the idle time",
-            scan.newest_path.display()
-        );
+    let scan = if exact {
+        tree_scan::complete(path, candidate.device, own_git.as_deref(), false)?
+    } else {
+        std::sync::Arc::new(tree_scan::scan(
+            path,
+            candidate.device,
+            own_git.as_deref(),
+            Some(cutoff),
+            false,
+        )?)
+    };
+    let files = (scan.newest >= cutoff).then(|| (scan.newest, scan.newest_path.clone()));
+    let latest = [git, files]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(time, _)| *time);
+    match latest {
+        Some((time, changed)) => Err(Busy {
+            reason: format!("{} changed within the idle time", changed.display()),
+            since: Some(time),
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Build directories under `root` on its filesystem, outside the nested
@@ -212,7 +293,7 @@ fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
     for build in builds {
         let result = (|| -> Result<bool> {
             let Some(_locks) = cargo_locks(&build.path)? else {
-                println!("Skipped {}: a Cargo build holds it.", show(&build.path));
+                println!("Skipped {}: {CARGO_BUSY}.", show(&build.path));
                 return Ok(false);
             };
             if let Some(user) = user(&processes, &build.path) {
@@ -245,6 +326,17 @@ fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+const CARGO_BUSY: &str = "Cargo is using it";
+
+/// Why `build` cannot go right now: a Cargo lock or another process.
+fn in_use(processes: &[tree_scan::ProcessPath], build: &Path) -> Option<String> {
+    match cargo_locks(build) {
+        Ok(Some(_)) => user(processes, build),
+        Ok(None) => Some(CARGO_BUSY.into()),
+        Err(error) => Some(format!("cannot check Cargo's locks: {error:#}")),
+    }
 }
 
 /// A process working in or holding a file under `build`.

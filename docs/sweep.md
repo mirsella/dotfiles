@@ -1,34 +1,45 @@
 # Sweep
 
-`sweep` in `pkgs/host-tools` owns agent workspace cleanup. The timer in
-`modules/home/agent-tools.nix` runs `sweep auto` hourly. In T3 portable
+`sweep` in `pkgs/host-tools` owns agent workspace cleanup, the Cargo build
+directories inside those workspaces and, on workstations, old desktop Trash
+and package cache leftovers. The timer in `modules/home/agent-tools.nix` runs
+`sweep auto` hourly. Hosts without `programs.agent-tools.sweepDesktop` (set
+by `modules/home/workstation.nix`) set `SWEEP_ONLY=workspaces,builds` for the
+timer and the `sweep` command, so every command there leaves Trash and caches
+alone unless `--only` names them, and Predator's own 30-day Trash timers stay
+in charge. In T3 portable
 settings, `server.storageCleanup` controls only logs and browser artifacts;
 leave T3's worktree cleanup rules unset.
 
 ## Inspect and keep work
 
-- `sweep` (or `sweep status`) lists workspaces, branch, path, size and expiry
-  or reason to keep them. `sweep --json` prints the same rows as JSON; in
-  Nushell, `sweep --json | from json` gives a sortable table. `eligible_at`
-  estimates when the three idle days are met, even if a Git dependency still
-  blocks removal. `due` is the scheduled cleanup time when no blocker remains.
+- `sweep` (or `sweep status`) lists everything sweep manages, one row per
+  workspace, build directory, Trash folder or cache, with its category, size,
+  branch, path and expiry or reason to keep it. `--only` narrows it to some of
+  `workspaces`, `builds`, `trash` and `caches`, comma-separated. `sweep --json`
+  prints the same rows as JSON with a `category` field; in Nushell,
+  `sweep --json | from json` gives a sortable table. `eligible_at` estimates
+  when the retention is met, even if a Git dependency still blocks removal.
+  `due` is the scheduled cleanup time when no blocker remains. Trash and cache
+  rows group the files that expire on the same day.
 - `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`.
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also
   keeps a worktree indefinitely.
-- `sweep clean 1h --dry-run` previews all managed scratch directories and
-  worktrees idle for at least an hour, including `~/dev/scratch` and T3 scratch.
-  Remove `--dry-run` to confirm cleanup. Other ages include `30m`, `6hr`, `2d`,
-  and `today`; omit the age for the same retention as the hourly run.
-  Sweep shows eligible workspaces it cannot save. After confirmation it takes
-  the shared lock and rechecks the confirmed list and any new holds. An hourly
-  run skips a busy lock and tries again at its next scheduled time.
-  For explicit removal outside sweep, use the normal Git worktree or filesystem
-  command after verifying the target and any unsaved changes.
-- `sweep clean --within 3d --dry-run` previews bringing forward the workspaces
-  in the hourly forecast's “Within 3 days” group. Remove `--dry-run` to
-  confirm. `--within` matches an upcoming cleanup time; `AGE` matches time
-  already idle. The two options cannot be combined.
+- `sweep clean --dry-run` previews what the hourly run would remove now, in
+  every category; drop `--dry-run` to confirm, or pass `--yes` to skip the
+  question. `--only` narrows it. Sweep shows eligible workspaces it cannot
+  save. After confirmation it takes the shared lock, rechecks the confirmed
+  list and any new holds, and reports the space the filesystem gained. An
+  hourly run skips a busy lock and tries again at its next scheduled time.
+  For explicit removal outside sweep, use the normal Git worktree or
+  filesystem command after verifying the target and any unsaved changes.
+- `sweep clean --within 3d --dry-run` previews bringing forward everything in
+  the forecast's “3 days” group. `--within` matches an upcoming cleanup time.
+- `sweep clean --only workspaces --older-than 1h` replaces one category's
+  retention with an age (`30m`, `6hr`, `2d` or `today`); it needs exactly one
+  `--only` category and cannot be combined with `--within`. Ownership, lock
+  and process checks still apply.
 
 ## Cleanup and recovery
 
@@ -36,8 +47,8 @@ leave T3's worktree cleanup rules unset.
   a settled T3 owner or none (including `~/dev/scratch`), T3 workspaces whose
   thread is gone, OpenCode worktrees, and linked worktrees under `~/dev`.
   Owner activity restarts the three days. Active owners and unreadable owner
-  state keep the workspace. An explicit
-  `sweep clean AGE` overrides the idle period; ownership checks still apply.
+  state keep the workspace. `--older-than` overrides the idle period;
+  ownership checks still apply.
   While T3's server is down, its threads cannot be checked, so every
   workspace a thread is bound to stays. `sweep clean --t3-offline` reads them
   from T3's database instead: an unfinished run or unresolved request keeps
@@ -124,24 +135,39 @@ leave T3's worktree cleanup rules unset.
   directory or an open file inside keeps the directory. Sweep restores the
   holding folder's time after deleting, so the workspace's own three idle
   days continue.
-- `sweep builds --dry-run` previews and lists why each other workspace keeps
-  its builds; `sweep builds 2h` uses a different idle time. Run without
-  `--dry-run` to confirm, or with `--yes` for no prompt.
+- `sweep --only builds` lists each build directory with when it goes or why
+  it stays; `sweep clean --only builds --older-than 2h` uses a different idle
+  time. A build directory inside a workspace that is going itself is not
+  listed separately.
 - Package caches such as `node_modules` stay: on btrfs they mostly share
   extents with the package store, so deleting them frees little.
 
 ## Desktop Trash and caches
 
-On Main and Laptop, `sweep-maintenance.timer` runs daily, separately from
-hourly workspace cleanup. Preview with `sweep trash --dry-run` and
-`sweep caches --dry-run`. Run either without flags to preview and confirm,
-or pass `--yes` for unattended cleanup.
+On workstations the hourly run also prunes these; `sweep clean --only
+trash,caches --dry-run` previews them. They are skipped on network and
+read-only filesystems. Open or hard-linked Bun and Paru files stay in place;
+a whole pnpm store or npm cache stays while a process works in it.
 
-- `sweep trash` uses `gtrash` to prune entries trashed at least seven days
-  ago from the user's XDG Trash and mounted local drives. It uses
-  `.trashinfo` deletion dates; unpaired files stay in Trash.
-- `sweep caches` removes regular Bun `@t@/*.pile` staging files older than
-  seven days. It uses `pacsort` (from Arch's `pacman-contrib`) for package
-  archives at the top level of each Paru clone. It keeps the newest archive
-  per package and architecture and all archives less than seven days old.
-  Open and hard-linked files stay in place. Package builds defer Paru pruning.
+- Trash: entries deleted at least seven days ago, by their `.trashinfo`
+  deletion date, from the user's XDG Trash and each local drive's
+  `.Trash-<uid>` or shared `.Trash/<uid>`. Sweep removes the file, then its
+  record and its `directorysizes` line, and refuses entries that cross into
+  another filesystem. Files without a record, and records without a usable
+  name or date, stay in Trash.
+- Bun: regular `@t@/*.pile` staging files older than seven days, which an
+  interrupted `bun install` leaves behind.
+- Paru: package archives at the top level of each Paru clone, sorted with
+  `pacsort` (from Arch's `pacman-contrib`). The newest archive per package and
+  architecture and every archive less than seven days old stay. A running
+  package build defers this.
+- pnpm: whole stores for store versions the installed pnpm no longer uses
+  (`v<N>` folders with a `files` folder under `$XDG_DATA_HOME/pnpm/store` or
+  `$XDG_CACHE_HOME/pnpm`, other than `pnpm store path`), 30 days after their
+  last change. Without a working `pnpm` sweep keeps them all. A project that
+  pins an older pnpm keeps that store in use, so it stays while the project
+  is active. Stores share files with `node_modules`, so less space comes back
+  than the listed size.
+- npm: the `_cacache` download cache in the folder `npm config get cache`
+  names (`~/.npm` without npm), 30 days after npm last added to it. npm
+  refetches what it needs.

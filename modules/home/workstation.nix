@@ -204,37 +204,9 @@
     Install.WantedBy = [ "timers.target" ];
   };
 
-  systemd.user.services.sweep-maintenance = {
-    Unit.Description = "Prune old desktop Trash and cache files";
-    Service = {
-      Type = "oneshot";
-      ExecStart = "${lib.getExe pkgs.host-tools} sweep maintenance";
-      StateDirectory = "sweep";
-      Environment = [
-        "PATH=/run/current-system/sw/bin:/usr/bin:/bin"
-        "XDG_DATA_HOME=${config.xdg.dataHome}"
-        "XDG_CACHE_HOME=${config.xdg.cacheHome}"
-      ];
-      NoNewPrivileges = true;
-      Nice = 19;
-      IOSchedulingClass = "idle";
-      TimeoutStartSec = "10min";
-    };
-  };
-  systemd.user.timers.sweep-maintenance = {
-    Unit.Description = "Prune desktop Trash and caches daily";
-    Timer = {
-      OnCalendar = "daily";
-      RandomizedDelaySec = "30min";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-  home.activation.sweepMaintenanceTimer = lib.hm.dag.entryAfter [ "reloadSystemd" ] ''
-    if ${pkgs.systemd}/bin/systemctl --user show-environment >/dev/null 2>&1; then
-      run ${pkgs.systemd}/bin/systemctl --user start --no-block sweep-maintenance.timer
-    fi
-  '';
+  # Workstations also let the hourly sweep prune desktop Trash and package
+  # caches; other hosts run it for workspaces and builds only.
+  programs.agent-tools.sweepDesktop = true;
 
   # The daemon loads the key on startup; wait for sops-nix to install it.
   systemd.user.services.atuin-daemon = lib.mkIf config.programs.atuin.daemon.enable {

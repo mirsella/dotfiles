@@ -1,10 +1,12 @@
-//! `sweep`: the agent workspace cleanup. The hourly `sweep` user timer runs
-//! `sweep auto`; the other commands inspect and steer it by hand.
+//! `sweep`: the disk cleanup for agent work. The hourly `sweep` user timer
+//! runs `sweep auto`; the other commands inspect and steer it by hand.
 //!
-//! It covers task scratch under ~/dev/scratch, T3's scratch folders and
-//! worktrees, OpenCode's worktrees and linked worktrees under ~/dev. T3's own
-//! worktree cleanup stays disabled so this is the only owner; T3 still prunes
-//! its logs and browser artifacts.
+//! It covers four categories. Workspaces: task scratch under ~/dev/scratch,
+//! T3's scratch folders and worktrees, OpenCode's worktrees and linked
+//! worktrees under ~/dev. T3's own worktree cleanup stays disabled so this is
+//! the only owner; T3 still prunes its logs and browser artifacts. Builds:
+//! Cargo build directories in idle workspaces (`builds`). Trash: desktop
+//! Trash entries (`trash`). Caches: package manager leftovers (`caches`).
 //!
 //! Every command shares one engine. `Sources` lists the candidates and checks
 //! them all in parallel, the ones that need no T3 state while it loads.
@@ -16,7 +18,11 @@
 //! it first blocks, and a failed run one per distinct failure; reported.json in
 //! the state directory remembers what was said.
 mod builds;
-mod maintenance;
+mod caches;
+mod desktop;
+mod listing;
+mod trash;
+mod workspaces;
 
 use crate::{
     attention, monitoring,
@@ -29,6 +35,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
+use listing::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +45,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use workspaces::*;
 
 /// Idle days before any managed workspace goes: agent and ~/dev worktrees,
 /// scratch, and T3 workspaces no thread owns.
@@ -156,7 +164,7 @@ fn report(
             let details: String = failure.chars().take(600).collect();
             let body = format!("{details}\n\nSee journalctl --user -u sweep");
             // Headless hosts have no notification daemon; the journal keeps the details.
-            match monitoring::storage_alert("Agent workspace cleanup failed", &body, true) {
+            match monitoring::storage_alert("Sweep cleanup failed", &body, true) {
                 Ok(()) => reported.failure = Some(failure),
                 Err(error) => eprintln!("Could not show the notification: {error:#}"),
             }
@@ -166,7 +174,7 @@ fn report(
 }
 
 /// The hourly run: remove what is due, then notify about what needs attention.
-fn auto(home: &Path) -> Result<()> {
+fn auto(home: &Path, select: &Select) -> Result<()> {
     let dir = state_dir(home);
     let Some(_lock) = try_lock(&dir)? else {
         println!("Sweep skipped: another sweep command holds the lock.");
@@ -174,19 +182,52 @@ fn auto(home: &Path) -> Result<()> {
     };
     let mut blocked = Vec::new();
     let mut links = BTreeMap::new();
-    let result = (|| -> Result<()> {
-        let keeps = Keeps::load(&dir)?;
-        let cutoff = cutoff(SystemTime::now(), RETENTION_DAYS)?;
-        println!("Checking workspaces for cleanup…");
-        let (sources, result) = cleanup(home, cutoff, &keeps, None, false, false, &mut blocked);
-        links = sources.thread_links(&blocked);
-        let builds = builds::auto(&sources, &keeps);
-        match (result, builds) {
-            (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}\nBuilds: {second:#}")),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(()), builds) => builds.context("Builds"),
+    let mut failures = Vec::new();
+    let cutoff = cutoff(SystemTime::now(), RETENTION_DAYS)?;
+    match Keeps::load(&dir) {
+        Ok(keeps) => {
+            let sources = select.covers(Category::Workspaces).then(|| {
+                println!("Checking workspaces for cleanup…");
+                let (sources, result) = cleanup(
+                    home,
+                    cutoff,
+                    &keeps,
+                    None,
+                    false,
+                    select.t3_offline,
+                    &mut blocked,
+                );
+                links = sources.thread_links(&blocked);
+                failures.extend(result.err().map(|error| format!("{error:#}")));
+                sources
+            });
+            if select.covers(Category::Builds) {
+                let sources = sources.unwrap_or_else(|| {
+                    let mut sources = Sources::list(home, select.t3_offline);
+                    sources.join_t3();
+                    sources
+                });
+                if let Err(error) = builds::auto(&sources, &keeps) {
+                    failures.push(format!("Builds: {error:#}"));
+                }
+            }
         }
-    })();
+        Err(error) => failures.push(format!("{error:#}")),
+    }
+    let now = SystemTime::now();
+    if select.covers(Category::Trash) {
+        match trash::remove(home, None, |_| Some(now)) {
+            Ok(0) => {}
+            Ok(count) => println!("Removed {count} Trash entries."),
+            Err(error) => failures.push(format!("Trash: {error:#}")),
+        }
+    }
+    if select.covers(Category::Caches) {
+        match caches::remove(home, caches::Keep(None), |_, _| Some(now)) {
+            Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+            Err(error) => failures.push(format!("Caches: {error:#}")),
+        }
+    }
     for entry in &blocked {
         println!(
             "Needs attention: {}: {}",
@@ -197,11 +238,14 @@ fn auto(home: &Path) -> Result<()> {
             println!("  T3 threads: {}", links.join(", "));
         }
     }
-    let failure = result.as_ref().err().map(|error| format!("{error:#}"));
-    if let Err(error) = report(home, &blocked, &links, failure) {
+    let failure = (!failures.is_empty()).then(|| failures.join("\n"));
+    if let Err(error) = report(home, &blocked, &links, failure.clone()) {
         eprintln!("Could not record the notifications: {error:#}");
     }
-    result
+    match failure {
+        Some(failure) => bail!("{failure}"),
+        None => Ok(()),
+    }
 }
 
 /// Paths `sweep keep` protects in place, with an optional end in Unix seconds.
@@ -300,49 +344,6 @@ impl Keeps {
     }
 }
 
-/// Discover the removal units without loading session, process, or owner state.
-fn discover(home: &Path) -> (Vec<Candidate>, Vec<String>) {
-    let t3 = home.join(".t3");
-    let lists = [
-        (
-            "task scratch",
-            worktree_prune::folder_candidates(Kind::TaskScratch, &home.join("dev/scratch"), 1),
-        ),
-        (
-            "T3 scratch",
-            worktree_prune::folder_candidates(Kind::T3Scratch, &t3.join("scratch"), 1),
-        ),
-        (
-            "T3 worktrees",
-            worktree_prune::folder_candidates(
-                Kind::T3Worktree,
-                &home.join(worktree_prune::T3_WORKTREES),
-                2,
-            ),
-        ),
-        (
-            "OpenCode worktrees",
-            worktree_prune::folder_candidates(
-                Kind::OpenCode,
-                &home.join(".local/share/opencode/worktree"),
-                2,
-            ),
-        ),
-        (
-            "~/dev worktrees",
-            worktree_prune::dev_candidates(&home.join("dev")),
-        ),
-    ];
-    let (mut candidates, mut failures) = (Vec::new(), Vec::new());
-    for (label, list) in lists {
-        match list {
-            Ok(found) => candidates.extend(found),
-            Err(error) => failures.push(format!("{label}: {error:#}")),
-        }
-    }
-    (candidates, failures)
-}
-
 /// One cleanup at a time: the hourly run and a manual `sweep clean` must not race.
 pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
     let file = lock_file(dir)?;
@@ -371,603 +372,63 @@ fn lock_file(dir: &Path) -> Result<fs::File> {
         .open(dir.join("lock"))?)
 }
 
-/// Check every candidate (only those in `only`, when given), recheck what
-/// passes against fresh owner state and remove it.
-fn cleanup(
-    home: &Path,
-    cutoff: SystemTime,
-    keeps: &Keeps,
-    only: Option<&BTreeMap<PathBuf, (u64, u64)>>,
-    dry_run: bool,
+/// What sweep cleans.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    /// Scratch folders and worktrees idle for three days.
+    Workspaces,
+    /// Cargo build directories in workspaces idle for 12 hours.
+    Builds,
+    /// Desktop Trash entries trashed seven days ago.
+    Trash,
+    /// Bun staging files, superseded Paru archives, unused pnpm stores and
+    /// the npm download cache.
+    Caches,
+}
+
+impl Category {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Workspaces => "workspaces",
+            Self::Builds => "builds",
+            Self::Trash => "trash",
+            Self::Caches => "caches",
+        }
+    }
+}
+
+/// Which categories a command covers.
+#[derive(clap::Args, Clone, Default)]
+pub struct Select {
+    /// Only these categories, comma-separated: workspaces, builds, trash or
+    /// caches. The default is all of them, or the host's own default in
+    /// SWEEP_ONLY.
+    #[arg(
+        long,
+        env = "SWEEP_ONLY",
+        value_delimiter = ',',
+        value_name = "CATEGORIES"
+    )]
+    only: Vec<Category>,
+    /// When T3's server is down, check its threads from T3's database
+    /// instead of keeping every workspace a thread is bound to. A run or
+    /// request T3 never finished still keeps its workspace. A running
+    /// server is always asked directly.
+    #[arg(long)]
     t3_offline: bool,
-    blocked: &mut Vec<Blocked>,
-) -> (Sources, Result<()>) {
-    let now = SystemTime::now();
-    let mut sources = Sources::list(home, t3_offline);
-    let held = keeps.holds(&sources.candidates, now);
-    if let Some(only) = only {
-        sources
-            .candidates
-            .retain(|candidate| only.contains_key(&candidate.path));
-    }
-    let first = sources.first_pass(cutoff, &held);
-    if !dry_run && first.iter().any(|decision| matches!(decision, Ok(Ok(_)))) {
-        sources.refresh();
-    }
-    let candidates = std::mem::take(&mut sources.candidates);
-    let mut reports = BTreeMap::new();
-    let mut watched = Vec::new();
-    let bundles = salvage::bundles(home);
-    let index = state_dir(home).join("saved.json");
-    worktree_prune::confirm(
-        &candidates,
-        first,
-        cutoff,
-        &|candidate, cutoff| {
-            let checked = sources.check(candidate, cutoff)?;
-            if only.is_some_and(|paths| paths[&candidate.path] != checked.identity()) {
-                return Err(worktree_prune::keep("replaced after preview"));
-            }
-            Ok(checked)
-        },
-        dry_run,
-        &mut reports,
-        &|path| salvage::Store {
-            bundles: &bundles,
-            note: sources.note(path),
-            index: &index,
-        },
-        &mut watched,
-    );
-    sources.candidates = candidates;
-    let mut failures = std::mem::take(&mut sources.failures);
-    if !dry_run && let Err(error) = upkeep(home, watched) {
-        failures.push(format!("saved work: {error:#}"));
-    }
-    if !dry_run
-        && let Err(error) =
-            worktree_prune::tidy_opencode(&home.join(".local/share/opencode/worktree"))
-    {
-        failures.push(format!("OpenCode worktrees: {error:#}"));
-    }
-    for (kind, report) in reports {
-        if let Err(error) = report.finish(kind.plural(), dry_run, blocked) {
-            failures.push(format!("{error:#}"));
-        }
-    }
-    let result = if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("{}", failures.join("\n")))
-    };
-    (sources, result)
 }
 
-/// Record which branches to watch, drop saved work
-/// past its time, and delete watched branches the default branch contains.
-fn upkeep(home: &Path, removed: Vec<Watched>) -> Result<()> {
-    let now = salvage::now();
-    let (saved_file, branches_file) = (
-        state_dir(home).join("saved.json"),
-        state_dir(home).join("branches.json"),
-    );
-    let saved: Vec<Saved> = load_json(&saved_file)?;
-    let mut watched: Vec<Watched> = load_json(&branches_file)?;
-    watched.extend(removed);
-    store_json(&saved_file, &salvage::expire(saved, now))?;
-    store_json(&branches_file, &salvage::prune_branches(watched, now))
-}
-
-/// When a workspace goes, as `status` sees it.
-#[derive(Debug)]
-pub(crate) enum When {
-    /// It passes every check now.
-    Now,
-    /// It goes once idle long enough; `blocker` says what will hold it then.
-    Later {
-        blocker: Option<String>,
-    },
-    /// It is idle but holds work the cleanup will not lose.
-    Blocked(String),
-    /// Something uses or holds it; no estimate.
-    Waiting(String),
-    Failed(String),
-}
-
-pub(crate) struct Row {
-    kind: Kind,
-    path: PathBuf,
-    device: u64,
-    identity: Option<(u64, u64)>,
-    when: When,
-    size: Option<u64>,
-    eligible_at: Option<SystemTime>,
-    file_activity: Option<SystemTime>,
-    /// Its owner no longer holds it, so only idleness decides when it goes.
-    settled: bool,
-    branch: Option<String>,
-    /// What removing it saves first.
-    plan: Option<String>,
-}
-
-/// How the first check's verdict turns into a status, with what removing
-/// it saves and whether its owner has settled. A waiting workspace is checked
-/// again as if idle long enough, for an estimate.
-fn classify(
-    sources: &Sources,
-    candidate: &Candidate,
-    first: &Decision<Fingerprint>,
-    held: bool,
-    now: SystemTime,
-) -> Row {
-    let row = |when, checked: Option<&Fingerprint>, owner_settled: bool| Row {
-        kind: candidate.kind,
-        path: candidate.path.clone(),
-        device: candidate.device,
-        identity: checked.map(Fingerprint::identity),
-        when,
-        size: None,
-        eligible_at: None,
-        file_activity: checked.and_then(|check| check.file_activity),
-        settled: checked.is_some() || owner_settled,
-        branch: branch(&candidate.path),
-        plan: checked.and_then(Fingerprint::plan),
-    };
-    let settled = || sources.check_owner(candidate, now, true).is_ok();
-    let blocked = |found: &Kept, idle| {
-        let when = if idle {
-            When::Blocked(found.reason.clone())
-        } else {
-            When::Later {
-                blocker: Some(found.reason.clone()),
-            }
-        };
-        Row {
-            file_activity: found.file_activity,
-            ..row(when, None, settled())
-        }
-    };
-    match first {
-        Ok(Ok(checked)) => row(When::Now, Some(checked), false),
-        Ok(Err(found)) if found.blocker => blocked(found, true),
-        Ok(Err(found)) if held => row(When::Waiting(found.reason.clone()), None, false),
-        Ok(Err(_)) => match decide_once(sources.check(candidate, now)) {
-            Ok(Ok(checked)) => row(When::Later { blocker: None }, Some(&checked), false),
-            Ok(Err(found)) if found.blocker => blocked(&found, false),
-            Ok(Err(found)) => row(When::Waiting(found.reason), None, settled()),
-            Err(error) => row(When::Failed(format!("{error:#}")), None, false),
-        },
-        Err(error) => row(When::Failed(format!("{error:#}")), None, false),
+impl Select {
+    fn covers(&self, category: Category) -> bool {
+        self.only.is_empty() || self.only.contains(&category)
     }
 }
 
-/// When a workspace goes: `retention` after the later of its files' and its
-/// owner's last activity.
-fn eligible_at(
-    retention: Duration,
-    owner: Option<SystemTime>,
-    files: Option<SystemTime>,
-    now: SystemTime,
-) -> SystemTime {
-    files.unwrap_or(now).max(owner.unwrap_or(UNIX_EPOCH)) + retention
-}
-
-/// Sizes from earlier runs, valid while a workspace's activity signal holds.
-#[derive(Default, Serialize, Deserialize)]
-struct Sizes(BTreeMap<PathBuf, (String, u64)>);
-
-/// Estimate when each workspace that waits only on idleness goes, and
-/// measure sizes. Estimates use cheap signs: the owner's last activity, Git's
-/// files and the workspace's own time, or the newest change a check's walk
-/// found. A size is reused while those signs hold; a busy owner moves them.
-/// Waiting workspaces are not walked just for their size: the busy ones hold
-/// the largest build outputs.
-fn measure(
-    rows: &mut [Row],
-    cutoff: SystemTime,
-    now: SystemTime,
-    activity: &[(PathBuf, SystemTime)],
-    dir: &Path,
-) {
-    let file = dir.join("sizes.json");
-    // A damaged cache only costs a rescan.
-    let cached: Sizes = load_json(&file).unwrap_or_default();
-    let mut sizes = Sizes::default();
-    let nanos = |time: Option<SystemTime>| {
-        time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos())
-    };
-    let retention = now.duration_since(cutoff).unwrap_or_default();
-    let mut walks = Vec::new();
-    for (index, row) in rows.iter_mut().enumerate() {
-        if matches!(row.when, When::Failed(_)) {
-            continue;
-        }
-        let scan = tree_scan::remembered(&row.path);
-        // Removals change a workspace's size, though they are not activity.
-        let own = row
-            .path
-            .symlink_metadata()
-            .and_then(|info| info.modified())
-            .ok();
-        let added = tree_scan::last_change(&row.path).ok();
-        let git = row
-            .kind
-            .linked()
-            .then(|| worktree_prune::git_activity(&row.path))
-            .flatten()
-            .map(|(time, _)| time);
-        let owner = activity
-            .iter()
-            .filter(|(path, _)| path.starts_with(&row.path))
-            .map(|(_, time)| *time)
-            .max();
-        if row.settled && matches!(row.when, When::Now | When::Later { .. } | When::Blocked(_)) {
-            let newest = scan.as_ref().map(|scan| scan.newest);
-            let files = [newest, added, git, row.file_activity]
-                .into_iter()
-                .flatten()
-                .max();
-            row.eligible_at = Some(eligible_at(retention, owner, files, now));
-        }
-        let signal = format!("{}:{}:{}", nanos(own), nanos(git), nanos(owner));
-        row.size = scan.and_then(|scan| scan.size).or_else(|| {
-            cached
-                .0
-                .get(&row.path)
-                .filter(|(known, _)| *known == signal)
-                .map(|(_, size)| *size)
-        });
-        match row.size {
-            Some(size) => {
-                sizes.0.insert(row.path.clone(), (signal, size));
-            }
-            None if !matches!(row.when, When::Waiting(_)) => walks.push((index, signal)),
-            None => {}
-        }
-    }
-    let measured = tree_scan::parallel(&walks, |(index, _)| {
-        let row = &rows[*index];
-        let own_git = row.kind.linked().then(|| row.path.join(".git"));
-        tree_scan::complete(&row.path, row.device, own_git.as_deref(), true)
-            .ok()
-            .and_then(|scan| scan.size)
-    });
-    for ((index, signal), size) in walks.into_iter().zip(measured) {
-        if let Some(size) = size {
-            rows[index].size = Some(size);
-            sizes.0.insert(rows[index].path.clone(), (signal, size));
-        }
-    }
-    if let Err(error) = store_json(&file, &sizes) {
-        eprintln!("warning: could not cache sizes: {error:#}");
-    }
-}
-
-/// The branch a checkout or worktree has checked out, read from its HEAD.
-fn branch(path: &Path) -> Option<String> {
-    let dot_git = path.join(".git");
-    let git_dir = match fs::symlink_metadata(&dot_git).ok()? {
-        info if info.is_dir() => dot_git,
-        info if info.is_file() => {
-            let text = fs::read_to_string(&dot_git).ok()?;
-            let dir = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
-            path.join(dir)
-        }
-        _ => return None,
-    };
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    Some(match head.strip_prefix("ref: refs/heads/") {
-        Some(branch) => branch.to_owned(),
-        None => format!("detached {}", head.get(..8).unwrap_or(head)),
-    })
-}
-
-type Loading = std::thread::JoinHandle<Result<t3_cleanup::State>>;
-
-/// Every candidate, and the owner state that guards them.
-pub(crate) struct Sources {
-    t3_base: PathBuf,
-    database: PathBuf,
-    /// T3's state reads in the background: it waits on T3's server.
-    loading: Option<Loading>,
-    t3: Option<t3_cleanup::State>,
-    t3_error: Option<String>,
-    t3_offline: bool,
-    sessions: std::result::Result<Vec<(PathBuf, SystemTime)>, String>,
-    candidates: Vec<Candidate>,
-    failures: Vec<String>,
-    /// Owner-free checks of linked worktrees, run while T3's state loads.
-    prechecked: std::sync::Mutex<HashMap<PathBuf, (SystemTime, Precheck)>>,
-}
-
-impl Sources {
-    /// List every candidate while T3's state starts loading. With
-    /// `t3_offline`, a stopped T3 server's threads come from its database.
-    pub(crate) fn list(home: &Path, t3_offline: bool) -> Self {
-        let base = home.join(".t3");
-        let (loading, t3_error) = match Self::t3_present(&base) {
-            Ok(false) => (None, None),
-            Ok(true) => {
-                let base = base.clone();
-                (
-                    Some(std::thread::spawn(move || {
-                        t3_cleanup::State::read(&base, t3_offline)
-                    })),
-                    None,
-                )
-            }
-            Err(error) => (None, Some(format!("{error:#}"))),
-        };
-        let database = home.join(".local/share/opencode/opencode.db");
-        let sessions =
-            worktree_prune::session_activity(&database).map_err(|error| format!("{error:#}"));
-        let (mut candidates, failures) = discover(home);
-        // Candidates that need T3 state last, so `first_pass` checks the rest while it loads.
-        candidates.sort_by_key(|candidate| candidate.kind.needs_t3());
-        Self {
-            t3_base: base,
-            sessions,
-            database,
-            loading,
-            t3: None,
-            t3_error,
-            t3_offline,
-            candidates,
-            failures,
-            prechecked: Default::default(),
-        }
-    }
-
-    fn t3_present(base: &Path) -> Result<bool> {
-        match base.symlink_metadata() {
-            Ok(_) => {
-                ensure!(
-                    base.metadata()?.is_dir(),
-                    "{} is not a directory",
-                    base.display()
-                );
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("inspect {}", base.display())),
-        }
-    }
-
-    /// Check every candidate once, in parallel, sharing scans. Candidates that
-    /// need no T3 state go first, then the owner-free part of the rest runs
-    /// while it loads: Git's verdict, but no tree walk.
-    pub(crate) fn first_pass(
-        &mut self,
-        cutoff: SystemTime,
-        held: &(dyn Fn(&Path) -> Option<String> + Sync),
-    ) -> Vec<Decision<Fingerprint>> {
-        let _memory = tree_scan::remember();
-        // `list` orders the candidates that need T3 state last.
-        let split = self
-            .candidates
-            .partition_point(|candidate| !candidate.kind.needs_t3());
-        let mut decisions = {
-            let this = &*self;
-            let (early, late) = this.candidates.split_at(split);
-            let decisions =
-                worktree_prune::first_pass(early, cutoff, held, &|candidate, cutoff| {
-                    this.check(candidate, cutoff)
-                });
-            let prechecks = tree_scan::parallel(late, |candidate| {
-                if held(&candidate.path).is_some() {
-                    return None;
-                }
-                let linked = candidate.kind.linked();
-                let precheck = linked
-                    .then(|| worktree_prune::precheck_worktree(&candidate.path, cutoff).ok())
-                    .flatten();
-                // Walk ahead only what nothing but its owner can still keep.
-                let idle = match &precheck {
-                    Some(precheck) => precheck.idle_and_clean(),
-                    None => {
-                        !linked
-                            && tree_scan::last_change(&candidate.path)
-                                .is_ok_and(|time| time < cutoff)
-                    }
-                };
-                if idle {
-                    let own_git = linked.then(|| candidate.path.join(".git"));
-                    let _ = tree_scan::complete(
-                        &candidate.path,
-                        candidate.device,
-                        own_git.as_deref(),
-                        false,
-                    );
-                }
-                precheck.map(|precheck| (cutoff, precheck))
-            });
-            this.prechecked.lock().expect("prechecks poisoned").extend(
-                late.iter()
-                    .zip(prechecks)
-                    .filter_map(|(candidate, precheck)| Some((candidate.path.clone(), precheck?))),
-            );
-            decisions
-        };
-        self.join_t3();
-        if let Some(error) = &self.t3_error {
-            // Keep everything T3 might use when its state cannot be read.
-            self.failures.push(format!("T3 state: {error}"));
-            decisions.extend(self.candidates[split..].iter().map(|candidate| {
-                Ok(Err(Kept {
-                    reason: held(&candidate.path)
-                        .unwrap_or_else(|| "T3's state is unreadable".into()),
-                    blocker: false,
-                    dependency: None,
-                    file_activity: None,
-                }))
-            }));
-        } else {
-            let this = &*self;
-            decisions.extend(worktree_prune::first_pass(
-                &this.candidates[split..],
-                cutoff,
-                held,
-                &|candidate, cutoff| this.check(candidate, cutoff),
-            ));
-        }
-        decisions
-    }
-
-    /// Wait for T3's state; `t3_error` then says whether it loaded.
-    fn join_t3(&mut self) {
-        if let Some(loading) = self.loading.take() {
-            match loading.join() {
-                Ok(Ok(state)) => self.t3 = Some(state),
-                Ok(Err(error)) => self.t3_error = Some(format!("{error:#}")),
-                Err(_) => self.t3_error = Some("reading T3 state panicked".into()),
-            }
-        }
-    }
-
-    /// Every check of one candidate against `cutoff`.
-    pub(crate) fn check(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<Fingerprint> {
-        let Candidate {
-            kind, path, device, ..
-        } = candidate;
-        let checked = match kind {
-            Kind::TaskScratch | Kind::T3Scratch => {
-                self.check_owner(candidate, cutoff, true)?;
-                if *kind == Kind::TaskScratch {
-                    self.check_sessions(path, cutoff)?;
-                }
-                worktree_prune::inspect_tree(path, *device, cutoff, false)?
-            }
-            Kind::T3Worktree | Kind::OpenCode | Kind::Dev => {
-                // A precheck holds only for the cutoff it was made against.
-                let precheck = self
-                    .prechecked
-                    .lock()
-                    .expect("prechecks poisoned")
-                    .remove(path)
-                    .filter(|(at, _)| *at == cutoff)
-                    .map(|(_, precheck)| precheck);
-                worktree_prune::check_worktree(
-                    path,
-                    *device,
-                    cutoff,
-                    || {
-                        self.check_sessions(path, cutoff)?;
-                        self.check_owner(candidate, cutoff, true)
-                    },
-                    precheck,
-                )?
-            }
-        };
-        checked.check_recovery()
-    }
-
-    fn check_sessions(&self, path: &Path, cutoff: SystemTime) -> Result<()> {
-        // A recent OpenCode session keeps the workspace, but its timestamp
-        // alone cannot establish that an owner has settled.
-        let sessions = self
-            .sessions
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("read OpenCode sessions: {error}"))?;
-        worktree_prune::check_sessions(sessions, path, cutoff)
-    }
-
-    /// Keep a workspace its T3 owner still needs. With `settled`, the owner
-    /// must also have settled; otherwise idle since `cutoff` is enough.
-    fn check_owner(&self, candidate: &Candidate, cutoff: SystemTime, settled: bool) -> Result<()> {
-        let Candidate { kind, path, .. } = candidate;
-        if !kind.needs_t3() {
-            return Ok(());
-        }
-        if let Some(error) = &self.t3_error {
-            bail!("T3 state is unreadable: {error}");
-        }
-        match (&self.t3, kind) {
-            (Some(state), _) if settled => state.check(path, cutoff.into(), *kind),
-            (Some(state), _) => state.idle(path, cutoff.into(), *kind),
-            (None, Kind::TaskScratch | Kind::Dev) => Ok(()),
-            (None, _) => bail!("T3 state was not read"),
-        }
-    }
-
-    /// Re-read owner state right before removals.
-    pub(crate) fn refresh(&mut self) {
-        self.sessions =
-            worktree_prune::session_activity(&self.database).map_err(|error| format!("{error:#}"));
-        let refreshed = match &mut self.t3 {
-            Some(state) => state.refresh(),
-            None if self.t3_error.is_none() => {
-                Self::t3_present(&self.t3_base).and_then(|present| {
-                    if present {
-                        self.t3 = Some(t3_cleanup::State::read(&self.t3_base, self.t3_offline)?);
-                    }
-                    Ok(())
-                })
-            }
-            None => Ok(()),
-        };
-        if let Err(error) = refreshed {
-            self.t3 = None;
-            self.t3_error = Some(format!("{error:#}"));
-        }
-    }
-
-    /// When owners last used each workspace, for estimates.
-    fn activity(&self) -> Vec<(PathBuf, SystemTime)> {
-        let mut activity = self
-            .t3
-            .as_ref()
-            .map(t3_cleanup::State::activity)
-            .unwrap_or_default();
-        if let Ok(sessions) = &self.sessions {
-            activity.extend(sessions.iter().cloned());
-        }
-        activity
-    }
-
-    /// What a saved WIP commit notes about its workspace: the T3 threads behind it.
-    fn note(&self, path: &Path) -> String {
-        self.t3
-            .as_ref()
-            .map(|state| state.thread_links(path, THREAD_LINKS))
-            .filter(|links| !links.is_empty())
-            .map_or_else(String::new, |links| {
-                format!("T3 threads: {}", links.join(", "))
-            })
-    }
-
-    /// The T3 threads behind each blocked workspace that has any.
-    fn thread_links(&self, blocked: &[Blocked]) -> BTreeMap<PathBuf, Vec<String>> {
-        let Some(state) = &self.t3 else {
-            return BTreeMap::new();
-        };
-        blocked
-            .iter()
-            .map(|entry| {
-                (
-                    entry.path.clone(),
-                    state.thread_links(&entry.path, THREAD_LINKS),
-                )
-            })
-            .filter(|(_, links)| !links.is_empty())
-            .collect()
-    }
-}
-
-#[derive(clap::Args)]
-pub struct Prune {
-    /// Apply the retention policy without prompting.
-    #[arg(short, long)]
-    yes: bool,
-    /// Preview the retention policy without deleting anything.
-    #[arg(short = 'n', long, conflicts_with = "yes")]
-    dry_run: bool,
-}
-
-/// Options for the workspace listing, `sweep` or `sweep status`.
-#[derive(clap::Args)]
+/// Options for the listing, `sweep` or `sweep status`.
+#[derive(clap::Args, Clone)]
 pub struct List {
+    #[command(flatten)]
+    select: Select,
     /// Emit a JSON array instead of the human-readable table.
     ///
     /// Paths are relative to HOME. Sizes sum allocated file blocks in bytes;
@@ -975,41 +436,72 @@ pub struct List {
     /// are estimated RFC 3339 timestamps. Unavailable values are null. Check
     /// stderr for discovery warnings; a listing can be incomplete.
     ///
+    /// `category` is workspaces, builds, trash or caches; `kind` says what
+    /// the row is within it. Trash and cache rows group what comes due on
+    /// one day in one folder.
+    ///
     /// States:
     ///   due      Eligible now.
     ///   later    Not idle long enough yet.
     ///   held     Not idle long enough yet, with an issue that would block cleanup.
     ///   blocked  Idle long enough, but needs attention.
     ///   waiting  Kept by an active owner, a lock, or a hold.
-    ///   error    Could not check the workspace.
+    ///   error    Could not check it.
     #[arg(long, verbatim_doc_comment)]
     json: bool,
 }
 
+/// Options for `sweep clean`.
+#[derive(clap::Args)]
+pub struct Clean {
+    #[command(flatten)]
+    select: Select,
+    /// Bring forward what the hourly timer is forecast to remove within this
+    /// duration, such as 1d or 3d.
+    #[arg(long, value_name = "DURATION")]
+    within: Option<String>,
+    /// Remove what is older than this instead of the usual retention, such
+    /// as 30m, 6hr, 2d or 1d12h; `today` means since local midnight. Needs a
+    /// single --only category.
+    #[arg(long, value_name = "AGE", conflicts_with = "within")]
+    older_than: Option<String>,
+    /// Remove without prompting.
+    #[arg(short, long)]
+    yes: bool,
+    /// Show what would go without removing anything.
+    #[arg(short = 'n', long, conflicts_with = "yes")]
+    dry_run: bool,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// List each workspace's estimated cleanup time or the reason it stays.
+    /// List what sweep removes, with its estimated time or why it stays.
     ///
     /// Same as `sweep` with no subcommand. The listing shows what the hourly
-    /// timer would do. It does not remove any workspaces. For a different idle
-    /// threshold, use `sweep clean AGE --dry-run`.
+    /// timer would do; it removes nothing.
     Status(List),
-    /// Preview or remove eligible idle workspaces.
+    /// Preview or remove what is due: idle workspaces, build directories of
+    /// idle workspaces, old Trash entries and package manager leftovers.
     ///
-    /// With no AGE, use the same retention as the hourly timer. Supplying AGE
-    /// sets one idle threshold for all managed scratch directories and worktrees
-    /// for this run, including T3 scratch and ~/dev/scratch. Cleanup still
-    /// respects active use, Git worktree locks, and `sweep keep` holds.
+    /// Without options, apply the hourly timer's retention to every
+    /// category. Narrow it with --only, bring forecasts forward with
+    /// --within, or set one age for a single category with --older-than:
+    ///   sweep clean --dry-run
+    ///   sweep clean --within 3d --dry-run
+    ///   sweep clean --only workspaces --older-than 1h --dry-run
+    ///   sweep clean --only builds,caches
     ///
-    /// Use --within to bring forward workspaces from the `sweep` forecast,
-    /// for example `sweep clean --within 3d --dry-run`.
+    /// Retention: workspaces go after 3 idle days and their build
+    /// directories after 12 idle hours; Trash entries, Bun staging files and
+    /// superseded Paru archives after 7 days; pnpm stores the installed pnpm
+    /// does not use and the npm download cache after 30 days unchanged.
+    /// node_modules folders stay: they mostly share extents with the store.
     ///
     /// Sweep looks at workspace directory timestamps, Git activity, and agent
     /// session activity. Editing a file in place may not reset the idle timer.
-    ///
-    /// Preview first with `sweep clean 1h --dry-run`. Otherwise, sweep shows
-    /// what it plans to remove and asks before proceeding, unless you pass
-    /// --yes. Sweep rechecks workspaces before removal.
+    /// Cleanup respects active use, running builds, Git worktree locks and
+    /// `sweep keep` holds, asks before removing unless you pass --yes, and
+    /// rechecks everything before removal.
     ///
     /// Git branches do not have to be merged. Sweep saves recoverable Git work
     /// locally before removing a workspace, or leaves the workspace alone if it
@@ -1017,64 +509,13 @@ pub enum Command {
     /// files, Git-ignored files, or working-file edits inside a linked
     /// worktree's root `.scratch/`.
     #[command(verbatim_doc_comment)]
-    Clean {
-        /// Minimum idle time, such as 30m, 6hr, 2d or 1d12h. Use `today` for
-        /// workspaces idle since before local midnight.
-        age: Option<String>,
-        /// Select workspaces the hourly timer is forecast to remove within this duration.
-        #[arg(long, value_name = "DURATION", conflicts_with = "age")]
-        within: Option<String>,
-        /// Remove the eligible workspaces without prompting.
-        #[arg(short, long)]
-        yes: bool,
-        /// Show what would go without removing anything.
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-        /// When T3's server is down, check its threads from T3's database
-        /// instead of keeping every workspace a thread is bound to. A run or
-        /// request T3 never finished still keeps its workspace. A running
-        /// server is always asked directly.
-        #[arg(long)]
-        t3_offline: bool,
-    },
-    /// Delete Cargo build directories in workspaces idle for 12 hours.
-    ///
-    /// The hourly timer does this too. It covers every workspace `sweep`
-    /// manages, but keeps the build directories of a workspace whose files,
-    /// Git HEAD, T3 thread or OpenCode session changed within the idle time,
-    /// whose T3 thread runs or waits, that a `sweep keep` hold covers, or that
-    /// a running Cargo build or other process uses. A later build recreates
-    /// what this deletes. Package caches such as node_modules are left alone:
-    /// they mostly share extents with the package store.
-    #[command(verbatim_doc_comment)]
-    Builds {
-        /// Minimum idle time, such as 30m, 6hr or 2d; the default is 12h.
-        age: Option<String>,
-        #[command(flatten)]
-        prune: Prune,
-        /// When T3's server is down, check its threads from T3's database
-        /// instead of keeping every workspace a thread is bound to.
-        #[arg(long)]
-        t3_offline: bool,
-    },
-    /// Prune XDG Trash entries deleted at least seven days ago.
-    Trash {
-        #[command(flatten)]
-        prune: Prune,
-    },
-    /// Prune stale Bun staging files and superseded Paru package archives.
-    Caches {
-        #[command(flatten)]
-        prune: Prune,
-    },
-    #[command(hide = true)]
-    Maintenance,
+    Clean(Clean),
     /// Hold a workspace in place, or list current holds.
     ///
     /// PATH must exist and be a managed workspace or a file or directory inside
     /// one. A symlink hold protects the link, not its target. Holding a file or
-    /// subdirectory protects the whole workspace from both `sweep clean` and
-    /// hourly cleanup. Nothing is copied or moved.
+    /// subdirectory protects the whole workspace and its build directories
+    /// from both `sweep clean` and hourly cleanup. Nothing is copied or moved.
     ///
     /// Run `sweep keep` with no PATH to list the held paths and their expiry.
     /// A hold lasts until `sweep unkeep PATH` unless you pass --for. Running
@@ -1119,18 +560,15 @@ Examples:
     /// scratch artifacts.
     #[command(verbatim_doc_comment)]
     Wip,
-    /// Run the same cleanup as the hourly timer, without prompting.
-    ///
-    /// Removes workspaces eligible under the standard retention policy and
-    /// reports new blockers. To preview the same policy without removing
-    /// anything, run `sweep clean --dry-run` instead.
-    #[command(verbatim_doc_comment)]
-    Auto,
+    /// The hourly timer's run: `sweep clean --yes` that also notifies about
+    /// workspaces that need attention. `--only` leaves out categories a host
+    /// handles elsewhere, such as a longer Trash retention.
+    #[command(hide = true)]
+    Auto(Select),
     /// Show one attention notification and run its buttons; `auto` starts it.
     #[command(hide = true)]
     Notify { request: PathBuf },
 }
-
 /// A duration such as `30m`, `1h`, `2d`, `1w` or `1d12h`.
 pub(crate) fn parse_duration(text: &str) -> Result<Duration> {
     let text = text.trim().to_ascii_lowercase();
@@ -1181,178 +619,6 @@ fn parse_age(text: &str, now: SystemTime) -> Result<SystemTime> {
         .context("duration reaches before 1970")
 }
 
-fn human_size(bytes: u64) -> String {
-    let units = ["B", "K", "M", "G", "T"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < units.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes}B")
-    } else {
-        format!("{value:.1}{}", units[unit])
-    }
-}
-
-fn human_span(span: Duration) -> String {
-    let minutes = span.as_secs().div_ceil(60);
-    let (days, hours, minutes) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
-    match (days, hours) {
-        (0, 0) => format!("{minutes}m"),
-        (0, _) => format!("{hours}h {minutes:02}m"),
-        _ => format!("{days}d {hours}h"),
-    }
-}
-
-fn hour_start(time: SystemTime) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(unix(time) / 3_600 * 3_600)
-}
-
-/// Eligibility requires activity strictly older than the cutoff.
-fn next_run(after: SystemTime) -> SystemTime {
-    hour_start(after) + Duration::from_secs(3_600)
-}
-
-fn forecast(row: &Row, now: SystemTime) -> Option<SystemTime> {
-    match row.when {
-        When::Now => Some(next_run(now)),
-        When::Later { blocker: None } => first_eligible_run(row, now),
-        _ => None,
-    }
-}
-
-fn first_eligible_run(row: &Row, now: SystemTime) -> Option<SystemTime> {
-    row.eligible_at.map(|time| next_run(time.max(now)))
-}
-
-fn when_label(row: &Row, now: SystemTime) -> String {
-    match &row.when {
-        When::Now => "next run".into(),
-        When::Later { blocker } => {
-            let span =
-                first_eligible_run(row, now).map(|due| due.duration_since(now).unwrap_or_default());
-            match (blocker, span) {
-                (None, Some(span)) => format!("in {}", human_span(span)),
-                (None, None) => "next run".into(),
-                (Some(_), Some(span)) => format!("held in {}", human_span(span)),
-                (Some(_), None) => "blocked".into(),
-            }
-        }
-        When::Blocked(_) => "blocked".into(),
-        When::Waiting(_) => "waiting".into(),
-        When::Failed(_) => "error".into(),
-    }
-}
-
-/// Why a row stays, or what will hold it once due, with `home/` stripped.
-fn row_reason(row: &Row, home: &Path) -> Option<String> {
-    let reason = match &row.when {
-        When::Later {
-            blocker: Some(reason),
-        }
-        | When::Blocked(reason)
-        | When::Waiting(reason)
-        | When::Failed(reason) => reason,
-        _ => return None,
-    };
-    Some(reason.replace(&format!("{}/", home.display()), ""))
-}
-
-/// The rows as JSON for `sweep --json`: sizes in bytes, `due` as the
-/// RFC 3339 time of the hourly run that removes it, when there is one.
-/// `eligible_at` estimates when idleness suffices, even if a blocker remains.
-fn json_rows(rows: &[&Row], home: &Path, now: SystemTime) -> Value {
-    let rows = rows
-        .iter()
-        .map(|row| {
-            let state = match &row.when {
-                When::Now => "due",
-                When::Later { blocker: None } => "later",
-                When::Later { blocker: Some(_) } => "held",
-                When::Blocked(_) => "blocked",
-                When::Waiting(_) => "waiting",
-                When::Failed(_) => "error",
-            };
-            let due = forecast(row, now);
-            json!({
-                "state": state,
-                "due": due.map(|due| DateTime::<Local>::from(due).to_rfc3339()),
-                "eligible_at": row.eligible_at.map(|time| DateTime::<Local>::from(time).to_rfc3339()),
-                "size": row.size,
-                "kind": row.kind.label(),
-                "branch": row.branch,
-                "path": relative(&row.path, home),
-                "reason": row_reason(row, home),
-                "saves": row.plan,
-            })
-        })
-        .collect();
-    Value::Array(rows)
-}
-
-fn print_rows(rows: &[&Row], home: &Path, now: SystemTime, confirming: bool) {
-    let branches: Vec<String> = rows
-        .iter()
-        .map(|row| row.branch.clone().unwrap_or_else(|| "-".into()))
-        .collect();
-    let width = branches
-        .iter()
-        .map(|branch| branch.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("BRANCH".len());
-    println!(
-        "{:<16} {:<16} {:>7}  {:<18} {:<width$}  PATH (from ~)",
-        "GOES", "ELIGIBLE (LOCAL)", "SIZE", "KIND", "BRANCH"
-    );
-    for (row, branch) in rows.iter().zip(&branches) {
-        let size = row.size.map_or("-".into(), human_size);
-        let eligible = row.eligible_at.map_or("-".into(), |time| {
-            DateTime::<Local>::from(time)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        });
-        let goes = if confirming {
-            "if confirmed".into()
-        } else {
-            when_label(row, now)
-        };
-        println!(
-            "{goes:<16} {eligible:<16} {size:>7}  {:<18} {branch:<width$}  {}",
-            row.kind.label(),
-            relative(&row.path, home)
-        );
-        let prefix = match &row.when {
-            When::Later { .. } => "then needs attention: ",
-            When::Blocked(_) => "needs attention: ",
-            _ => "",
-        };
-        if let Some(reason) = row_reason(row, home) {
-            println!("{:<39}↳ {prefix}{reason}", "");
-        } else if let Some(plan) = &row.plan {
-            println!("{:<39}↳ {plan}", "");
-        }
-    }
-}
-
-/// Order: due now, then by due time, then needing attention, then waiting.
-fn sorted(rows: &[Row]) -> Vec<&Row> {
-    let mut rows: Vec<_> = rows.iter().collect();
-    rows.sort_by_key(|row| {
-        let rank = match row.when {
-            When::Now => 0,
-            When::Later { .. } => 1,
-            When::Blocked(_) => 2,
-            When::Waiting(_) => 3,
-            When::Failed(_) => 4,
-        };
-        (rank, row.eligible_at, row.path.clone())
-    });
-    rows
-}
-
 fn confirm(question: &str) -> Result<bool> {
     ensure!(
         std::io::stdin().is_terminal(),
@@ -1365,43 +631,71 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
-/// Classify every candidate against `cutoff`, sizes and estimates included.
-fn survey(
+/// Rows for everything `select` covers. `older` replaces the retention of
+/// the one category `--older-than` applies to.
+fn gather(
     home: &Path,
-    cutoff: SystemTime,
+    select: &Select,
     keeps: &Keeps,
     now: SystemTime,
-    t3_offline: bool,
+    older: Option<Duration>,
 ) -> Result<Vec<Row>> {
-    // Checks, estimates and sizes share one scan per workspace.
+    // Workspace checks, build checks, estimates and sizes share one scan per workspace.
     let _scans = tree_scan::remember();
-    let mut sources = Sources::list(home, t3_offline);
-    let held = keeps.holds(&sources.candidates, now);
-    let first = sources.first_pass(cutoff, &held);
-    let checked: Vec<_> = sources.candidates.iter().zip(&first).collect();
-    let mut rows = tree_scan::parallel(&checked, |(candidate, decision)| {
-        classify(
-            &sources,
-            candidate,
-            decision,
-            held(&candidate.path).is_some(),
-            now,
-        )
-    });
-    measure(
-        &mut rows,
-        cutoff,
-        now,
-        &sources.activity(),
-        &state_dir(home),
-    );
-    for failure in &sources.failures {
-        eprintln!("warning: {failure}");
+    let since = |retention: Duration| {
+        now.checked_sub(retention)
+            .context("age reaches before 1970")
+    };
+    let mut rows = Vec::new();
+    let mut sources = None;
+    if select.covers(Category::Workspaces) {
+        let cutoff = match older {
+            Some(older) => since(older)?,
+            None => cutoff(now, RETENTION_DAYS)?,
+        };
+        let (listed, found) = survey(home, cutoff, keeps, now, select.t3_offline)?;
+        sources = Some(listed);
+        rows = found;
+    }
+    if select.covers(Category::Builds) {
+        let sources = sources.unwrap_or_else(|| {
+            let mut sources = Sources::list(home, select.t3_offline);
+            sources.join_t3();
+            for failure in &sources.failures {
+                eprintln!("warning: {failure}");
+            }
+            sources
+        });
+        // A workspace that goes now takes its build directories with it.
+        let going: BTreeSet<&Path> = rows
+            .iter()
+            .filter(|row| matches!(row.what, What::Workspace(_)) && matches!(row.when, When::Now))
+            .map(|row| row.path.as_path())
+            .collect();
+        let found = builds::rows(&sources, keeps, older, now, &going)?;
+        rows.extend(found);
+    }
+    if select.covers(Category::Trash) {
+        match trash::items(home, older) {
+            Ok(items) => rows.extend(item_rows(&items, now)),
+            Err(error) => eprintln!("warning: Trash: {error:#}"),
+        }
+    }
+    if select.covers(Category::Caches) {
+        match caches::items(home, caches::Keep(older)) {
+            Ok((items, failures)) => {
+                rows.extend(item_rows(&items, now));
+                for failure in failures {
+                    eprintln!("warning: caches: {failure}");
+                }
+            }
+            Err(error) => eprintln!("warning: caches: {error:#}"),
+        }
     }
     Ok(rows)
 }
 
-fn status(home: &Path, json: bool) -> Result<()> {
+fn status(home: &Path, list: &List) -> Result<()> {
     // The listing only reads, so a reader that closes the pipe early
     // (`sweep | head`) can end it quietly, as coreutils do, instead of making
     // println! panic on EPIPE.
@@ -1409,9 +703,9 @@ fn status(home: &Path, json: bool) -> Result<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
-    let rows = survey(home, cutoff(now, RETENTION_DAYS)?, &keeps, now, false)?;
+    let rows = gather(home, &list.select, &keeps, now, None)?;
     let rows = sorted(&rows);
-    if json {
+    if list.json {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
         return Ok(());
     }
@@ -1443,44 +737,71 @@ fn status(home: &Path, json: bool) -> Result<()> {
         count(|when| matches!(when, When::Waiting(_))),
     );
     println!(
-        "Workspaces go after {RETENTION_DAYS} idle days. Preview with `sweep clean --dry-run` \
-         or bring forward a forecast with `sweep clean --within 3d --dry-run`. Use `sweep keep PATH` to hold the workspace containing PATH."
+        "Workspaces go after {RETENTION_DAYS} idle days and their build directories after {} \
+         idle hours; Trash entries and Bun and Paru leftovers after {} days; unused pnpm stores \
+         and the npm cache after {} days. Preview with `sweep clean --dry-run`, bring forecasts \
+         forward with `--within 3d`, narrow either with `--only`. Use `sweep keep PATH` to hold \
+         the workspace containing PATH.",
+        builds::IDLE.as_secs() / 3600,
+        trash::DAYS,
+        caches::UNUSED_DAYS,
     );
     Ok(())
 }
 
-fn clean(
-    home: &Path,
-    age: Option<&str>,
-    within: Option<&str>,
-    yes: bool,
-    dry_run: bool,
-    t3_offline: bool,
-) -> Result<()> {
+fn clean(home: &Path, options: &Clean) -> Result<()> {
+    let select = &options.select;
     let now = SystemTime::now();
-    let deadline = within
+    let deadline = options
+        .within
+        .as_deref()
         .map(|text| {
             let span = parse_duration(text)?;
             ensure!(!span.is_zero(), "forecast duration must be positive");
             now.checked_add(span).context("forecast duration too long")
         })
         .transpose()?;
-    let idle_since = match age {
-        Some(age) => parse_age(age, now)?,
-        None => cutoff(now, RETENTION_DAYS)?,
-    };
+    let older = options
+        .older_than
+        .as_deref()
+        .map(|text| {
+            ensure!(
+                select.only.len() == 1,
+                "--older-than sets the age for one category; add --only workspaces, builds, \
+                 trash or caches"
+            );
+            Ok(now
+                .duration_since(parse_age(text, now)?)
+                .unwrap_or_default())
+        })
+        .transpose()?;
     let dir = state_dir(home);
-    println!("Checking scratch directories and worktrees for cleanup…");
-    if let Some(within) = within {
-        println!("Selecting workspaces forecast to go within {within}.");
+    println!("Checking what can go…");
+    if let Some(within) = &options.within {
+        println!("Selecting what is forecast to go within {within}.");
     }
     let keeps = Keeps::load(&dir)?;
-    let rows = survey(home, idle_since, &keeps, now, t3_offline)?;
+    let rows = gather(home, select, &keeps, now, older)?;
     let (due, excluded): (Vec<_>, Vec<_>) =
         sorted(&rows).into_iter().partition(|row| match deadline {
             Some(deadline) => forecast(row, now).is_some_and(|due| due <= deadline),
             None => matches!(row.when, When::Now),
         });
+    // A workspace that goes takes its build directories with it.
+    let workspaces: Vec<&Path> = due
+        .iter()
+        .filter(|row| matches!(row.what, What::Workspace(_)))
+        .map(|row| row.path.as_path())
+        .collect();
+    let due: Vec<&Row> = due
+        .into_iter()
+        .filter(|row| {
+            !matches!(row.what, What::Build)
+                || !workspaces
+                    .iter()
+                    .any(|workspace| row.path.starts_with(workspace))
+        })
+        .collect();
     for row in &excluded {
         let reason = match &row.when {
             When::Failed(reason) => reason,
@@ -1501,34 +822,48 @@ fn clean(
     }
     if due.is_empty() {
         if deadline.is_some() {
-            println!("No workspaces in that forecast can go.");
+            println!("Nothing in that forecast can go.");
         } else {
-            println!("Nothing idle that long can go.");
+            println!("Nothing can go now.");
         }
         return Ok(());
     }
     print_rows(&due, home, now, true);
     let bytes: u64 = due.iter().filter_map(|row| row.size).sum();
-    let noun = if due.len() == 1 {
-        "workspace"
-    } else {
-        "workspaces"
-    };
     let question = format!(
-        "Remove {} {noun} ({} in file blocks, including shared blocks)?",
-        due.len(),
+        "Remove {} ({} in file blocks, including shared blocks)?",
+        summary(&due),
         human_size(bytes)
     );
-    if dry_run {
+    if options.dry_run {
         println!("\n{question} Not removing: dry run.");
         return Ok(());
     }
-    if !yes && !confirm(&format!("\n{question}"))? {
+    if !options.yes && !confirm(&format!("\n{question}"))? {
         println!("Nothing removed.");
         return Ok(());
     }
-    let paths = due
+    let _lock = if let Some(lock) = try_lock(&dir)? {
+        lock
+    } else {
+        println!("Waiting for the current sweep command to finish…");
+        lock(&dir)?
+    };
+    let keeps = Keeps::load(&dir)?;
+    let available_before = available(home);
+    // Apply the usual retention as of the last hourly slot in the forecast.
+    // Never let activity after the preview count as idle.
+    let idle_since = |retention: Duration| -> Result<SystemTime> {
+        let reference = deadline.map_or(now, hour_start);
+        Ok(reference
+            .checked_sub(retention)
+            .context("retention reaches before 1970")?
+            .min(now))
+    };
+    let mut failures = Vec::new();
+    let workspaces = due
         .iter()
+        .filter(|row| matches!(row.what, What::Workspace(_)))
         .map(|row| {
             Ok((
                 row.path.clone(),
@@ -1537,34 +872,108 @@ fn clean(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let _lock = if let Some(lock) = try_lock(&dir)? {
-        lock
-    } else {
-        println!("Waiting for the current sweep command to finish…");
-        lock(&dir)?
-    };
-    let keeps = Keeps::load(&dir)?;
-    println!("Rechecking {} confirmed workspaces…", paths.len());
-    // Apply the usual retention as of the last hourly slot in the forecast.
-    // Never let activity after the preview count as idle.
-    let idle_since = match deadline {
-        Some(deadline) => cutoff(hour_start(deadline), RETENTION_DAYS)?.min(now),
-        None => idle_since,
-    };
-    let mut blocked = Vec::new();
-    let (_, result) = cleanup(
-        home,
-        idle_since,
-        &keeps,
-        Some(&paths),
-        false,
-        t3_offline,
-        &mut blocked,
-    );
-    for entry in &blocked {
-        println!("Kept {}: {}", entry.path.display(), entry.reason);
+    if !workspaces.is_empty() {
+        println!("Rechecking {} confirmed workspaces…", workspaces.len());
+        let retention = older.unwrap_or(Duration::from_secs(RETENTION_DAYS.saturating_mul(86_400)));
+        let mut blocked = Vec::new();
+        let (_, result) = cleanup(
+            home,
+            idle_since(retention)?,
+            &keeps,
+            Some(&workspaces),
+            false,
+            select.t3_offline,
+            &mut blocked,
+        );
+        for entry in &blocked {
+            println!("Kept {}: {}", entry.path.display(), entry.reason);
+        }
+        failures.extend(result.err().map(|error| format!("{error:#}")));
     }
-    result
+    let chosen: BTreeSet<PathBuf> = due
+        .iter()
+        .filter(|row| row.what == What::Build)
+        .map(|row| row.path.clone())
+        .collect();
+    if !chosen.is_empty() {
+        let cutoff = idle_since(older.unwrap_or(builds::IDLE))?;
+        if let Err(error) = builds::clean(home, &keeps, cutoff, &chosen, select.t3_offline) {
+            failures.push(format!("Builds: {error:#}"));
+        }
+    }
+    let limits = limits(&due);
+    let limit = |what: What, group: &Path| limits.get(&(what, group.to_owned())).copied();
+    if due.iter().any(|row| row.what == What::Trash) {
+        match trash::remove(home, older, |trash| limit(What::Trash, trash)) {
+            Ok(count) => println!("Removed {count} Trash entries."),
+            Err(error) => failures.push(format!("Trash: {error:#}")),
+        }
+    }
+    if due
+        .iter()
+        .any(|row| row.what.category() == Category::Caches)
+    {
+        match caches::remove(home, caches::Keep(older), limit) {
+            Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+            Err(error) => failures.push(format!("Caches: {error:#}")),
+        }
+    }
+    if let (Some(before), Some(after)) = (available_before, available(home))
+        && after > before
+    {
+        println!(
+            "Freed {} on {}'s filesystem.",
+            human_size(after - before),
+            home.display()
+        );
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// What the chosen rows remove, such as `2 workspaces, 1 build directory`.
+fn summary(rows: &[&Row]) -> String {
+    let count = |category: Category| {
+        rows.iter()
+            .filter(|row| row.what.category() == category)
+            .count()
+    };
+    let counted = |count: usize, one: &str, many: &str| {
+        (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many }))
+    };
+    [
+        counted(count(Category::Workspaces), "workspace", "workspaces"),
+        counted(
+            count(Category::Builds),
+            "build directory",
+            "build directories",
+        ),
+        (count(Category::Trash) > 0).then(|| "old Trash entries".to_owned()),
+        (count(Category::Caches) > 0).then(|| "package cache leftovers".to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// Space available to this user on the filesystem holding `path`, after the
+/// filesystem commits pending frees.
+fn available(path: &Path) -> Option<u64> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: the descriptor stays open for the call. Btrfs frees deleted
+    // extents only when the transaction commits; syncfs commits it.
+    unsafe { libc::syncfs(file.as_raw_fd()) };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and statvfs fills `stat` on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs succeeded.
+    let stat = unsafe { stat.assume_init() };
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 fn keep(home: &Path, path: Option<&Path>, duration: Option<&str>) -> Result<()> {
@@ -1691,33 +1100,12 @@ fn unkeep(home: &Path, path: &Path) -> Result<()> {
 pub fn run(command: Option<Command>, list: List) -> Result<()> {
     let home = fs::canonicalize(std::env::var_os("HOME").context("HOME is unset")?)?;
     match command.unwrap_or(Command::Status(list)) {
-        Command::Status(List { json }) => status(&home, json),
-        Command::Clean {
-            age,
-            within,
-            yes,
-            dry_run,
-            t3_offline,
-        } => clean(
-            &home,
-            age.as_deref(),
-            within.as_deref(),
-            yes,
-            dry_run,
-            t3_offline,
-        ),
-        Command::Builds {
-            age,
-            prune,
-            t3_offline,
-        } => builds::run(&home, age.as_deref(), prune, t3_offline),
-        Command::Trash { prune } => maintenance::trash(&home, prune),
-        Command::Caches { prune } => maintenance::caches(&home, prune),
-        Command::Maintenance => maintenance::auto(&home),
+        Command::Status(list) => status(&home, &list),
+        Command::Clean(options) => clean(&home, &options),
         Command::Keep { path, duration } => keep(&home, path.as_deref(), duration.as_deref()),
         Command::Unkeep { path } => unkeep(&home, &path),
         Command::Wip => wip(&home),
-        Command::Auto => auto(&home),
+        Command::Auto(select) => auto(&home, &select),
         Command::Notify { request } => attention::wait(&request),
     }
 }
@@ -1772,32 +1160,5 @@ mod tests {
         assert!(held(&nested).is_some());
         assert!(held(&outer.with_file_name("outer-other")).is_none());
         Ok(())
-    }
-
-    #[test]
-    fn every_workspace_waits_the_same_retention_after_its_latest_activity() -> Result<()> {
-        let now = SystemTime::now();
-        let day = Duration::from_secs(86_400);
-        let retention = now.duration_since(cutoff(now, RETENTION_DAYS)?)?;
-        let files = Some(now - 4 * day);
-        // Files idle 4 days are a day overdue.
-        assert_eq!(eligible_at(retention, None, files, now), now - day);
-        // Recent owner activity still holds the workspace for the retention.
-        assert_eq!(
-            eligible_at(retention, Some(now - 2 * day), files, now),
-            now + day
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn estimates_round_to_the_hourly_run() {
-        let hour = UNIX_EPOCH + Duration::from_secs(10 * 3_600);
-        assert_eq!(next_run(hour - Duration::from_nanos(1)), hour);
-        assert_eq!(unix(next_run(hour)), 11 * 3_600);
-        assert_eq!(unix(next_run(hour + Duration::from_nanos(1))), 11 * 3_600);
-        assert_eq!(human_span(Duration::from_secs(26 * 3_600)), "1d 2h");
-        assert_eq!(human_span(Duration::from_secs(90 * 60)), "1h 30m");
-        assert_eq!(human_size(1_536), "1.5K");
     }
 }

@@ -9,6 +9,12 @@ let
   skillsDir = ../../dotfiles/private_dot_config/opencode/skills;
   skillDirs = lib.filterAttrs (_: type: type == "directory") (builtins.readDir skillsDir);
   cfg = config.programs.agent-tools;
+  # Hosts without desktop cleanup keep their own Trash policy, so every sweep
+  # command there, not only the timer, defaults to these categories.
+  desktopless = "workspaces,builds";
+  sweepOnly = lib.optionalString (
+    !cfg.sweepDesktop
+  ) "export SWEEP_ONLY=\"\${SWEEP_ONLY-${desktopless}}\"\n";
 in
 {
   imports = [ ./agent-mcp.nix ];
@@ -22,6 +28,10 @@ in
       description = "Bootstrap and launchers for writable OpenCode, Codex, Claude Code and T3 installs.";
     };
   };
+  options.programs.agent-tools.sweepDesktop = lib.mkEnableOption ''
+    hourly pruning of old desktop Trash entries and package cache leftovers
+    by `sweep auto`, beside workspaces and Cargo build directories
+  '';
 
   config = lib.mkMerge [ {
     # Claude Code reads user memory and personal skills from ~/.claude, never
@@ -43,7 +53,7 @@ in
       # `sweep`: when agent workspaces get cleaned up, manual overrides, and the
       # hourly cleanup itself (`sweep auto`).
       (pkgs.writeShellScriptBin "sweep" ''
-        exec ${lib.getExe pkgs.host-tools} sweep "$@"
+        ${sweepOnly}exec ${lib.getExe pkgs.host-tools} sweep "$@"
       '')
     ];
     home.sessionPath = lib.mkBefore [ "${config.home.homeDirectory}/.local/bin" ];
@@ -74,7 +84,7 @@ in
     # anything it cannot verify, and notifies once when an idle workspace holds
     # unsaved work or a run fails; the state directory remembers what it reported.
     systemd.user.services.sweep = {
-      Unit.Description = "Remove idle agent scratch folders and worktrees";
+      Unit.Description = "Remove idle agent workspaces, build directories, old Trash and cache leftovers";
       Service = {
         Type = "oneshot";
         ExecStart = "${lib.getExe pkgs.host-tools} sweep auto";
@@ -85,11 +95,14 @@ in
           # notify-send comes from the host; Nix supplies it where the host has none.
           "PATH=/run/current-system/sw/bin:/usr/bin:/bin:${lib.makeBinPath [ pkgs.libnotify pkgs.coreutils ]}"
           "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus"
-        ];
+          "XDG_DATA_HOME=${config.xdg.dataHome}"
+          "XDG_CACHE_HOME=${config.xdg.cacheHome}"
+        ]
+        ++ lib.optional (!cfg.sweepDesktop) "SWEEP_ONLY=${desktopless}";
       };
     };
     systemd.user.timers.sweep = {
-      Unit.Description = "Prune idle agent workspaces hourly";
+      Unit.Description = "Run sweep cleanup hourly";
       Timer = {
         OnCalendar = "hourly";
         RandomizedDelaySec = "5m";
