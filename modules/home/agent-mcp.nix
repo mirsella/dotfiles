@@ -130,7 +130,9 @@ in
   # tracking ~/.claude.json, which also contains login and runtime state.
   programs.claude-code = {
     enable = true;
-    package = null; # Preserve the writable native install and its self-updater.
+    # Workstations keep the writable native install and its self-updater;
+    # Predator's Hermes module supplies its own Nix Claude Code.
+    package = null;
     mutableSettings = true;
     # The browser needs the desktop's executable and graphical session, as in
     # OpenCode's workstation-only plugin list.
@@ -165,9 +167,9 @@ in
       source = lib.getExe pkgs.context7-account-broker;
       force = true;
     };
+  } // lib.optionalAttrs workstation {
     # Codex installs its plugin from this stable path.
     ".local/share/browser-mcp/current".source = browserRoot;
-  } // lib.optionalAttrs workstation {
     ".claude/skills/browser-automation".source = "${browserRoot}/skills/browser-automation";
     ".claude/skills/computer-use-mcp".source = "${computerUseRoot}/skills/computer-use-mcp";
   };

@@ -125,7 +125,7 @@ requires the existing Hermes backup service to publish a verified backup.
 The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
 container images such as Immich.
 The timer starts checking at 04:00 local time. It waits until there are no
-logins, active SSH or web connections, active Hermes or T3 work, heavy load, or running
+logins, active SSH or web connections, active Hermes work, heavy load, or running
 backups or storage maintenance. It skips the day if there is no idle slot
 before 06:00, or if root has less than 30 GiB free. The idle check runs
 before the build, after the build, and again after any pre-switch Hermes backup.
@@ -201,8 +201,10 @@ Claude uses each machine's own local login.
 
 ### OpenCode, Codex, Claude Code and T3 Code
 
-All three hosts import `modules/home/agent-tools.nix`. Home Manager runs the
-Nix-built `bootstrap-agent-tools` helper during activation. It seeds missing
+The workstations set `programs.agent-tools.enable` in
+`modules/home/workstation.nix`, and Home Manager runs the Nix-built
+`bootstrap-agent-tools` helper during activation. Predator installs none of
+these agents; its Hermes runs its own Nix Claude Code. The helper seeds missing
 official standalone installs: the latest OpenCode v2 and stable Codex CLIs,
 Claude Code CLI (pinned seed), and the latest T3 nightly CLI and desktop AppImage.
 Existing installs are left untouched. To apply just this bootstrap
@@ -219,7 +221,7 @@ AppImage runtime, instead of the default Arch launcher:
 
 ```sh
 nix build \
-  .#nixosConfigurations.predator.config.home-manager.users.mirsella.programs.agent-tools.package \
+  .#nixosConfigurations.main.config.home-manager.users.mirsella.programs.agent-tools.package \
   --out-link ~/.local/state/agent-tools/bootstrap
 ```
 
@@ -312,7 +314,7 @@ enabled setting untouched. Unknown fields and device-local exclusions stay
 intact. Keybindings and other lists are replaced in full.
 
 Snapshots do not need a desktop AppImage or extracted defaults, so capture and
-sync work on headless hosts and while the desktop and server versions differ.
+sync work without a desktop session and while the desktop and server versions differ.
 The helper still requires its runtime CLI to match the running server.
 Legacy version 1 bundles retain their sparse-merge behavior and default-pruning
 version guard; `--allow-version-mismatch` bypasses that guard without pruning,
@@ -924,9 +926,8 @@ Home Manager pins Browser MCP and Computer Use MCP in
 `dotfiles/private_dot_config/agent-tools/mcp.json`. It supplies the Computer Use
 MCP server and skill to Claude Code. The Browser MCP package at
 `~/.local/share/browser-mcp/current` supplies Claude Code's MCP, hook and skill
-on the workstations, and serves as the source for Codex's local `browser-mcp`
-marketplace on every host. Predator has no browser, so Claude, Codex and
-OpenCode enable the browser only on the workstations. A fresh
+and serves as the source for Codex's local `browser-mcp` marketplace, on the
+workstations only. Predator has no browser and no Codex or OpenCode. A fresh
 setup needs no development checkout or compiler to start either MCP.
 
 Codex records hook trust per plugin content, so the Codex config template stores
@@ -1013,7 +1014,8 @@ both watchdog commands under `~/.local/bin`.
 ### Direct app MCPs
 
 `dotfiles/private_dot_config/agent-tools/mcp.json` lists the app MCPs used by
-OpenCode, Codex, Claude Code, and Hermes on laptop and Predator. Home Manager
+OpenCode, Codex and Claude Code on the workstations and Hermes on laptop and
+Predator. Home Manager
 installs one launcher, `~/.local/bin/agent-mcp <target>`, which starts the
 selected server over stdio. Fly, Slack and Notion run locally; Linear, PostHog,
 PlanetScale, Resend and Google Workspace connect directly to their vendor MCPs

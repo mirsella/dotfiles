@@ -326,8 +326,29 @@ assert lib.assertMsg
         "plugins"
         "chunks"
       ]
-  ) (workstationHomes ++ [ server.home-manager.users.mirsella ]))
-  "Home Manager must install the compiled OpenCode extensions on all hosts";
+  ) workstationHomes
+  && !(server.home-manager.users.mirsella.xdg.configFile ? "opencode/plugins")
+  && !(server.home-manager.users.mirsella.xdg.configFile ? "opencode/chunks"))
+  "Home Manager must install the compiled OpenCode extensions on workstations only";
+assert lib.assertMsg
+  (
+    let
+      serverHome = server.home-manager.users.mirsella;
+    in
+    lib.all (
+      home:
+      home.home.activation ? agentTools
+      && home.home.file ? ".local/bin/t3-settings"
+      && lib.elem home.programs.agent-tools.package home.home.packages
+    ) workstationHomes
+    && !(serverHome.home.activation ? agentTools)
+    && !(serverHome.home.file ? ".local/bin/t3-settings")
+    && !(lib.elem serverHome.programs.agent-tools.package serverHome.home.packages)
+    # Hermes reads the shared skills; sweep still prunes ~/dev/scratch.
+    && serverHome.home.file ? ".agents/skills"
+    && serverHome.systemd.user.timers ? sweep
+  )
+  "Only workstations may bootstrap OpenCode, Codex, Claude Code and T3; Predator keeps the skills and sweep";
 assert lib.assertMsg
   (lib.all (
     home:
@@ -349,8 +370,9 @@ assert lib.assertMsg (
   && !(serverClaude.mcpServers ? browser)
   && serverClaude.settings.hooks == { }
   && !(serverHome.home.file ? ".claude/skills/browser-automation")
-  # Codex's local marketplace still installs the plugin from here.
-  && serverHome.home.file ? ".local/share/browser-mcp/current"
+  # Codex's local marketplace installs the plugin from here; Predator has no Codex.
+  && lib.all (home: home.home.file ? ".local/share/browser-mcp/current") workstationHomes
+  && !(serverHome.home.file ? ".local/share/browser-mcp/current")
 ) "Desktop Computer Use and the browser must stay off Predator";
 assert lib.assertMsg (lib.all (
   home: hasHomeTool "context7-account-broker" home

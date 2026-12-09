@@ -24,10 +24,10 @@
   sources to Git and rebuild Home Manager to create their links. Do not
   track duplicate links or template the skill files.
 - The [agent setup guide](../README.md#opencode-codex-claude-code-and-t3-code)
-  covers writable agent installs and T3 settings. Bootstrap seeds missing
-  installs; it leaves existing launchers and partial installs alone. Arch
-  uses pacman/AUR for other apps except Hex; Home Manager installs Hex and
-  matching `kache` client/daemon builds from this flake.
+  covers writable agent installs and T3 settings, on the workstations only.
+  Bootstrap seeds missing installs; it leaves existing launchers and partial
+  installs alone. Arch uses pacman/AUR for other apps except Hex; Home Manager
+  installs Hex and matching `kache` client/daemon builds from this flake.
 - T3 portable settings live at `~/.config/t3code/portable-settings.json`.
   `chezmoi re-add` captures live settings when T3 is running; `apply` applies
   repo changes without capturing live-only edits. Resolve conflicts with

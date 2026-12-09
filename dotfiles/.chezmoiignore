@@ -143,6 +143,23 @@ update-system-backup.sh
 .config/hex/portable-settings.json
 {{- end }}
 
+{{- if eq .chezmoi.hostname "predator" }}
+# Predator runs no OpenCode, Codex or T3. Hermes reads only the skills and the
+# global instructions under .config/opencode.
+.chezmoiscripts/codex-browser-plugin.sh
+.codex/
+.codex/**
+.local/bin/codex_quota
+.config/t3code/
+.config/t3code/**
+.config/opencode/opencode.jsonc
+.config/opencode/cli.json
+.config/opencode/commands/
+.config/opencode/commands/**
+.config/opencode/themes/
+.config/opencode/themes/**
+{{- end }}
+
 # Never manage dependency trees.
 node_modules/
 **/node_modules/

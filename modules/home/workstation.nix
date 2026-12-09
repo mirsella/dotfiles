@@ -32,6 +32,7 @@
     logPath = "";
   };
 
+  programs.agent-tools.enable = true;
   programs.git.settings.commit.gpgsign = true;
   home.packages = [
     pkgs.kache

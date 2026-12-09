@@ -1,8 +1,8 @@
-use crate::{predator_boot, t3_cleanup, t3_settings, util};
+use crate::{predator_boot, util};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Local, Timelike, Utc};
+use chrono::{Local, Timelike};
 use serde::Deserialize;
-use std::{env, path::PathBuf, thread, time::Duration};
+use std::{thread, time::Duration};
 
 const MIN_FREE: u64 = 30 * 1024 * 1024 * 1024;
 const RECHECK: Duration = Duration::from_secs(5 * 60);
@@ -42,33 +42,12 @@ fn has_login(output: &str) -> Result<bool> {
         .any(|session| !matches!(session.class.as_str(), "manager" | "manager-early")))
 }
 
-pub fn check_t3() -> Result<()> {
-    let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
-    let base = t3_settings::resolve_base_dir(&home, None);
-    let Some(session) = t3_settings::Session::open_for_cleanup(&base)? else {
-        return Ok(());
-    };
-    let shell = session.shell(Duration::from_secs(15))?;
-    ensure!(shell["schemaVersion"] == 2, "unknown T3 shell schema");
-    let now = Utc::now();
-    for key in ["threads", "archivedThreads"] {
-        for item in shell[key]
-            .as_array()
-            .with_context(|| format!("missing T3 {key}"))?
-        {
-            ensure!(!t3_cleanup::busy(item, now)?, "T3 has active work");
-        }
-    }
-    Ok(())
-}
-
-fn check_idle(user: &str, executable: &str) -> Result<()> {
+fn check_idle(user: &str) -> Result<()> {
     ensure!(
         !has_login(&capture("loginctl", &["list-sessions", "--json=short"])?)?,
         "a user is logged in"
     );
-    // Include direct SSH and public web/proxy connections. Check T3's job
-    // state separately: linked clients may keep a transport open while idle.
+    // Include direct SSH and public web/proxy connections.
     let connections = capture(
         "ss",
         &[
@@ -117,10 +96,6 @@ fn check_idle(user: &str, executable: &str) -> Result<()> {
     );
     capture(
         "runuser",
-        &["-u", user, "--", executable, "t3-maintenance-idle"],
-    )?;
-    capture(
-        "runuser",
         &[
             "-u",
             user,
@@ -132,8 +107,6 @@ fn check_idle(user: &str, executable: &str) -> Result<()> {
 }
 
 pub fn wait_until_idle(user: &str) -> Result<()> {
-    let executable = env::current_exe().context("locate host-tools")?;
-    let executable = util::path(&executable)?;
     for attempt in 0..24 {
         ensure!(
             (4..6).contains(&Local::now().hour()),
@@ -145,7 +118,7 @@ pub fn wait_until_idle(user: &str) -> Result<()> {
             "root has {:.1} GiB free; the daily upgrade requires at least 30 GiB",
             bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
-        match check_idle(user, executable) {
+        match check_idle(user) {
             Ok(()) if (4..6).contains(&Local::now().hour()) => return Ok(()),
             Ok(()) => break,
             Err(error) => eprintln!("Predator upgrade deferred: {error:#}"),
