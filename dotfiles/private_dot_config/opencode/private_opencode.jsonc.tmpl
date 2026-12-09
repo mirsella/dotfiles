@@ -39,9 +39,9 @@
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
 {{- $workstation := or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") -}}
-{{- $allowedProviders := list "claude-agent" "openai" "opencode" "anthropic-grant" -}}
+{{- $allowedProviders := list "claude-agent" "openai" "opencode" -}}
 {{- if $workstation -}}
-  {{- $allowedProviders = append $allowedProviders "llama.cpp" -}}
+  {{- $allowedProviders = concat $allowedProviders (list "llama.cpp" "anthropic-grant") -}}
 {{- end -}}
 {
   "$schema": "https://opencode.ai/v2/config.json",
@@ -117,25 +117,22 @@
         }
       }
     },
-    {{- end }}
-    // The monthly Claude Platform promotional credit, for sessions the user
-    // explicitly puts on it. The grant rejects Claude Code traffic. Claude
-    // Code reads ANTHROPIC_API_KEY, so a separate variable keeps it on the
-    // subscription. The built-in anthropic provider stays denied: it exposes
-    // every catalog model, and a delegating agent fell back to
-    // anthropic/claude-opus-5-5 when it believed claude-agent was rate-limited.
-    // Fable is left out because of its price.
+    // The monthly Claude Platform promotional credit, only for sessions put on
+    // it by name. The grant rejects Claude Code traffic, so its key stays out of
+    // the environment Claude Code inherits. The built-in anthropic provider stays
+    // denied because it exposes every catalog model; Fable is left out for cost.
     "anthropic-grant": {
       "name": "Anthropic grant (promotional credit)",
       "canonical": "anthropic",
       "settings": {
-        "apiKey": "{env:ANTHROPIC_GRANT_API_KEY}"
+        "apiKey": "{file:~/.config/opencode/anthropic-grant-key}"
       },
       "models": {
         "claude-opus-5-5": {},
         "claude-sonnet-5-5": {}
       }
     },
+    {{- end }}
     "openai": {
       "settings": {
         "chunkTimeout": 180000,

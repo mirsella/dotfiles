@@ -416,7 +416,7 @@ assert lib.assertMsg (
    && !(server.services.hermes-agent.environment ? OPENAI_BASE_URL)
    && !(server.services.hermes-agent.environment ? OPENCODE_GO_BASE_URL)
    && lib.all (name: lib.elem name server.systemd.services.hermes-agent.serviceConfig.UnsetEnvironment)
-     [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" "ANTHROPIC_GRANT_API_KEY" ]
+     [ "OPENROUTER_API_KEY" "OPENAI_API_KEY" "OPENCODE_GO_API_KEY" "OPENCODE_ZEN_API_KEY" "OPENCODE_API_KEY" "DEEPINFRA_API_KEY" "MOONSHOT_API_KEY" ]
   && server.services.hermes-agent.environment.TELEGRAM_ALLOW_ALL_USERS == "false"
   && map lib.getName server.services.hermes-agent.extraPlugins == [ "hermes-browser-policy" "next-prompt" "claude-subscription-directsdk" ]
   && lib.hasInfix ''"$bundled/camofox"'' server.services.hermes-agent.package.postInstall

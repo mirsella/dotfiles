@@ -148,6 +148,7 @@
           (import ../user-secrets.nix)
           // {
             telegram_env = "telegram.env";
+            anthropic_grant_api_key = "opencode/anthropic-grant-key";
           }
         )
       // (import ../agent-mcp-secrets.nix config.home.homeDirectory)

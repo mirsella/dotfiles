@@ -247,6 +247,7 @@ assert lib.assertMsg (
   && !(server.home-manager.users.mirsella.systemd.user.services ? opencode)
   && !(server.sops.secrets ? telegram_env)
   && !(server.sops.secrets ? opencode_server)
+  && !(server.sops.secrets ? anthropic_grant_api_key)
 ) "Predator must not run the OpenCode unit or install workstation service secrets";
 assert lib.assertMsg (lib.all
   (

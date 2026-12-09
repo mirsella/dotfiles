@@ -55,6 +55,7 @@ update-system-backup.sh
 .config/opencode/chunks/**
 .config/opencode/compact-skill-catalog.path
 .config/opencode/mcp-on-demand.path
+.config/opencode/anthropic-grant-key
 .local/bin/opencode-idle-watchdog
 .local/bin/t3-idle-watchdog
 .local/bin/context7-account-broker
