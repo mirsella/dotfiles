@@ -908,9 +908,12 @@ headers beside `settings.baseURL` for `openai`. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
 OpenCode's `claude-agent` provider uses the Claude Code login and its own
 `settings.baseURL` for Sleev. Connect `claude-agent` in OpenCode on each
-machine. On workstations, the `anthropic` provider spends the monthly Claude
-Platform promotional credit through `ANTHROPIC_GRANT_API_KEY` from
-`secrets/services.yaml`; T3 uses it only as its text generation model. The grant
+machine. On workstations, the `anthropic-grant` provider spends the monthly
+Claude Platform promotional credit through `ANTHROPIC_GRANT_API_KEY` from
+`secrets/services.yaml`. It offers Opus 5.5 and Sonnet 5.5 (not Fable, for
+cost) for sessions you put on it by name, such as reviews. The built-in
+`anthropic` provider stays denied because it exposes the whole model catalog.
+T3 writes titles and commit messages with `claude-agent/haiku`. The grant
 rejects Claude Code traffic, so native sessions stay on the subscription. Sleev's v2 setup leaves automatic compaction at its default.
 Terminal plugins use absolute file URLs because native CLI plugin paths resolve
 from the working directory.

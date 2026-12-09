@@ -39,7 +39,7 @@
   {{- $_ := set $servers $name $entry -}}
 {{- end -}}
 {{- $workstation := or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") -}}
-{{- $allowedProviders := list "claude-agent" "openai" "opencode" "anthropic" -}}
+{{- $allowedProviders := list "claude-agent" "openai" "opencode" "anthropic-grant" -}}
 {{- if $workstation -}}
   {{- $allowedProviders = append $allowedProviders "llama.cpp" -}}
 {{- end -}}
@@ -118,12 +118,22 @@
       }
     },
     {{- end }}
-    // The monthly Claude Platform promotional credit, used for T3's text
-    // generation. The grant rejects Claude Code traffic. Claude Code reads
-    // ANTHROPIC_API_KEY, so a separate variable keeps it on the subscription.
-    "anthropic": {
+    // The monthly Claude Platform promotional credit, for sessions the user
+    // explicitly puts on it. The grant rejects Claude Code traffic. Claude
+    // Code reads ANTHROPIC_API_KEY, so a separate variable keeps it on the
+    // subscription. The built-in anthropic provider stays denied: it exposes
+    // every catalog model, and a delegating agent fell back to
+    // anthropic/claude-opus-5-5 when it believed claude-agent was rate-limited.
+    // Fable is left out because of its price.
+    "anthropic-grant": {
+      "name": "Anthropic grant (promotional credit)",
+      "canonical": "anthropic",
       "settings": {
         "apiKey": "{env:ANTHROPIC_GRANT_API_KEY}"
+      },
+      "models": {
+        "claude-opus-5-5": {},
+        "claude-sonnet-5-5": {}
       }
     },
     "openai": {
