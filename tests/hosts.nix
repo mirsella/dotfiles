@@ -348,8 +348,11 @@ assert lib.assertMsg
     # Hermes reads the shared skills; sweep still prunes ~/dev/scratch.
     && serverHome.home.file ? ".agents/skills"
     && serverHome.systemd.user.timers ? sweep
+    # A file at ~/.t3 stops a saved T3 SSH environment from launching a server.
+    && serverHome.home.file ? ".t3"
+    && lib.all (home: !(home.home.file ? ".t3")) workstationHomes
   )
-  "Only workstations may bootstrap OpenCode, Codex, Claude Code and T3; Predator keeps the skills and sweep";
+  "Only workstations may bootstrap OpenCode, Codex, Claude Code and T3; Predator keeps the skills and sweep and blocks T3's home";
 assert lib.assertMsg
   (lib.all (
     home:

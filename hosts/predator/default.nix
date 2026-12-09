@@ -37,10 +37,18 @@
     };
   };
 
-  home-manager.users.mirsella.home.file.".local/share/cargo/config.toml".text = ''
-    [build]
-    jobs = 4
-  '';
+  home-manager.users.mirsella.home.file = {
+    ".local/share/cargo/config.toml".text = ''
+      [build]
+      jobs = 4
+    '';
+    # A file where T3's home would be: a saved T3 SSH environment cannot create
+    # ~/.t3/ssh-launch, so its launch script exits before installing a server.
+    # Agents reach Predator over plain SSH instead.
+    ".t3".text = ''
+      T3 does not run on Predator. Agents reach this host over plain SSH from Main or the laptop.
+    '';
+  };
 
   boot = {
     blacklistedKernelModules = [
