@@ -430,7 +430,7 @@ the final redirect URL into the SSH prompt even if the browser reports a
 localhost connection error.
 
 On Predator, verify with `hermes mcp test t3-laptop` and
-`hermes mcp test t3-main`. Use `/reload-mcp` in an existing Hermes chat to
+`hermes mcp test t3-main`. Use `/reload mcp` in an existing Hermes chat to
 refresh its tools. T3 grants expire after 30 days; repeat the login to renew
 them, or revoke access under **Settings → Sharing & access** on the relevant
 T3 environment. Tokens stay in Hermes's private cache.
