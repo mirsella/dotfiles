@@ -1975,6 +1975,7 @@ pub(crate) fn check_sessions(
 /// Our own descriptors, such as a scan's open directories, do not count.
 pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
     let own = std::process::id();
+    let own_exe = fs::read_link("/proc/self/exe").ok();
     let mut paths = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -1990,8 +1991,14 @@ pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
         }
         // Processes exit or belong to other users; both are expected.
         let process = entry.path();
-        let name: Arc<str> = fs::read_link(process.join("exe"))
-            .ok()
+        let exe = fs::read_link(process.join("exe")).ok();
+        // A child this process forked but has not yet replaced with Git or
+        // another program still holds every descriptor it inherited.
+        if exe.is_some() && exe == own_exe && parent(&process) == Some(own) {
+            continue;
+        }
+        let name: Arc<str> = exe
+            .as_deref()
             .and_then(|exe| {
                 exe.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -2026,6 +2033,12 @@ pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
         }
     }
     Ok(paths)
+}
+
+fn parent(process: &Path) -> Option<u32> {
+    let stat = fs::read_to_string(process.join("stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Read running processes now, before checks run Git inside candidates.
@@ -2627,6 +2640,15 @@ mod tests {
                 &["worktree", "add", "--quiet", "--detach", path, "main"],
             ),
         }
+    }
+
+    #[test]
+    fn parent_reads_the_parent_pid_after_the_command_name() {
+        assert_eq!(
+            parent(Path::new("/proc/self")),
+            Some(std::os::unix::process::parent_id())
+        );
+        assert_eq!(parent(Path::new("/proc/not-a-process")), None);
     }
 
     #[test]
