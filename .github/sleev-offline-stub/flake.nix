@@ -1,5 +1,5 @@
 {
-  # CI stand-in for the workstation-local, private sleev-offline input.
+  # CI stand-in for the private, remote sleev-offline input.
   # It accepts the settings the workstation module sets and installs nothing.
   outputs = { ... }: {
     homeManagerModules.default = { lib, ... }: {

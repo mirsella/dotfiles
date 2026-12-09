@@ -19,7 +19,7 @@ jobs:
       # Hermes reads uv.lock from a built source during evaluation, so --no-build
       # cannot evaluate a cold store.
       - name: Build the CI aggregate
-        # sleev-offline is a private checkout that exists only on the workstations.
+        # sleev-offline lives in a private GitHub repo; CI has no credentials.
         run: >-
           nix build --no-link --no-write-lock-file
           --override-input sleev-offline "path:$PWD/.github/sleev-offline-stub"
