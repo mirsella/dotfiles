@@ -100,15 +100,7 @@ let
   pmPackages = lib.filterAttrs (_: lib.isDerivation) (
     pkgs.callPackage "${inputs.hermes-agent}/nix/pm-packages.nix" { patchelf = pmPatchelf; }
   );
-  hermesLock = builtins.fromJSON (builtins.readFile ../../../flake.lock);
-  pinnedHermes = hermesLock.nodes.${hermesLock.nodes.${hermesLock.root}.inputs.hermes-agent};
-  releaseTag = inputs.hermes-release-stamp.releaseTag or (
-    if inputs.hermes-agent.rev == pinnedHermes.locked.rev then pinnedHermes.original.ref
-    else throw "A Hermes flake override needs its release tag in hermes-release-stamp"
-  );
-  releaseVersion =
-    if builtins.match "v[0-9]+\\.[0-9]+\\.[0-9]+" releaseTag != null then lib.removePrefix "v" releaseTag
-    else throw "Expected a stable Hermes release tag, got ${releaseTag}";
+  releaseVersion = (import ../../../modules/hermes-release.nix { inherit inputs lib; }).version;
   camofoxPlugin = pkgs.runCommand "camofox" {
     src = pkgs.fetchFromGitHub {
       owner = "NousResearch";
@@ -601,6 +593,10 @@ in {
       serviceConfig = ownerService // {
         EnvironmentFile = ownerService.EnvironmentFile
           ++ lib.optional cfg.messaging config.sops.secrets.hermes_webapp_env.path;
+        # Hermes exits 1 on an unmarked SIGTERM so Restart=on-failure revives
+        # it after stray kills. Upstream's own unit marks systemd's stop as
+        # planned first, so stops and restarts exit 0 and real failures stay.
+        ExecStop = "${package.passthru.hermesVenv}/bin/python -m gateway.systemd_stop_mark";
       };
     };
     systemd.services.hermes-network-isolation = {
