@@ -10,6 +10,7 @@
   imports = [
     inputs.sleev-offline.homeManagerModules.default
     ./arch-package-cache.nix
+    ./btrfs-reclaim.nix
     ./electron-theme.nix
     ./nasa-wallpaper.nix
     ./plasma.nix

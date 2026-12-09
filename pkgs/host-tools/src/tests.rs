@@ -265,7 +265,7 @@ fn nextcloud_refuses_mismatched_external_mounts() -> Result<()> {
 }
 
 #[test]
-fn btrfs_thresholds_and_bounded_reclaim() -> Result<()> {
+fn btrfs_thresholds() -> Result<()> {
     const G: u64 = 1 << 30;
     assert_eq!(
         maintenance::unallocated("Device unallocated: 8589934592\n")?,
@@ -275,42 +275,6 @@ fn btrfs_thresholds_and_bounded_reclaim() -> Result<()> {
     assert!(!maintenance::pressure(89., 8 * G));
     assert!(maintenance::pressure(90., 8 * G));
     assert!(maintenance::pressure(10., 7 * G));
-    let mut values = [5 * G, 9 * G, 12 * G].into_iter();
-    let mut passes = 0;
-    maintenance::reclaim_space(
-        || Ok(values.next().unwrap()),
-        || {
-            passes += 1;
-            Ok(())
-        },
-    )?;
-    assert_eq!(passes, 2);
-    maintenance::reclaim_space(|| Ok(8 * G), || panic!("unneeded balance"))?;
-    let mut passes = 0;
-    assert!(
-        maintenance::reclaim_space(
-            || Ok(5 * G),
-            || {
-                passes += 1;
-                Ok(())
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(passes, 1);
-    let mut values = [G, 2 * G, 3 * G, 4 * G, 5 * G].into_iter();
-    let mut passes = 0;
-    assert!(
-        maintenance::reclaim_space(
-            || Ok(values.next().unwrap()),
-            || {
-                passes += 1;
-                Ok(())
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(passes, 4);
     Ok(())
 }
 

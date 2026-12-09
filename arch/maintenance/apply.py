@@ -105,7 +105,7 @@ def main() -> None:
         raise FileNotFoundError(
             "Install btrfs-progs for its native monthly scrub timer"
         )
-    unit_names = ["btrfs-balance-limited", "btrfs-space-check"]
+    unit_names = ["btrfs-space-check"]
     nix_changed = False
 
     if shutil.which("nix-collect-garbage"):

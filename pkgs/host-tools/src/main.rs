@@ -269,10 +269,8 @@ Examples:
         user: String,
     },
     BtrfsSpaceCheck {
-        #[arg(long, conflicts_with = "reclaim")]
-        notify: bool,
         #[arg(long)]
-        reclaim: bool,
+        notify: bool,
         #[arg(default_value = "/")]
         path: PathBuf,
     },
@@ -400,11 +398,7 @@ fn run() -> Result<()> {
         Commands::NasaWallpaper => nasa_wallpaper::run(),
         Commands::ThemeWatch { dconf } => theme::run(&dconf),
         Commands::OomProtect { user } => memory::run(&user),
-        Commands::BtrfsSpaceCheck {
-            notify,
-            reclaim,
-            path,
-        } => maintenance::btrfs(&path, notify, reclaim),
+        Commands::BtrfsSpaceCheck { notify, path } => maintenance::btrfs(&path, notify),
         Commands::DiskAlerts { path, test } => maintenance::disk_alerts(&path, test),
         Commands::Wol { mac, destination } => hardware::wol(&mac, &destination),
     }

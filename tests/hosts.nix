@@ -468,6 +468,21 @@ assert lib.assertMsg (lib.all (name:
   && !(nixos.xdg.dataFile ? "arch-package-cache/paccache.conf")
 ) [ "main" "laptop" ])
   "Only Arch homes must configure the native root paccache timer to keep one cached version";
+assert lib.assertMsg (lib.all (name:
+  let
+    arch = flake.homeConfigurations.${name}.config;
+    nixos = desktops.${name}.home-manager.users.mirsella;
+    activation = arch.home.activation.btrfsReclaim.data;
+  in
+  lib.hasInfix "allocation/data/dynamic_reclaim - - - - 1"
+    arch.xdg.dataFile."btrfs-reclaim/tmpfiles.conf".text
+  && lib.hasInfix "allocation/data/periodic_reclaim - - - - 1"
+    arch.xdg.dataFile."btrfs-reclaim/tmpfiles.conf".text
+  && lib.hasInfix "/etc/tmpfiles.d/btrfs-reclaim.conf" activation
+  && lib.hasInfix "systemd-tmpfiles --create" activation
+  && !(nixos.home.activation ? btrfsReclaim)
+) [ "main" "laptop" ])
+  "Only Arch homes must enable Btrfs dynamic and periodic data reclaim";
 {
   nixos = builtins.mapAttrs (_: c: c.system.build.toplevel.drvPath) desktops;
   arch = builtins.mapAttrs (_: home: home.activationPackage.drvPath) flake.homeConfigurations;

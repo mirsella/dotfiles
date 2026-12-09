@@ -647,11 +647,15 @@ On the Arch Btrfs workstations, `/nix` and `/var/lib/docker` mount from separate
 The installer preserves machine-specific Nix and Timeshift settings. It schedules
 daily Nix GC with 7-day generation retention, two weekly and one monthly
 Timeshift snapshot plus two pre-upgrade snapshots, a 1 GiB journal cap, old Docker
-builder cache pruning, and limited Btrfs maintenance. When `fail2ban` is installed, the
+builder cache pruning, and a daily Btrfs space check. When `fail2ban` is installed, the
 installer also enables its SSH jail: three failed logins ban an address for a
 minute, then five, ten, twenty minutes for repeat offenders, doubling up to a
 week, and the LAN is trusted. Arch
-uses btrfs-progs' monthly scrub timer and its own balance and space-check units.
+uses btrfs-progs' monthly scrub timer and its own space-check unit. Home
+Manager turns on the kernel's dynamic and periodic data reclaim for every
+mounted Btrfs (`/etc/tmpfiles.d/btrfs-reclaim.conf`), which compacts mostly
+empty block groups when unallocated space falls below about ten data chunks,
+so no scheduled balance runs.
 The desktop Home Manager profile caps the kache build cache at 150 GiB. NixOS
 uses the equivalent shared Nix GC, journal and fail2ban settings, and the
 desktops trim their encrypted SSDs weekly.

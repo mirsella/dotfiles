@@ -83,40 +83,6 @@ pub(crate) fn available_bytes(stats: &libc::statvfs) -> Result<u64> {
         .context("filesystem available-byte count overflowed")
 }
 
-pub fn reclaim_space(
-    mut read: impl FnMut() -> Result<u64>,
-    mut balance: impl FnMut() -> Result<()>,
-) -> Result<()> {
-    let mut remaining = read()?;
-    if remaining >= 8 * GIB {
-        println!(
-            "Btrfs: {:.2} GiB unallocated; no balance needed",
-            remaining as f64 / GIB as f64
-        );
-        return Ok(());
-    }
-    for _ in 0..4 {
-        balance()?;
-        let next = read()?;
-        println!(
-            "Btrfs: {:.2} GiB unallocated after limited balance",
-            next as f64 / GIB as f64
-        );
-        if next >= 12 * GIB {
-            return Ok(());
-        }
-        ensure!(
-            next > remaining,
-            "Limited balance did not free device space; inspect Btrfs usage"
-        );
-        remaining = next;
-    }
-    bail!(
-        "Btrfs still has only {:.2} GiB unallocated after four limited passes",
-        remaining as f64 / GIB as f64
-    );
-}
-
 pub fn pressure(percent: f64, remaining: u64) -> bool {
     percent >= 90.0 || remaining < 8 * GIB
 }
@@ -126,18 +92,7 @@ fn used_percent(stats: &libc::statvfs) -> Result<f64> {
     Ok(100.0 * (stats.f_blocks - stats.f_bavail) as f64 / stats.f_blocks as f64)
 }
 
-pub fn btrfs(path: &Path, notify: bool, reclaim: bool) -> Result<()> {
-    if reclaim {
-        return reclaim_space(
-            || available(path),
-            || {
-                util::run(
-                    "btrfs",
-                    &["balance", "start", "-dusage=75,limit=5", util::path(path)?],
-                )
-            },
-        );
-    }
+pub fn btrfs(path: &Path, notify: bool) -> Result<()> {
     let remaining = available(path)?;
     let stats = statvfs(path)?;
     let percent = used_percent(&stats)?;
@@ -148,7 +103,7 @@ pub fn btrfs(path: &Path, notify: bool, reclaim: bool) -> Result<()> {
     );
     if pressure(percent, remaining) {
         let message = format!(
-            "Btrfs {}: filesystem {percent:.1}% full; {:.2} GiB device-unallocated. Inspect filesystem usage and the limited-balance service.",
+            "Btrfs {}: filesystem {percent:.1}% full; {:.2} GiB device-unallocated. Inspect filesystem usage and Btrfs dynamic reclaim.",
             path.display(),
             remaining as f64 / GIB as f64
         );
@@ -267,7 +222,7 @@ fn reconcile_disk_alerts(
             notify(
                 "Btrfs metadata/allocation pressure",
                 &format!(
-                    "Metadata is {:.1}% used; {:.1} GiB is unallocated. Btrfs may be unable to allocate new chunks. Inspect `btrfs filesystem usage` and the limited-balance service.",
+                    "Metadata is {:.1}% used; {:.1} GiB is unallocated. Btrfs may be unable to allocate new chunks. Inspect `btrfs filesystem usage` and the kernel dynamic reclaim setting.",
                     snapshot.metadata_percent,
                     snapshot.unallocated as f64 / GIB as f64
                 ),
