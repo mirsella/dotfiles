@@ -19,8 +19,10 @@ const NIX_SETTINGS: [(&str, &str); 5] = [
     ("auto-optimise-store", "true"),
     // Keep optional cache outages from aborting builds; Nix logs the failure.
     ("fallback", "true"),
-    // Nix 2.36 pauses an HTTP/2 transfer when its 1 MiB download buffer fills and
-    // the stream never resumes, so large substitutions hang without an error.
+    // Arch's Nix links the system libcurl. Since libcurl 8.24.0, an HTTP/2
+    // transfer that Nix pauses when its download buffer fills never resumes,
+    // so large substitutions hang without an error. Drop this once
+    // https://github.com/curl/curl/issues/24411 is fixed in Arch's curl.
     ("http2", "false"),
 ];
 const TIMESHIFT_SCHEDULE: [(&str, &str); 10] = [
