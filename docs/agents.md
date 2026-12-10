@@ -388,7 +388,8 @@ The cache is keyed on each server's command, args and URL; a new or changed
 entry connects once at startup to refill it. `modules/hermes-lazy-mcp-cache.patch`,
 applied on laptop and Predator through `modules/hermes-patched.nix`, makes
 Hermes ignore cache TTLs, because mcp 2.x reads a missing `ttlMs`
-as 0 and would otherwise connect every server at each start. Hermes sees only
+as 0 and would otherwise connect every server at each start. Drop the patch
+once NousResearch/hermes-agent#127942 is fixed in a release. Hermes sees only
 an everyday messaging subset of Telegram's tools (`hermesTools` in
 `modules/agent-mcp-settings.nix`); the workstation clients keep all of them.
 
