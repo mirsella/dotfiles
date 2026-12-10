@@ -376,7 +376,8 @@ OpenCode, Codex and Claude Code on the workstations and Hermes on laptop and
 Predator. Home Manager
 installs one launcher, `~/.local/bin/agent-mcp <target>`, which starts the
 selected server over stdio. Fly, Slack and Notion run locally; Linear, PostHog,
-PlanetScale, Resend and Google Workspace connect directly to their vendor MCPs
+PlanetScale, Cloudflare, Resend and Google Workspace connect directly to their vendor MCPs, and the
+messaging servers to Predator,
 through `mcp-remote`. Predator's Hermes calls the same launcher from the Nix
 store. All clients use the `slack` server name.
 
@@ -391,8 +392,8 @@ disconnected in `/mcps` or the workspace is unloaded. URL-backed app
 connectors can share a connection across workspaces in the same OpenCode
 process when they negotiate MCP protocol `2026-07-28`.
 
-Gmail, Calendar, Docs, Drive, Sheets and Notion have separate `-personal` and
-`-voxride` servers. Chat, People, Slides and Tasks are configured but disabled
+Gmail, Calendar, Docs, Drive, Sheets, Notion and Cloudflare have separate
+`-personal` and `-voxride` servers. Chat, People, Slides and Tasks are configured but disabled
 for both Google accounts.
 Workspace asks before an agent reads external data. The Google bridges answer
 that question with `ALLOW_TOOL_ALWAYS`, so Google remembers the approval for
@@ -420,6 +421,25 @@ stay out of client configuration and the Nix store. Google uses agent-enabled De
 OAuth clients and refreshes access tokens locally. Notion's internal connection
 can access only the pages explicitly shared with it. PlanetScale uses its
 Insights-only MCP with a read-only service token scoped to `voxride/mightyminions`.
+Cloudflare uses its Code Mode API MCP (`mcp.cloudflare.com/mcp`) with one
+account API token per account, each granted every account and zone permission.
+Account tokens need **Account Resources : Read**, which they have, so the server
+can detect the account ID on its own. Tokens with client IP filtering are rejected.
+
+WhatsApp (`whatsapp`, Sealjay/mcp-whatsapp), Google Messages (`google-messages`,
+OpenMessage) and Telegram (`telegram`, KiaroSama/Telegram-mcp) run once, on
+Predator ([`messaging-mcp.nix`](../hosts/predator/messaging-mcp.nix)), as the
+`messaging-mcp` user with state in `/var/lib/{whatsapp-mcp,openmessage,telegram-mcp}`.
+Each binds loopback and checks its own bearer token; Caddy publishes them at
+`https://mirsella.mooo.com/mcp/<name>`, and every client, Hermes included,
+reaches them through `mcp-remote` with that token from `secrets/agent-mcp.json`.
+Pair or log in on Predator with `messaging-mcp <app> <command>`:
+`whatsapp login -phone +NUMBER`, `google-messages pair --google` (paste the
+messages.google.com `Cookie` header, then confirm the emoji on the phone), and
+`telegram login --account default`. Telegram also needs `telegram-api-id` and
+`telegram-api-hash` from my.telegram.org in the same SOPS file. Telegram asks
+the owner before a first message to a new recipient or a bulk send; approve
+with `messaging-mcp telegram approve FINGERPRINT`.
 
 To renew a shared credential, replace its entry in `secrets/agent-mcp.json` with SOPS,
 activate the host configuration and reconnect the affected MCP. The Fly org

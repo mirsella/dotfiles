@@ -1,7 +1,7 @@
 { config, lib, options, pkgs, ... }:
 let
   mcp = import ../../agent-mcp-settings.nix { inherit lib; };
-  inherit (mcp) inventory renamedWorkServers;
+  inherit (mcp) inventory;
   # One pinned browser-mcp release for Claude, Codex and OpenCode. Codex trusts
   # its hooks by content hash, so a release bump must update both hashes.
   browser = inventory.browser;
@@ -123,7 +123,7 @@ let
       (lib.filterAttrs (name: _: inventory.direct.${name}.enabled or true) directServers));
   migratedServerNames = pkgs.writeText "claude-managed-mcp-names.json"
     (builtins.toJSON ([ "browser" "computer_use" "composio" "google-calendar" "notion" ]
-      ++ renamedWorkServers ++ builtins.attrNames inventory.servers ++ builtins.attrNames directServers));
+      ++ builtins.attrNames inventory.servers ++ builtins.attrNames directServers));
 in
 {
   # Home Manager's personal plugin supplies generated MCP configuration without

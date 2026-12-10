@@ -5,15 +5,12 @@ let
     inherit command;
     args = [ name ];
   }) inventory.direct;
-  renamedWorkServers = map (name: "${name}-work") [
-    "gmail" "google-calendar" "google-chat" "google-docs" "google-drive"
-    "google-people" "google-sheets" "google-slides" "google-tasks" "notion"
-  ];
 in
 {
-  inherit inventory directServers renamedWorkServers;
+  inherit inventory directServers;
   # Hermes merges persistent settings, so write both enabled and disabled states.
+  # The merge never deletes keys: remove retired servers from config.yaml by hand.
   hermesServers = command: lib.mapAttrs (name: server:
     server // { enabled = inventory.direct.${name}.enabled or true; }
-  ) (directServers command) // lib.genAttrs renamedWorkServers (_: { enabled = false; });
+  ) (directServers command);
 }
