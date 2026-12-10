@@ -20,7 +20,6 @@
 .local/state/opencode/**
 
 # vim: set ft=gitignore:
-cron/
 etc/
 system/
 apply-colemak-dhm-keyboard.sh
@@ -150,7 +149,6 @@ update-system-backup.sh
 .chezmoiscripts/codex-browser-plugin.sh
 .codex/
 .codex/**
-.local/bin/codex_quota
 .config/t3code/
 .config/t3code/**
 .config/opencode/opencode.jsonc

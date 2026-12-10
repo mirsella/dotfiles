@@ -61,7 +61,7 @@ curl --fail-with-body --silent --show-error https://beacon.host/v1/publish \
   Give the user the URL and any expiry they requested.
 
 That endpoint accepts up to 10 MB and 1,000 files per call. For anything
-larger, such as videos, run `scripts/beacon_upload.py DIR SLUG` from this
+larger, such as videos, run `scripts/beacon_upload.sh DIR SLUG` from this
 skill's directory. It hashes every file, creates the site or a new version, and
 uploads only files Beacon doesn't already have. A new version replaces the
 whole file set, so pass the complete folder each time. The site is served at

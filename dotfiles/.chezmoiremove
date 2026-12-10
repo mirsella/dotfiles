@@ -75,3 +75,19 @@
 
 # `sweep --json | from json` replaced the Nushell sweep wrapper.
 .config/nushell/sweep.nu
+
+# host-tools keyboard-battery replaced the Python BlueZ script.
+.local/bin/zmk_split_battery_level.py
+
+# The Beacon uploader is a shell script now.
+.config/opencode/skills/publish/scripts/beacon_upload.py
+
+# PYTHON_HISTORY=/dev/null replaced the history-disabling startup file.
+.config/python/pythonrc.py
+
+# Neither workstation installs Alacritty or Voxtype.
+.config/alacritty
+.config/voxtype
+# CodexBar shows the Codex quota; fail2ban and key-only sshd cover SSH attacks.
+.local/bin/codex_quota
+.local/bin/ssh-attack-report
