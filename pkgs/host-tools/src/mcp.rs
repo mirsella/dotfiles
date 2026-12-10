@@ -2,7 +2,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString, fs, os::unix::process::CommandExt, path::Path, process::Command, time::Duration,
+    ffi::OsString,
+    fs,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
 };
 
 pub fn with_credential(file: &Path, variable: &str, argv: &[OsString]) -> Result<()> {
@@ -30,7 +35,7 @@ fn read_credential(file: &Path) -> Result<String> {
 struct HealthCheck {
     name: String,
     url: String,
-    token_file: std::path::PathBuf,
+    token_file: PathBuf,
     tool: String,
     #[serde(default)]
     expect: serde_json::Map<String, Value>,
@@ -39,8 +44,9 @@ struct HealthCheck {
 /// Fails listing every unhealthy server; the unit pings healthchecks.io only
 /// on success, so a dropped session surfaces as a missed ping.
 pub fn health(config: &Path) -> Result<()> {
-    let checks: Vec<HealthCheck> = serde_json::from_slice(&fs::read(config)?)
-        .with_context(|| format!("Parse {}", config.display()))?;
+    let bytes = fs::read(config).with_context(|| format!("Read {}", config.display()))?;
+    let checks: Vec<HealthCheck> =
+        serde_json::from_slice(&bytes).with_context(|| format!("Parse {}", config.display()))?;
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
@@ -67,33 +73,20 @@ pub fn health(config: &Path) -> Result<()> {
 }
 
 fn check_server(agent: &ureq::Agent, check: &HealthCheck) -> Result<()> {
-    let token = read_credential(&check.token_file)?;
-    let mut session = None;
-    let initialize = json!({"protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "host-tools", "version": "1"}});
-    rpc(
+    let mut session = Session {
         agent,
-        check,
-        &token,
-        &mut session,
+        url: &check.url,
+        token: read_credential(&check.token_file)?,
+        id: None,
+    };
+    session.send(
         Some(1),
         "initialize",
-        initialize,
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "host-tools", "version": "1"}}),
     )?;
-    rpc(
-        agent,
-        check,
-        &token,
-        &mut session,
-        None,
-        "notifications/initialized",
-        json!({}),
-    )?;
-    let result = rpc(
-        agent,
-        check,
-        &token,
-        &mut session,
+    session.send(None, "notifications/initialized", json!({}))?;
+    let result = session.send(
         Some(2),
         "tools/call",
         json!({"name": check.tool, "arguments": {}}),
@@ -101,38 +94,43 @@ fn check_server(agent: &ureq::Agent, check: &HealthCheck) -> Result<()> {
     tool_result(&result, &check.expect)
 }
 
-fn rpc(
-    agent: &ureq::Agent,
-    check: &HealthCheck,
-    token: &str,
-    session: &mut Option<String>,
-    id: Option<u64>,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
-    let mut body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-    if let Some(id) = id {
-        body["id"] = id.into();
-    }
-    let mut request = agent
-        .post(&check.url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json, text/event-stream");
-    if let Some(session) = session.as_deref() {
-        request = request.header("Mcp-Session-Id", session);
-    }
-    let mut response = request
-        .send_json(&body)
-        .with_context(|| format!("{method} request"))?;
-    let status = response.status();
-    if let Some(value) = response.headers().get("mcp-session-id") {
-        *session = Some(value.to_str()?.to_owned());
-    }
-    let text = response.body_mut().read_to_string()?;
-    ensure!(status.is_success(), "{method} returned HTTP {status}");
-    match id {
-        Some(id) => rpc_result(&text, id).with_context(|| format!("{method} response")),
-        None => Ok(Value::Null),
+/// A streamable-HTTP MCP session: the server may assign an `Mcp-Session-Id`
+/// that every later request must echo.
+struct Session<'a> {
+    agent: &'a ureq::Agent,
+    url: &'a str,
+    token: String,
+    id: Option<String>,
+}
+
+impl Session<'_> {
+    /// Sends a request, or a notification when `id` is `None`.
+    fn send(&mut self, id: Option<u64>, method: &str, params: Value) -> Result<Value> {
+        let mut body = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        if let Some(id) = id {
+            body["id"] = id.into();
+        }
+        let mut request = self
+            .agent
+            .post(self.url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(session) = &self.id {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        let mut response = request
+            .send_json(&body)
+            .with_context(|| format!("{method} request"))?;
+        let status = response.status();
+        if let Some(value) = response.headers().get("mcp-session-id") {
+            self.id = Some(value.to_str()?.to_owned());
+        }
+        let text = response.body_mut().read_to_string()?;
+        ensure!(status.is_success(), "{method} returned HTTP {status}");
+        match id {
+            Some(id) => rpc_result(&text, id).with_context(|| format!("{method} response")),
+            None => Ok(Value::Null),
+        }
     }
 }
 

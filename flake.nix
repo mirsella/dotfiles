@@ -115,23 +115,21 @@
           python3Packages = final.python3.pkgs;
         })
         (final: _: (import ./pkgs final) // inputPackages final)
-        (final: _: nixpkgs.lib.genAttrs workstationBuilt (name: workstationPkgs.${name}))
+        (_: _: workstationBuilt)
       ];
-      workstationBuilt = [ "telegram-mcp" ];
-      workstationPkgs = import inputs.nixpkgs-workstation-built {
-        system = "x86_64-linux";
-        overlays = [
-          inputs.rust-overlay.overlays.default
-          (final: _: nixpkgs.lib.genAttrs workstationBuilt (name: final.callPackage (./pkgs + "/${name}") { }))
-        ];
-      };
+      workstationBuilt = let
+        workstationPkgs = import inputs.nixpkgs-workstation-built {
+          system = "x86_64-linux";
+          overlays = [ inputs.rust-overlay.overlays.default ];
+        };
+      in nixpkgs.lib.genAttrs [ "telegram-mcp" ] (name: workstationPkgs.callPackage (./pkgs + "/${name}") { });
       pkgs = import nixpkgs {
         system = "x86_64-linux";
         inherit overlays;
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "sleev";
       };
       customPackages = (import ./pkgs pkgs) // inputPackages pkgs
-        // nixpkgs.lib.genAttrs workstationBuilt (name: workstationPkgs.${name});
+        // workstationBuilt;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
       stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "codexbar-plasmoid" ];
