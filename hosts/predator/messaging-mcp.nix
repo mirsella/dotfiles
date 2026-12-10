@@ -52,6 +52,8 @@ let
         TELEGRAM_API_HASH=${placeholder "telegram-api-hash"}
         TELEGRAM_HTTP_TOKEN=${placeholder "telegram"}
       '';
+      # The server refuses to start when a file root is missing.
+      preStart = "mkdir -p /var/lib/telegram-mcp/files";
       exec = [
         (lib.getExe pkgs.telegram-mcp) "--config" config.sops.templates."telegram-mcp.env".path
         "serve" "--http" "127.0.0.1:8766"
