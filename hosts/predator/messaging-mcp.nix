@@ -53,12 +53,14 @@ let
         TELEGRAM_HTTP_TOKEN=${placeholder "telegram"}
       '';
       # The server refuses to start when a file root is missing.
-      preStart = "mkdir -p /var/lib/telegram-mcp/files";
+      preStart = "mkdir -p /var/lib/telegram-mcp/files /var/lib/telegram-mcp/state";
       # No --config: login records accounts in the state directory's .env, and
       # process TELEGRAM_* values from the secrets template override that file.
       exec = [ (lib.getExe pkgs.telegram-mcp) "serve" "--http" "127.0.0.1:8766" ];
       environment = {
-        TELEGRAM_STATE_DIR = "/var/lib/telegram-mcp";
+        # Keep state out of the working directory: the safeguard refuses any
+        # call whose string arguments resolve, relative to it, into state.
+        TELEGRAM_STATE_DIR = "/var/lib/telegram-mcp/state";
         TELEGRAM_MCP_LOG_FILE = "off";
         TELEGRAM_FILE_ROOTS = ''["/var/lib/telegram-mcp/files"]'';
       };
