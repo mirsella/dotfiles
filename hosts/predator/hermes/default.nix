@@ -7,8 +7,10 @@ let
   ownerGroup = "hermes-private";
   ownerHome = config.users.users.${owner}.home;
   appMcp = import ../../../modules/agent-mcp-settings.nix { inherit lib; };
-  appMcpLauncher = config.home-manager.users.${owner}.home.file.".local/bin/agent-mcp".source;
-  appMcpServers = appMcp.hermesServers (toString appMcpLauncher);
+  # Use Home Manager's stable link, not the store path: Hermes keys its lazy
+  # schema cache on the command, so every launcher rebuild would reconnect all.
+  appMcpLauncher = "${ownerHome}/.local/bin/agent-mcp";
+  appMcpServers = appMcp.hermesServers appMcpLauncher;
   ownerRuntime = "/run/user/${toString config.users.users.${owner}.uid}";
   ownerEnvironment = {
     HOME = ownerHome;

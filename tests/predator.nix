@@ -361,7 +361,7 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   let
     appMcp = import ../modules/agent-mcp-settings.nix { inherit lib; };
-    launcher = toString server.home-manager.users.mirsella.home.file.".local/bin/agent-mcp".source;
+    launcher = "${server.users.users.mirsella.home}/.local/bin/agent-mcp";
     servers = server.services.hermes-agent.settings.mcp_servers;
     local = server.predator.messagingMcp.hermesServers;
   in lib.all (name:
@@ -375,6 +375,7 @@ assert lib.assertMsg (
       && mcp.enabled == (appMcp.inventory.direct.${name}.enabled or true))
     && mcp.lazy
   ) (builtins.attrNames appMcp.inventory.direct)
+  && server.home-manager.users.mirsella.home.file ? ".local/bin/agent-mcp"
   && !(servers ? slack-local)
   && !((server.services.hermes-agent.settings.platforms or {}) ? slack)
 ) "Predator Hermes must use the shared app MCP inventory lazily, through the launcher or the local messaging ports";
