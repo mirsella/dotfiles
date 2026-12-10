@@ -14,6 +14,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 codegen-backend = "llvm"
 
+# Cranelift cannot unwind, so catch_unwind and #[should_panic] tests abort or
+# fail under it. Tests are built with LLVM; plain dev builds keep Cranelift.
+[profile.test]
+codegen-backend = "llvm"
+
 [profile.test.package."*"]
 codegen-backend = "llvm"
 
