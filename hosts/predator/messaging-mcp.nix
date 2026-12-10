@@ -101,7 +101,7 @@ in
       headers.Authorization = "Bearer \${${hermesTokenVar name}}";
       enabled = true;
       lazy = true;
-    }) services;
+    } // (import ../../modules/agent-mcp-settings.nix { inherit lib; }).hermesToolFilter name) services;
   };
 
   config = {

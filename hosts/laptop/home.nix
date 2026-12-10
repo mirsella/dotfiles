@@ -17,8 +17,10 @@
   services.hermes-agent = {
     enable = true;
     # Stamp the pinned release; upstream's default reports v0.0.0.
-    package = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.default.override {
-      inherit (import ../../modules/hermes-release.nix { inherit inputs lib; }) version;
+    package = import ../../modules/hermes-patched.nix { inherit inputs lib pkgs; } {
+      package = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      overrides = { inherit (import ../../modules/hermes-release.nix { inherit inputs lib; }) version; };
+      patches = [ ../../modules/hermes-lazy-mcp-cache.patch ];
     };
   };
   programs.git.settings.user.signingkey = "E88ECCA3AA187BC1";

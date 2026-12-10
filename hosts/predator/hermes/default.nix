@@ -180,32 +180,14 @@ let
     };
   });
   # Apply the runtime patches to upstream's Python wheel.
-  package = (upstreamPackage.override {
-    version = releaseVersion;
-    inherit pmPackages;
-    extraDependencyGroups = [ "piper" ];
-    callPackage = file: arguments:
-      if toString file == "${inputs.hermes-agent}/nix/python.nix" then
-        pkgs.callPackage file (arguments // {
-          callPackage = dependency: args:
-            let
-              result = pkgs.callPackage dependency args;
-              patchRuntime = _: prev: {
-                hermes-agent = prev.hermes-agent.overrideAttrs (old: {
-                  # lazy-mcp-cache: mcp 2.x reads a missing ttlMs as 0, which
-                  # expired every schema cache entry and made lazy servers eager.
-                  patches = (old.patches or []) ++ [ ./runtime-compat.patch ./piper-language.patch ./lazy-mcp-cache.patch ];
-                });
-              };
-            in
-            # The pyproject.nix package set is passed as a function with a
-            # Python interpreter. Patch the wheel there, not the workspace lock.
-            if builtins.isFunction dependency && args ? python then result // {
-              overrideScope = extensions:
-                result.overrideScope (lib.composeExtensions extensions patchRuntime);
-            } else result;
-        })
-      else pkgs.callPackage file arguments;
+  package = (import ../../../modules/hermes-patched.nix { inherit inputs lib pkgs; } {
+    package = upstreamPackage;
+    overrides = {
+      version = releaseVersion;
+      inherit pmPackages;
+      extraDependencyGroups = [ "piper" ];
+    };
+    patches = [ ./runtime-compat.patch ./piper-language.patch ../../../modules/hermes-lazy-mcp-cache.patch ];
   }).overrideAttrs (old: {
     # Camofox handles secret-bearing browser operations. Bundle the exact
     # official release pin in the immutable package so Hermes can validate it

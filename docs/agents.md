@@ -385,9 +385,12 @@ Hermes marks every app server `lazy`: it registers tools from its schema cache
 and starts the launcher on the first call, so idle servers cost no process.
 Its Tool Search keeps MCP schemas out of the prompt until a tool is described.
 The cache is keyed on each server's command, args and URL; a new or changed
-entry connects once at startup to refill it. `lazy-mcp-cache.patch` makes
-Predator's Hermes ignore cache TTLs, because mcp 2.x reads a missing `ttlMs`
-as 0 and would otherwise connect every server at each start.
+entry connects once at startup to refill it. `modules/hermes-lazy-mcp-cache.patch`,
+applied on laptop and Predator through `modules/hermes-patched.nix`, makes
+Hermes ignore cache TTLs, because mcp 2.x reads a missing `ttlMs`
+as 0 and would otherwise connect every server at each start. Hermes sees only
+an everyday messaging subset of Telegram's tools (`hermesTools` in
+`modules/agent-mcp-settings.nix`); the workstation clients keep all of them.
 
 On the workstations, OpenCode connects to these apps, Browser (`browser`),
 Computer Use (`computer_use`), and Context7 (`context7-broker`) on demand.
