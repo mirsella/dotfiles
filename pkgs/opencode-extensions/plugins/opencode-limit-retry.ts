@@ -23,8 +23,9 @@ const minimumDelayMs = 30_000;
 const maxTimerMs = 2 ** 31 - 1;
 const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-// `server` is the OpenCode process that saw the failure and `launcher` its T3 parent.
-type Pending = { resetAt: number; failedAt: number; server: number; launcher: number };
+// `server` is the OpenCode process that saw the failure, `launcher` its parent T3 process launcher,
+// and `t3` the T3 server that owns that launcher.
+type Pending = { resetAt: number; failedAt: number; server: number; launcher: number; t3: number };
 type Shared = { claims: Map<string, symbol>; lock: Promise<unknown> };
 const sharedKey = Symbol.for("local.opencode-limit-retry.resume");
 
@@ -34,6 +35,11 @@ async function startedByT3(launcher: number) {
   if (process.env.T3CODE_HOME === undefined) return false;
   const args = await readFile(`/proc/${launcher}/cmdline`, "utf8").catch(() => "");
   return args.split("\0").includes("__process-launcher");
+}
+
+async function parentOf(pid: number) {
+  const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
+  return Number(/^PPid:\s*(\d+)/m.exec(status)?.[1] ?? 0);
 }
 
 function alive(pid: number) {
@@ -156,7 +162,9 @@ export default Plugin.define({
         return true;
       });
       if (!owned) return;
-      if (process.ppid !== entry.launcher) {
+      // T3's process launcher outlives a crashed T3 server, and the next server stops the orphaned
+      // OpenCode on startup without attaching to it, so the T3 server that saw the failure must still own it.
+      if (process.ppid !== entry.launcher || (await parentOf(entry.launcher)) !== entry.t3) {
         console.warn(`[limit-retry] Skipped resuming ${sessionID}: T3 no longer runs this OpenCode server`);
         return;
       }
@@ -193,7 +201,7 @@ export default Plugin.define({
         console.warn(`[limit-retry] No reset time in Claude's usage-limit message for ${sessionID}; not resuming it: ${message}`);
         return;
       }
-      const entry = { resetAt, failedAt, server: process.pid, launcher };
+      const entry = { resetAt, failedAt, server: process.pid, launcher, t3: await parentOf(launcher) };
       await update((all) => void (all[sessionID] = entry));
       arm(sessionID, entry);
       console.warn(`[limit-retry] Will resume ${sessionID} after ${new Date(resetAt).toISOString()}`);

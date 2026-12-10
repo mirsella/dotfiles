@@ -90,7 +90,7 @@ test("a Claude usage limit resumes the failed session a minute after the reset",
   // 15:20 GMT+1 is 14:20Z, 80 minutes after now.
   await fail("You've hit your 5-hour limit · resets 3:20pm (Europe/Paris) Resets at 12/10/2026, 3:20:00 PM GMT+1.");
   expect(await pending()).toEqual({
-    ses_1: { resetAt: Date.parse("2026-12-10T14:20:00.000Z"), failedAt: now, server: process.pid, launcher: launcher.pid },
+    ses_1: { resetAt: Date.parse("2026-12-10T14:20:00.000Z"), failedAt: now, server: process.pid, launcher: launcher.pid, t3: process.pid },
   });
 
   await advance(80 * 60_000);
@@ -148,7 +148,9 @@ test("a failure seen by several OpenCode instances is resumed once", async () =>
 });
 
 const message = "You've hit your 5-hour limit · resets 3:20pm (Europe/Paris) Resets at 12/10/2026, 3:20:00 PM GMT+1.";
-const saved = (server: number) => ({ ses_1: { resetAt: now - 3_600_000, failedAt: now - 7_200_000, server, launcher: launcher.pid } });
+const saved = (server: number, t3 = process.pid) => ({
+  ses_1: { resetAt: now - 3_600_000, failedAt: now - 7_200_000, server, launcher: launcher.pid, t3 },
+});
 
 async function save(entries: object) {
   await mkdir(join(state, "opencode"), { recursive: true });
@@ -170,6 +172,16 @@ test("pending resumes survive a plugin reload and run once across instances", as
 
 test("a resume from an OpenCode server that exited is dropped", async () => {
   await save(saved(2 ** 30));
+  const { prompts, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
+  await advance(60_000);
+  expect(prompts).toEqual([]);
+  expect(await pending()).toEqual({});
+  dispose();
+});
+
+test("a resume is dropped once the T3 server that saw the failure is gone", async () => {
+  // The launcher survives a crashed T3 server, which the next T3 server replaces.
+  await save(saved(process.pid, 2 ** 30));
   const { prompts, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
   await advance(60_000);
   expect(prompts).toEqual([]);
