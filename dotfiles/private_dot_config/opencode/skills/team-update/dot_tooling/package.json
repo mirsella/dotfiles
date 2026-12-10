@@ -1,0 +1,18 @@
+{
+  "name": "team-update-tooling",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "cd .. && oxfmt -c .tooling/.oxfmtrc.json scripts/*.ts .tooling/oxlint.config.ts --check && oxlint -c .tooling/oxlint.config.ts --type-aware --deny-warnings scripts .tooling/oxlint.config.ts && tsc -p tsconfig.json",
+    "fix": "cd .. && oxfmt -c .tooling/.oxfmtrc.json scripts/*.ts .tooling/oxlint.config.ts && oxlint -c .tooling/oxlint.config.ts --type-aware --deny-warnings scripts .tooling/oxlint.config.ts --fix"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
+    "@types/bun": "1.4.5",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "playwright-core": "1.65.2",
+    "tsrs": "7.1.0-rc.3",
+    "typescript": "7.0.2"
+  }
+}
