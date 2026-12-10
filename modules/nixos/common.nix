@@ -9,6 +9,8 @@
     auto-optimise-store = true;
     # Optional binary caches can be offline; Nix logs the failure and builds locally.
     fallback = true;
+    # Nix 2.36 stalls HTTP/2 substitutions once its download buffer fills.
+    http2 = false;
   };
   nix.gc = {
     automatic = true;

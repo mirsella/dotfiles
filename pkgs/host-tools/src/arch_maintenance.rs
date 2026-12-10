@@ -13,12 +13,15 @@ const SYSTEMD: &str = "/etc/systemd/system";
 /// A Nix profile keeps the root units' host-tools alive across garbage collection.
 const PROFILE: &str = "/nix/var/nix/profiles/host-tools";
 const LIBEXEC: &str = "/usr/local/libexec/host-tools";
-const NIX_SETTINGS: [(&str, &str); 4] = [
+const NIX_SETTINGS: [(&str, &str); 5] = [
     ("min-free", "10737418240"),
     ("max-free", "21474836480"),
     ("auto-optimise-store", "true"),
     // Keep optional cache outages from aborting builds; Nix logs the failure.
     ("fallback", "true"),
+    // Nix 2.36 pauses an HTTP/2 transfer when its 1 MiB download buffer fills and
+    // the stream never resumes, so large substitutions hang without an error.
+    ("http2", "false"),
 ];
 const TIMESHIFT_SCHEDULE: [(&str, &str); 10] = [
     ("schedule_monthly", "true"),
@@ -268,7 +271,7 @@ mod tests {
         assert_eq!(
             updated,
             "# local keys\nextra-substituters = https://cache\nmin-free = 10737418240\n\
-             max-free = 21474836480\nauto-optimise-store = true\nfallback = true\n"
+             max-free = 21474836480\nauto-optimise-store = true\nfallback = true\nhttp2 = false\n"
         );
         assert_eq!(set_values(&updated, &NIX_SETTINGS, " = "), updated);
     }
