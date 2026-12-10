@@ -11,10 +11,10 @@ for repo in "$@"; do
 	log=$(git -C "$repo" log --all --no-merges --reverse --author="$author" --since="$since" --until="$until" \
 		--date=format-local:'%a %H:%M' --format='%h|%ad|%s')
 	if [[ -z $log ]]; then
-		quiet+=("$(basename "$repo")")
+		quiet+=("$repo")
 		continue
 	fi
-	printf '## %s (%s)\n%s\n\n' "$(basename "$repo")" "$(wc -l <<<"$log")" "$log"
+	printf '## %s (%s)\n%s\n\n' "$repo" "$(wc -l <<<"$log")" "$log"
 done
 ((${#quiet[@]})) && echo "no commits: ${quiet[*]}"
 exit 0
