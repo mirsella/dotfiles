@@ -1,6 +1,6 @@
 { config, pkgs, ... }:
 let
-  version = "v3.3.5";
+  version = "v3.4.2";
   mediaPath = "/srv/data/fast/Photos";
   passwordMount = "${config.sops.secrets.immich_db_password.path}:/run/secrets/db_password:ro";
   configFile = (pkgs.formats.json { }).generate "immich.json" {
@@ -63,13 +63,13 @@ in
         ++ [ "--shm-size=128m" ];
     };
     immich_redis = {
-      image = "docker.io/valkey/valkey:9@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d";
+      image = "docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd";
       networks = [ "podman" ];
       podman.sdnotify = "healthy";
       extraOptions = healthcheckOptions "redis-cli ping | grep -q PONG";
     };
     immich_server = {
-      image = "ghcr.io/immich-app/immich-server:${version}@sha256:485d546a2e31d6a8b4db8423fcba5c109de8c218d93410af115fd1ccfc4352a6";
+      image = "ghcr.io/immich-app/immich-server:${version}@sha256:fc880c1bf665b4aab1e74c15e56ab871225989cd546536e6b77e771869af06bd";
       dependsOn = [ "immich_postgres" "immich_redis" ];
       ports = [ "127.0.0.1:2283:2283" ];
       environment = {
@@ -91,7 +91,7 @@ in
       extraOptions = healthcheckOptions "immich-healthcheck";
     };
     immich_ml = {
-      image = "ghcr.io/immich-app/immich-machine-learning:${version}@sha256:5b28c9352c8374b8a1ed96fbdd8d6755fea6e43510ec43fdf6538aa02ea40f56";
+      image = "ghcr.io/immich-app/immich-machine-learning:${version}@sha256:739405742a79bd7447227c553bb62ed5491aa36acf00bc667af7f9c93b6fae91";
       volumes = [ "immich-model-cache:/cache" ];
       networks = [ "podman" ];
       podman.sdnotify = "healthy";
