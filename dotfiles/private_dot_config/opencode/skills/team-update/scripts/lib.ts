@@ -75,11 +75,8 @@ export function dimensions(file: string): [number, number] {
   return [w, h];
 }
 
-/** `m/<stem>.<ext>` key of a published media name such as `clip.0123456789.mp4`. */
-export function mediaKey(name: string): string {
-  const parts = name.split(".");
-  return `${parts[0]}.${parts.at(-1)}`;
-}
+/** `<stem>.<ext>` key of a published media name such as `clip.0123456789.mp4`; unhashed names stay as they are. */
+export const mediaKey = (name: string): string => name.replace(/\.[0-9a-f]{10}(\.\w+)$/, "$1");
 
 /** The Chromium build the browser scripts drive, so Playwright never downloads one. */
 export const CHROMIUM = "/usr/bin/chromium";

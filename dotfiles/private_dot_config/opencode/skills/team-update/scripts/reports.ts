@@ -79,7 +79,11 @@ async function sites(): Promise<Array<Site>> {
 
 async function report(site: Site): Promise<Report | null> {
   const res = await fetch(`${site.url}/`);
-  const html = res.ok ? await res.text() : "";
+  if (!res.ok) {
+    console.error(`warning: skipped ${site.url}: ${res.status}`);
+    return null;
+  }
+  const html = await res.text();
   const end = meta(html, "team-update:end");
   if (!end) {
     return null;

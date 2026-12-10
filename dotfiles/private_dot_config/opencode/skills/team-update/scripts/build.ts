@@ -22,10 +22,15 @@ const files = new Map(
 );
 const published = (src: string): string =>
   files.get(mediaKey(src)) ?? fail(`missing media for m/${src}: run media.ts first`);
-const size = (name: string): [number, number] => dimensions(`${dir}/${name}`);
+const sizes = new Map<string, [number, number]>();
+const size = (name: string): [number, number] => {
+  const known = sizes.get(name) ?? dimensions(`${dir}/${name}`);
+  sizes.set(name, known);
+  return known;
+};
 
 function poster(video: string): string {
-  const key = `${video.split(".")[0]}-poster.webp`;
+  const key = mediaKey(video).replace(/\.\w+$/, "-poster.webp");
   const known = files.get(key);
   if (known) {
     return known;

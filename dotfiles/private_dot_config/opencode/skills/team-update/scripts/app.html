@@ -37,8 +37,8 @@ function layout(){
         const inner=span*colW+(span-1)*GAP-PAD;
         const side=cols>1&&inner>=MINTXT+26+mw;
         c.classList.toggle('side',side);
-        // Beside a picture the text column has free room, so the details show directly there; stacked or on phones they stay under "Read more".
-        const more=c.querySelector('.txt details.more'); if(more&&(side||!more.dataset.u)) more.open=side; // beside a picture the toggle is hidden (CSS) and the details always show
+        // Beside a picture the toggle is hidden (CSS) and the details show; stacked, they keep the reader's choice under "Read more".
+        const more=c.querySelector('.txt details.more'); if(more&&(side||!more.dataset.u)) more.open=side;
         c.style.setProperty('--mw',mw+'px');
         let hh=h;
         if(!side){ // stacked: shrink so the row fits on one line when that keeps media big enough
@@ -83,13 +83,15 @@ function show(i){
   if(src.tagName==='VIDEO'){
     el=document.createElement('video');Object.assign(el,{src:src.currentSrc||src.src,muted:true,loop:true,playsInline:true,autoplay:true});
     el.currentTime=src.currentTime||0;el.playbackRate=speeds[sp];
+    const v=el;v.addEventListener('timeupdate',()=>{if(v.duration&&document.activeElement!==seek)seek.value=v.currentTime/v.duration*1000});
   }else{el=document.createElement('img');el.src=src.currentSrc||src.src;el.alt=src.alt||''}
   el.draggable=false;stage.appendChild(el);
   vbar.hidden=src.tagName!=='VIDEO';playB.textContent='⏸';
   const fig=src.closest('figure'),card=src.closest('.card'),h3=card&&card.querySelector('h3');
   const title=h3?[...h3.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join('').trim():'';
   const fc=fig&&fig.querySelector('figcaption');
-  cap.innerHTML=(title?'<b>'+title.replace(/</g,'&lt;')+'</b> · ':'')+(src.dataset.l?'<b>'+src.dataset.l+'</b> · ':'')+(fc?fc.innerHTML.replace(/^Drag to compare[^.]*\.?\s*/,''):'');
+  const label=src.dataset.l&&!(fc&&fc.textContent.trim().startsWith(src.dataset.l))?'<b>'+src.dataset.l+'</b> · ':''; // skip when the caption already says "Before:"
+  cap.innerHTML=(title?'<b>'+title.replace(/</g,'&lt;')+'</b> · ':'')+label+(fc?fc.innerHTML:'');
   num.textContent=(idx+1)+' / '+items.length;
   s=1;tx=ty=0;size();apply();
 }
@@ -103,14 +105,13 @@ function close(fromPop){
   if(pushed){pushed=false;if(!fromPop)history.back()}
 }
 addEventListener('popstate',()=>close(true));
-items.forEach((m,i)=>{if(m.closest('.ba'))return;m.addEventListener('click',e=>{e.preventDefault();open(i)});m.tabIndex=0;m.setAttribute('role','button');m.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open(i)}})});
+items.forEach((m,i)=>{m.addEventListener('click',e=>{e.preventDefault();open(i)});m.tabIndex=0;m.setAttribute('role','button');m.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open(i)}})});
 const act={prev:()=>show(idx-1),next:()=>show(idx+1),close:()=>close(),
   in:()=>zoomAt(s*1.5,0,0),out:()=>zoomAt(s/1.5,0,0),fit:()=>zoomAt(1,0,0),
   play:()=>{if(!el||el.tagName!=='VIDEO')return;if(el.paused){el.play();playB.textContent='⏸'}else{el.pause();playB.textContent='▶'}},
   speed:()=>{sp=(sp+1)%speeds.length;speedB.textContent=speeds[sp]+'×';if(el&&el.tagName==='VIDEO')el.playbackRate=speeds[sp]}};
 lb.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b){e.stopPropagation();act[b.dataset.a]()}});
 seek.addEventListener('input',()=>{if(el&&el.duration){el.currentTime=seek.value/1000*el.duration}});
-(function tick(){if(!lb.hidden&&el&&el.tagName==='VIDEO'&&el.duration&&document.activeElement!==seek)seek.value=el.currentTime/el.duration*1000;requestAnimationFrame(tick)})();
 addEventListener('keydown',e=>{if(lb.hidden)return;
   const k=e.key;if(k==='Escape')close();else if(k==='ArrowLeft')show(idx-1);else if(k==='ArrowRight')show(idx+1);
   else if(k==='+'||k==='=')act.in();else if(k==='-')act.out();else if(k==='0')act.fit();else if(k===' '){e.preventDefault();act.play()}else return;});
@@ -127,24 +128,6 @@ const up=e=>{if(!pts.has(e.pointerId))return;pts.delete(e.pointerId);if(pts.size
   if(moved<6&&e.target===stage)close()};
 stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
 addEventListener('resize',()=>{if(!lb.hidden){size();apply()}});
-
-/* ---------- before/after slider ---------- */
-document.querySelectorAll('.ba-box').forEach(box=>{
-  const r=box.querySelector('.ba-r'),setP=v=>{v=Math.max(0,Math.min(100,v));box.style.setProperty('--p',v+'%');r.value=v};
-  let down=null;
-  const at=e=>{const b=box.getBoundingClientRect();return (e.clientX-b.left)/b.width*100};
-  box.addEventListener('pointerdown',e=>{if(e.target.closest('.ba-z'))return;down={x:e.clientX,y:e.clientY,id:e.pointerId,go:e.pointerType==='mouse'};if(down.go){box.setPointerCapture(e.pointerId);setP(at(e))}});
-  box.addEventListener('pointermove',e=>{
-    if(!down)return;
-    if(!down.go){const dx=Math.abs(e.clientX-down.x),dy=Math.abs(e.clientY-down.y);if(dx>6&&dx>dy){down.go=true;box.setPointerCapture(e.pointerId)}else if(dy>8){down=null;return}}
-    if(down.go){e.preventDefault();setP(at(e))}});
-  const end=e=>{if(down&&!down.go&&e.type==='pointerup')setP(at(e));down=null};
-  box.addEventListener('pointerup',end);box.addEventListener('pointercancel',()=>down=null);
-  box.addEventListener('dragstart',e=>e.preventDefault()); // a native image drag would cancel the pointer drag
-  r.addEventListener('input',()=>setP(+r.value));
-  box.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();setP(+r.value+(e.key==='ArrowLeft'?-5:5))}});
-  box.querySelector('.ba-z').addEventListener('click',e=>{e.stopPropagation();open(items.indexOf(box.querySelector('img.b4')))});
-});
 
 /* ---------- videos play only while on screen ---------- */
 const still=matchMedia('(prefers-reduced-motion: reduce)');
