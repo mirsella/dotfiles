@@ -1,0 +1,186 @@
+<div id="lb" hidden role="dialog" aria-modal="true" aria-label="Media viewer">
+  <div class="lb-stage"><button class="lb-x" data-a="close" aria-label="Close">✕</button><div class="lb-hint">Scroll or pinch to zoom · drag to move · double-click to zoom in</div></div>
+  <div class="lb-cap"></div>
+  <div class="lb-bar">
+    <button data-a="prev" aria-label="Previous">‹</button><span class="n"></span><button data-a="next" aria-label="Next">›</button>
+    <span class="sep"></span>
+    <button data-a="out" aria-label="Zoom out">−</button><button data-a="fit">Fit</button><button data-a="in" aria-label="Zoom in">+</button>
+    <span class="lb-vid"><span class="sep"></span><button data-a="play" aria-label="Play or pause">⏸</button><input type="range" min="0" max="1000" value="0" aria-label="Seek"><button data-a="speed" title="Playback speed">1×</button></span>
+  </div>
+</div>
+<script>
+(()=>{
+/* ---------- tetris layout ---------- */
+const flows=[...document.querySelectorAll('.flow')];
+document.querySelectorAll('details.more>summary').forEach(x=>x.addEventListener('click',()=>x.parentElement.dataset.u='1'));
+flows.forEach(f=>f.classList.add('js'));
+const GAP=16,ROW=4,MINTXT=300,PAD=46,FIGGAP=12;
+const arOf=fig=>parseFloat(fig.style.getPropertyValue('--ar'))||1;
+let busy=false;
+function layout(){
+  busy=true;
+  const h=Math.round(Math.max(280,Math.min(540,innerHeight*.58)));
+  for(const f of flows){
+    const tracks=getComputedStyle(f).gridTemplateColumns.split(' ').filter(Boolean);
+    const cols=tracks.length,colW=parseFloat(tracks[0]);
+    for(const c of f.querySelectorAll('.card')){
+      const m=c.querySelector(':scope>.media');
+      let span=+c.dataset.span||1, mw=0, figs=[];
+      if(m){
+        figs=[...m.querySelectorAll(':scope>figure')];
+        mw=figs.reduce((a,x)=>a+arOf(x),0)*h+FIGGAP*(figs.length-1);
+        span=Math.max(span,Math.ceil((MINTXT+26+mw+PAD+GAP)/(colW+GAP)));
+      }
+      span=Math.min(span,cols);
+      c.style.gridColumn='span '+span;
+      if(m){
+        const inner=span*colW+(span-1)*GAP-PAD;
+        const side=cols>1&&inner>=MINTXT+26+mw;
+        c.classList.toggle('side',side);
+        // Beside a picture the text column has free room, so the details show directly there; stacked or on phones they stay under "Read more".
+        const more=c.querySelector('.txt details.more'); if(more&&(side||!more.dataset.u)) more.open=side; // beside a picture the toggle is hidden (CSS) and the details always show
+        c.style.setProperty('--mw',mw+'px');
+        let hh=h;
+        if(!side){ // stacked: shrink so the row fits on one line when that keeps media big enough
+          const fit=(inner-FIGGAP*(figs.length-1))/figs.reduce((a,x)=>a+arOf(x),0);
+          if(fit<h&&fit>=h*.55) hh=fit;
+        }
+        m.style.setProperty('--h',Math.floor(hh)+'px');
+      }
+    }
+  }
+  for(const f of flows) for(const c of f.querySelectorAll('.card'))
+    c.style.gridRowEnd='span '+Math.ceil((c.getBoundingClientRect().height+GAP)/ROW);
+  requestAnimationFrame(()=>busy=false);
+}
+let raf=0;const schedule=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;layout()})};
+const ro=new ResizeObserver(()=>{if(!busy)schedule()});
+flows.forEach(f=>{ro.observe(f);f.querySelectorAll('.card').forEach(c=>ro.observe(c))});
+addEventListener('resize',schedule);layout();
+
+/* ---------- viewer ---------- */
+const lb=document.getElementById('lb'),stage=lb.querySelector('.lb-stage'),cap=lb.querySelector('.lb-cap'),
+      num=lb.querySelector('.n'),vbar=lb.querySelector('.lb-vid'),seek=vbar.querySelector('input'),
+      playB=lb.querySelector('[data-a=play]'),speedB=lb.querySelector('[data-a=speed]'),hint=lb.querySelector('.lb-hint');
+const items=[...document.querySelectorAll('.media img,.media video')];
+let idx=0,el=null,s=1,tx=0,ty=0,speeds=[1,.5,.25],sp=0,pushed=false;
+const apply=()=>{if(el)el.style.transform=`translate(${tx}px,${ty}px) scale(${s})`};
+function size(){
+  if(!el)return;const r=stage.getBoundingClientRect(),src=items[idx];
+  const ar=parseFloat(src.closest('figure').style.getPropertyValue('--ar'))||1;
+  const nw=+src.getAttribute('width')||r.width;
+  let w=Math.min(r.width-24,(r.height-24)*ar);w=Math.min(w,nw*2.2);
+  el.style.width=w+'px';el.style.height=w/ar+'px';
+}
+function zoomAt(ns,px,py){ // px,py relative to stage centre
+  ns=Math.max(1,Math.min(10,ns));
+  tx=px-(px-tx)*ns/s;ty=py-(py-ty)*ns/s;s=ns;if(s===1)tx=ty=0;apply();
+}
+const centre=e=>{const r=stage.getBoundingClientRect();return[e.clientX-r.left-r.width/2,e.clientY-r.top-r.height/2]};
+function show(i){
+  idx=(i+items.length)%items.length;const src=items[idx];
+  if(el)el.remove();
+  if(src.tagName==='VIDEO'){
+    el=document.createElement('video');Object.assign(el,{src:src.currentSrc||src.src,muted:true,loop:true,playsInline:true,autoplay:true});
+    el.currentTime=src.currentTime||0;el.playbackRate=speeds[sp];
+  }else{el=document.createElement('img');el.src=src.currentSrc||src.src;el.alt=src.alt||''}
+  el.draggable=false;stage.appendChild(el);
+  vbar.hidden=src.tagName!=='VIDEO';playB.textContent='⏸';
+  const fig=src.closest('figure'),card=src.closest('.card'),h3=card&&card.querySelector('h3');
+  const title=h3?[...h3.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join('').trim():'';
+  const fc=fig&&fig.querySelector('figcaption');
+  cap.innerHTML=(title?'<b>'+title.replace(/</g,'&lt;')+'</b> · ':'')+(src.dataset.l?'<b>'+src.dataset.l+'</b> · ':'')+(fc?fc.innerHTML.replace(/^Drag to compare[^.]*\.?\s*/,''):'');
+  num.textContent=(idx+1)+' / '+items.length;
+  s=1;tx=ty=0;size();apply();
+}
+function open(i){
+  lb.hidden=false;document.documentElement.style.overflow='hidden';show(i);
+  if(!pushed){history.pushState({lb:1},'');pushed=true}
+  hint.style.opacity=1;setTimeout(()=>hint.style.opacity=0,2600);
+}
+function close(fromPop){
+  if(lb.hidden)return;lb.hidden=true;document.documentElement.style.overflow='';if(el){el.remove();el=null}
+  if(pushed){pushed=false;if(!fromPop)history.back()}
+}
+addEventListener('popstate',()=>close(true));
+items.forEach((m,i)=>{if(m.closest('.ba'))return;m.addEventListener('click',e=>{e.preventDefault();open(i)});m.tabIndex=0;m.setAttribute('role','button');m.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open(i)}})});
+const act={prev:()=>show(idx-1),next:()=>show(idx+1),close:()=>close(),
+  in:()=>zoomAt(s*1.5,0,0),out:()=>zoomAt(s/1.5,0,0),fit:()=>zoomAt(1,0,0),
+  play:()=>{if(!el||el.tagName!=='VIDEO')return;if(el.paused){el.play();playB.textContent='⏸'}else{el.pause();playB.textContent='▶'}},
+  speed:()=>{sp=(sp+1)%speeds.length;speedB.textContent=speeds[sp]+'×';if(el&&el.tagName==='VIDEO')el.playbackRate=speeds[sp]}};
+lb.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b){e.stopPropagation();act[b.dataset.a]()}});
+seek.addEventListener('input',()=>{if(el&&el.duration){el.currentTime=seek.value/1000*el.duration}});
+(function tick(){if(!lb.hidden&&el&&el.tagName==='VIDEO'&&el.duration&&document.activeElement!==seek)seek.value=el.currentTime/el.duration*1000;requestAnimationFrame(tick)})();
+addEventListener('keydown',e=>{if(lb.hidden)return;
+  const k=e.key;if(k==='Escape')close();else if(k==='ArrowLeft')show(idx-1);else if(k==='ArrowRight')show(idx+1);
+  else if(k==='+'||k==='=')act.in();else if(k==='-')act.out();else if(k==='0')act.fit();else if(k===' '){e.preventDefault();act.play()}else return;});
+stage.addEventListener('wheel',e=>{e.preventDefault();const[px,py]=centre(e);const d=e.deltaMode===1?e.deltaY*30:e.deltaY;zoomAt(s*Math.exp(-d*.0018),px,py)},{passive:false});
+stage.addEventListener('dblclick',e=>{const[px,py]=centre(e);zoomAt(s>1.05?1:2.5,px,py)});
+const pts=new Map();let moved=0,start=null,pinch=null;
+stage.addEventListener('pointerdown',e=>{if(e.target.closest('button'))return;stage.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);moved=0;start=[e.clientX,e.clientY];
+  if(pts.size===2){const[a,b]=[...pts.values()];pinch={d:Math.hypot(a[0]-b[0],a[1]-b[1]),s}}stage.classList.add('drag')});
+stage.addEventListener('pointermove',e=>{if(!pts.has(e.pointerId))return;const p=pts.get(e.pointerId);const dx=e.clientX-p[0],dy=e.clientY-p[1];pts.set(e.pointerId,[e.clientX,e.clientY]);moved+=Math.abs(dx)+Math.abs(dy);
+  if(pts.size===2&&pinch){const[a,b]=[...pts.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);const[px,py]=centre({clientX:(a[0]+b[0])/2,clientY:(a[1]+b[1])/2});zoomAt(pinch.s*d/pinch.d,px,py)}
+  else if(s>1){tx+=dx;ty+=dy;apply()}});
+const up=e=>{if(!pts.has(e.pointerId))return;pts.delete(e.pointerId);if(pts.size<2)pinch=null;if(pts.size)return;stage.classList.remove('drag');
+  if(s===1&&start){const dx=e.clientX-start[0],dy=e.clientY-start[1];if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5){show(idx+(dx<0?1:-1));return}}
+  if(moved<6&&e.target===stage)close()};
+stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+addEventListener('resize',()=>{if(!lb.hidden){size();apply()}});
+
+/* ---------- before/after slider ---------- */
+document.querySelectorAll('.ba-box').forEach(box=>{
+  const r=box.querySelector('.ba-r'),setP=v=>{v=Math.max(0,Math.min(100,v));box.style.setProperty('--p',v+'%');r.value=v};
+  let down=null;
+  const at=e=>{const b=box.getBoundingClientRect();return (e.clientX-b.left)/b.width*100};
+  box.addEventListener('pointerdown',e=>{if(e.target.closest('.ba-z'))return;down={x:e.clientX,y:e.clientY,id:e.pointerId,go:e.pointerType==='mouse'};if(down.go){box.setPointerCapture(e.pointerId);setP(at(e))}});
+  box.addEventListener('pointermove',e=>{
+    if(!down)return;
+    if(!down.go){const dx=Math.abs(e.clientX-down.x),dy=Math.abs(e.clientY-down.y);if(dx>6&&dx>dy){down.go=true;box.setPointerCapture(e.pointerId)}else if(dy>8){down=null;return}}
+    if(down.go){e.preventDefault();setP(at(e))}});
+  const end=e=>{if(down&&!down.go&&e.type==='pointerup')setP(at(e));down=null};
+  box.addEventListener('pointerup',end);box.addEventListener('pointercancel',()=>down=null);
+  box.addEventListener('dragstart',e=>e.preventDefault()); // a native image drag would cancel the pointer drag
+  r.addEventListener('input',()=>setP(+r.value));
+  box.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();setP(+r.value+(e.key==='ArrowLeft'?-5:5))}});
+  box.querySelector('.ba-z').addEventListener('click',e=>{e.stopPropagation();open(items.indexOf(box.querySelector('img.b4')))});
+});
+
+/* ---------- videos play only while on screen ---------- */
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+const vids=[...document.querySelectorAll('.media video')];
+const io=new IntersectionObserver(es=>{for(const e of es){const v=e.target;if(e.isIntersecting&&lb.hidden&&!still.matches)v.play().catch(()=>{});else if(!v.paused)v.pause()}},{threshold:.35});
+const watch=()=>vids.forEach(v=>{io.unobserve(v);io.observe(v)});watch();
+new MutationObserver(()=>{if(lb.hidden)watch();else vids.forEach(v=>v.pause())}).observe(lb,{attributes:true,attributeFilter:['hidden']});
+
+/* ---------- filter by label ---------- */
+const names={new:'New',red:'Redesign',imp:'Improvement',fix:'Fix',wip:'In progress'};
+const fbar=document.getElementById('fbar');let cur=null;
+function filter(k){
+  cur=cur===k?null:k;
+  document.querySelectorAll('.legend .f').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.k===cur)));
+  const secs=[...document.querySelectorAll('section')].filter(s=>!['todos','numbers'].includes(s.id));
+  for(const sec of secs){
+    let any=false;
+    for(const c of sec.querySelectorAll('.card')){
+      const h=c.querySelector('h3'),own=!cur||!!(h&&h.querySelector(':scope>.tag.'+cur));
+      let li=false;
+      for(const l of c.querySelectorAll('ul.small>li')){const ok=own||(l.querySelector('.tag.'+cur)!=null);l.hidden=!ok;li=li||ok}
+      const show=own||li;c.hidden=!show;any=any||show;
+      const fold=c.querySelector('details.fold');
+      if(fold){if(cur&&li&&!own){if(!fold.open){fold.open=true;fold.dataset.auto=1}}else if(fold.dataset.auto){fold.open=false;delete fold.dataset.auto}}
+    }
+    sec.hidden=!any;
+  }
+  // hide a part heading when every section under it is hidden
+  document.querySelectorAll('.part').forEach(p=>{let n=p.nextElementSibling,vis=false;while(n&&!n.classList.contains('part')){if(n.tagName==='SECTION'&&!n.hidden)vis=true;n=n.nextElementSibling}p.hidden=!vis});
+  fbar.hidden=!cur;
+  if(cur){const n=secs.reduce((a,s)=>a+[...s.querySelectorAll('.card:not([hidden]) h3>.tag.'+cur+', ul.small>li:not([hidden])>.tag.'+cur)].length,0);
+    fbar.firstElementChild.textContent='Showing only “'+names[cur]+'” · '+n+' item'+(n===1?'':'s')}
+  schedule();
+  if(cur){const first=document.querySelector('section:not([hidden])');if(first&&first.getBoundingClientRect().top<0)first.scrollIntoView({behavior:'smooth'})}
+}
+document.querySelectorAll('.legend .f').forEach(b=>b.addEventListener('click',()=>filter(b.dataset.k)));
+fbar.querySelector('button').addEventListener('click',()=>filter(cur));
+})();
+</script>
