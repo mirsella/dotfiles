@@ -4,8 +4,8 @@
 //   bun reports.mjs template RUN_DIR PREFIX   newest report -> RUN_DIR/site/index.src.html, ready to edit;
 //                                             prints its window end and its in-progress section as text
 //   bun reports.mjs index OUT_DIR PREFIX      the page listing every report -> OUT_DIR/index.html
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const [cmd, arg, prefix = arg] = process.argv.slice(2);
 const key = process.env.BEACON_API_KEY;
@@ -13,7 +13,6 @@ if (!key || !prefix || !['list', 'template', 'index'].includes(cmd)) {
   console.error('usage: bun reports.mjs list PREFIX | template RUN_DIR PREFIX | index OUT_DIR PREFIX (needs BEACON_API_KEY)');
   process.exit(2);
 }
-const here = dirname(new URL(import.meta.url).pathname);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const text = h => h.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const meta = (h, n) => h.match(new RegExp(`<meta (?:name|property)="${n}" content="([^"]*)"`))?.[1] ?? '';
@@ -51,19 +50,14 @@ if (cmd === 'list') {
 } else if (cmd === 'template') {
   const root = resolve(arg), prev = reps[0];
   mkdirSync(`${root}/site`, { recursive: true });
-  let src;
-  if (prev) {
-    src = prev.html
-      .replace(/<!--team-update:app-->[\s\S]*?<!--\/team-update:app-->\n?/, '')
-      .replace(/content="[^"]*\bog\.[^"]*jpg"/g, 'content="m/og.jpg"')
-      .replaceAll(prev.url, '{{BASE}}');
-    console.log(`template: ${prev.url} (window ended ${prev.end}, ${prev.range}, before ${prev.call})`);
-    const next = prev.html.match(/id="next"[\s\S]*?(?=<section id="numbers"|<footer)/)?.[0];
-    if (next) console.log(`\nIts "What's next" part, to follow up on:\n${text(`<x ${next}`.replace(/<summary[\s\S]*?<\/summary>/g, '')).slice(0, 4000)}`);
-  } else {
-    src = readFileSync(`${here}/template.html`, 'utf8');
-    console.log('template: no report found on Beacon, using the bundled template.html');
-  }
+  if (!prev) { console.error(`template: no report with prefix ${prefix} on Beacon. Every page is built from the previous one, so stop and tell the user.`); process.exit(1); }
+  const src = prev.html
+    .replace(/<!--team-update:app-->[\s\S]*?<!--\/team-update:app-->\n?/, '')
+    .replace(/content="[^"]*\bog\.[^"]*jpg"/g, 'content="m/og.jpg"')
+    .replaceAll(prev.url, '{{BASE}}');
+  console.log(`template: ${prev.url} (window ended ${prev.end}, ${prev.range}, before ${prev.call})`);
+  const next = prev.html.match(/id="next"[\s\S]*?(?=<section id="numbers"|<footer)/)?.[0];
+  if (next) console.log(`\nIts "What's next" part, to follow up on:\n${text(`<x ${next}`.replace(/<summary[\s\S]*?<\/summary>/g, '')).slice(0, 4000)}`);
   writeFileSync(`${root}/site/index.src.html`, src);
   console.log(`\nwrote ${root}/site/index.src.html`);
 } else {
