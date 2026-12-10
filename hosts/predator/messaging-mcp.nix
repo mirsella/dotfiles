@@ -20,6 +20,7 @@ let
       env = ''
         WHATSAPP_MCP_TOKEN=${placeholder "whatsapp"}
         WHATSAPP_MCP_PUBLIC_ORIGIN=${publicOrigin}
+        WHATSAPP_MCP_FULL_HISTORY=1
       '';
       # -allow-remote is what turns on the bearer check; the bind stays loopback.
       exec = [

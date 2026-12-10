@@ -378,15 +378,16 @@ installs one launcher, `~/.local/bin/agent-mcp <target>`, which starts the
 selected server over stdio. Fly, Slack and Notion run locally; Linear, PostHog,
 PlanetScale, Cloudflare, Resend and Google Workspace connect directly to their vendor MCPs, and the
 messaging servers to Predator,
-through `mcp-remote`. Predator's Hermes calls the same launcher from the Nix
-store. All clients use the `slack` server name.
+through `mcp-remote`. Predator's Hermes calls the same launcher through its
+stable `~/.local/bin/agent-mcp` link. All clients use the `slack` server name.
 
 Hermes marks every app server `lazy`: it registers tools from its schema cache
 and starts the launcher on the first call, so idle servers cost no process.
 Its Tool Search keeps MCP schemas out of the prompt until a tool is described.
-A server never connected before connects once at startup to fill the cache.
-Hermes only adds missing settings, so a changed server entry in
-`config.yaml` must be deleted by hand before the next activation rewrites it.
+The cache is keyed on each server's command, args and URL; a new or changed
+entry connects once at startup to refill it. `lazy-mcp-cache.patch` makes
+Predator's Hermes ignore cache TTLs, because mcp 2.x reads a missing `ttlMs`
+as 0 and would otherwise connect every server at each start.
 
 On the workstations, OpenCode connects to these apps, Browser (`browser`),
 Computer Use (`computer_use`), and Context7 (`context7-broker`) on demand.
@@ -446,9 +447,11 @@ Pair or log in on Predator with `messaging-mcp <app> <command>`:
 `whatsapp login -phone +NUMBER`, `google-messages pair --google` (paste the
 messages.google.com `Cookie` header, then confirm the emoji on the phone), and
 `telegram login --account default`. Telegram also needs `telegram-api-id` and
-`telegram-api-hash` from my.telegram.org in the same SOPS file. Telegram asks
+`telegram-api-hash` from my.telegram.org in the same SOPS file.
 Telegram owner approvals are off: the service's preStart writes an indefinite
 bypass for the logged-in account. Hard refusals still apply.
+WhatsApp pairs with full history (`WHATSAPP_MCP_FULL_HISTORY=1`); its
+`request_sync` tool backfills older messages for one chat at a time.
 
 `messaging-mcp-health` calls each server's status tool every 15 minutes and
 pings the `messaging-health` healthchecks.io check only when all three
