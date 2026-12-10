@@ -2,14 +2,13 @@
 
 ## Deploy
 
-- Inspect the remote checkout's status and diff, including `flake.lock`.
-  Sync only reviewed changes; never overwrite concurrent work with a
-  whole-tree sync. Stop `nixos-upgrade.timer`, wait for any queued or running
+- Stop `nixos-upgrade.timer`, wait for any queued or running
   `nixos-upgrade.service`, and restore the timer if it was active before.
-- Follow [Rebuild](../../docs/rebuild.md#rebuild): build the toplevel as `mirsella`
-  over SSH, then activate it as root. Root cannot evaluate this user-owned
-  Git flake; a transient user unit has no `nix` on `PATH`. Wait on the
-  existing build rather than restarting it.
+- Follow [Rebuild](../../docs/rebuild.md#rebuild): build the toplevel on main
+  or laptop, copy it to Predator, then activate it there as root. Predator's
+  nix-daemon is capped at 3 GiB; don't build the system on Predator.
+- Adding a package that Predator can't build within that cap: list it in
+  `workstationBuilt` in `flake.nix`.
 - The daily upgrade uses the deployed Nix-store source, tries an idle slot
   from 04:00 to 06:00, and needs 30 GiB free on root. It refreshes `nixpkgs`
   and selects the latest stable Hermes release without writing `flake.lock`

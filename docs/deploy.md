@@ -61,12 +61,13 @@ Hosts with no target are skipped. Say which ones and why.
 - **Predator system:** follow [Predator rules](../hosts/predator/AGENTS.md):
   1. Record whether `nixos-upgrade.timer` is active, stop it, and wait for
      any running `nixos-upgrade.service` to finish.
-  2. Build as `mirsella`:
-     `toplevel=$(nix build '/home/mirsella/dev/dotfiles#nixosConfigurations.predator.config.system.build.toplevel' --print-out-paths --no-link)`.
-  3. If `$toplevel/etc/hermes-release-revision` differs from
+  2. Build on main or laptop, from the pushed checkout, and copy the closure:
+     `toplevel=$(nix build .#nixosConfigurations.predator.config.system.build.toplevel --print-out-paths --no-link)`,
+     then `nix copy --no-check-sigs --to 'ssh://predator?remote-program=sudo nix-store' "$toplevel"`.
+  3. If `$toplevel/etc/hermes-release-revision` differs from Predator's
      `/etc/hermes-release-revision`, run
      `sudo systemctl start hermes-backup.service` and confirm it succeeded.
-  4. `sudo predator-boot switch "$toplevel"`. A `RebootRequired` outcome
+  4. On Predator, `sudo predator-boot switch "$toplevel"`. A `RebootRequired` outcome
      means the new kernel or initrd waits for a manual reboot. Report it, and
      don't reboot unless asked.
   5. Restart the timer if it was active before.

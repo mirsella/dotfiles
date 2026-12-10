@@ -7,6 +7,10 @@
       flake = false;
     };
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Builds Predator packages too large for its capped nix-daemon. Predator's
+    # daily upgrade refreshes only `nixpkgs`, so these keep the store paths
+    # that a workstation deploy copied there.
+    nixpkgs-workstation-built.url = "github:NixOS/nixpkgs/nixos-unstable";
     bootvine = {
       url = "git+https://codeberg.org/wvhulle/bootvine?ref=refs/tags/v0.1.3";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -111,13 +115,23 @@
           python3Packages = final.python3.pkgs;
         })
         (final: _: (import ./pkgs final) // inputPackages final)
+        (final: _: nixpkgs.lib.genAttrs workstationBuilt (name: workstationPkgs.${name}))
       ];
+      workstationBuilt = [ "telegram-mcp" ];
+      workstationPkgs = import inputs.nixpkgs-workstation-built {
+        system = "x86_64-linux";
+        overlays = [
+          inputs.rust-overlay.overlays.default
+          (final: _: nixpkgs.lib.genAttrs workstationBuilt (name: final.callPackage (./pkgs + "/${name}") { }))
+        ];
+      };
       pkgs = import nixpkgs {
         system = "x86_64-linux";
         inherit overlays;
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "sleev";
       };
-      customPackages = (import ./pkgs pkgs) // inputPackages pkgs;
+      customPackages = (import ./pkgs pkgs) // inputPackages pkgs
+        // nixpkgs.lib.genAttrs workstationBuilt (name: workstationPkgs.${name});
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
       stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "codexbar-plasmoid" ];

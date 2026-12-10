@@ -1,4 +1,4 @@
-{ makeRustPlatform, rust-bin, fetchFromGitHub, lib }:
+{ makeRustPlatform, rust-bin, fetchFromGitHub, lib, aws-lc, pkg-config, sqlite }:
 let
   # Upstream tracks the newest stable release (rust-toolchain.toml).
   rust = rust-bin.stable.latest.default;
@@ -17,22 +17,10 @@ rustPlatform.buildRustPackage {
     hash = "sha256-YJCOSPCoNz5iHWhCar/IIEq0dbL8fNdgTAtn/ix2Alk=";
   };
   cargoHash = "sha256-SNmInK5wZsc5IXKeV5z5Ivcoese82UxGQx5PEfWdqiY=";
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ aws-lc sqlite ];
   cargoBuildFlags = [ "--bin" "telegram-mcp" ];
   cargoTestFlags = [ "--bin" "telegram-mcp" ];
-  # At full optimization the generated grammers-tl-types crate exceeds
-  # Predator's 7 GiB during its daily upgrade.
-  postPatch = ''
-    cat >> Cargo.toml <<'EOF'
-
-    [profile.release.package.grammers-tl-types]
-    opt-level = 1
-    codegen-units = 16
-    EOF
-  '';
-  env = {
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
-    CARGO_PROFILE_RELEASE_LTO = "off";
-  };
   meta = {
     description = "Native Rust Telegram MCP server powered by grammers";
     homepage = "https://github.com/KiaroSama/Telegram-mcp";

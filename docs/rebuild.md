@@ -15,14 +15,20 @@ agent installs in [docs/agents.md](agents.md). Chezmoi owns editable application
 dotfiles; Home Manager activation does not run it. Root-owned Arch files come
 from `arch/`; see [Custom service programs](#custom-service-programs).
 
-Predator is the only NixOS host. Its checkout is owned by `mirsella`, and root cannot evaluate a Git flake
-owned by another user (`repository path ... is not owned by current user`), so
-`sudo nixos-rebuild` fails there. Build as the owner and activate as root:
+Predator is the only NixOS host. Its nix-daemon is capped at 3 GiB, so build
+its system on main or laptop, copy the closure as root on Predator (the copy is
+unsigned; `sudo nix-store --serve` makes it trusted), and activate it there:
 
 ```sh
-toplevel=$(nix build '/home/mirsella/dev/dotfiles#nixosConfigurations.predator.config.system.build.toplevel' --print-out-paths --no-link)
-sudo predator-boot switch "$toplevel"
+toplevel=$(nix build .#nixosConfigurations.predator.config.system.build.toplevel --print-out-paths --no-link)
+nix copy --no-check-sigs --to 'ssh://predator?remote-program=sudo nix-store' "$toplevel"
+ssh predator "sudo predator-boot switch $toplevel"
 ```
+
+Packages listed in `workstationBuilt` in `flake.nix` (Telegram MCP, whose
+generated TL crate needs more than 3.4 GB in rustc) come from the separate
+`nixpkgs-workstation-built` input. The daily upgrade refreshes only `nixpkgs`,
+so it reuses their copied store paths instead of rebuilding them.
 
 Predator's daily upgrade refreshes `nixpkgs` and selects the latest stable
 Hermes release from GitHub against the deployed configuration's read-only
