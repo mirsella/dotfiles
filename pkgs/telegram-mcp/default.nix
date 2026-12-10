@@ -19,8 +19,16 @@ rustPlatform.buildRustPackage {
   cargoHash = "sha256-SNmInK5wZsc5IXKeV5z5Ivcoese82UxGQx5PEfWdqiY=";
   cargoBuildFlags = [ "--bin" "telegram-mcp" ];
   cargoTestFlags = [ "--bin" "telegram-mcp" ];
-  # The release profile's single codegen unit and LTO make the generated
-  # grammers-tl-types crate exceed Predator's 7 GiB during its daily upgrade.
+  # At full optimization the generated grammers-tl-types crate exceeds
+  # Predator's 7 GiB during its daily upgrade.
+  postPatch = ''
+    cat >> Cargo.toml <<'EOF'
+
+    [profile.release.package.grammers-tl-types]
+    opt-level = 1
+    codegen-units = 16
+    EOF
+  '';
   env = {
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
     CARGO_PROFILE_RELEASE_LTO = "off";
