@@ -44,7 +44,8 @@ let
   directServers = mcp.directServers launcherCommand;
   launchTarget = name: server:
     let
-      google = lib.hasPrefix "google-" (server.credential or "");
+      # Google Workspace OAuth clients; google-messages is a plain bearer server.
+      google = lib.elem (server.credential or "") [ "google-personal" "google-work" ];
       stateName =
         if google && lib.hasSuffix "-voxride" name
         then "${lib.removeSuffix "-voxride" name}-work"
