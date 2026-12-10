@@ -104,7 +104,7 @@ pub(crate) fn plan(facts: &Facts) -> Plan {
     let (target, apply) = if probe.nixos {
         (
             "system",
-            "build the toplevel, back up Hermes if its revision changes, then predator-boot switch",
+            "build the toplevel on main or laptop and nix copy it, back up Hermes if its revision changes, then predator-boot switch",
         )
     } else {
         (
