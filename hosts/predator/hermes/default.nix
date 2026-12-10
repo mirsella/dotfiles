@@ -190,7 +190,9 @@ let
               result = pkgs.callPackage dependency args;
               patchRuntime = _: prev: {
                 hermes-agent = prev.hermes-agent.overrideAttrs (old: {
-                  patches = (old.patches or []) ++ [ ./runtime-compat.patch ./piper-language.patch ];
+                  # lazy-mcp-cache: mcp 2.x reads a missing ttlMs as 0, which
+                  # expired every schema cache entry and made lazy servers eager.
+                  patches = (old.patches or []) ++ [ ./runtime-compat.patch ./piper-language.patch ./lazy-mcp-cache.patch ];
                 });
               };
             in

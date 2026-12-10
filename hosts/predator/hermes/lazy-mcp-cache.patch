@@ -1,0 +1,20 @@
+--- a/tools/mcp/schema.py
++++ b/tools/mcp/schema.py
+@@ -438,14 +438,9 @@
+         entry = _load_all().get(server_name)
+     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+         return None
+-    ttl_ms = entry.get("ttl_ms")
+-    written_at = entry.get("written_at")
+-    expired = (
+-        isinstance(ttl_ms, (int, float))
+-        and isinstance(written_at, (int, float))
+-        and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
+-    )
+-    return None if expired else entry
++    # Lazy registration is the only reader, and its first-use connect re-lists
++    # tools, so ignore TTL hints: mcp 2.x reports a missing ttlMs as 0.
++    return entry
+ 
+ 
+ def write_cache_entry(
