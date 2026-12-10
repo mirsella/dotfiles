@@ -1,9 +1,9 @@
 {
   "browser": {
     "package": "@mirsella/browser-mcp",
-    "version": "2.1.10",
-    "npmIntegrity": "sha512-st0y/oWzFr6qrecxtrBlyr+ufSqMMrdW+gHsp0gg9nMJ/y97m7ptbhkPpNNiAOHEtXil5oUV/R+tNSyvdtU8IQ==",
-    "codexContentHash": "sha256:bc93736f205737e593f0ed2ddf52581176f2a6abc3c1151269c0465900ca3387"
+    "version": "2.1.11",
+    "npmIntegrity": "sha512-3llyUfs5inqGsBESk2+h86Ni4EQH1W9ULDpNkvSYgcIgUfp113jsdfnBHVeOyt6njbj4Lc5PyAwCrQj583vtYg==",
+    "codexContentHash": "sha256:9ee7e529b2ce7391cc72d03dd44e8ad377eca5c35deb87d27b7a7cb982325cb1"
   },
   "computerUse": {
     "package": "@mirsella/computer-use-mcp",
