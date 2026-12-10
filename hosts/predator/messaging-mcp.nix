@@ -54,10 +54,9 @@ let
       '';
       # The server refuses to start when a file root is missing.
       preStart = "mkdir -p /var/lib/telegram-mcp/files";
-      exec = [
-        (lib.getExe pkgs.telegram-mcp) "--config" config.sops.templates."telegram-mcp.env".path
-        "serve" "--http" "127.0.0.1:8766"
-      ];
+      # No --config: login records accounts in the state directory's .env, and
+      # process TELEGRAM_* values from the secrets template override that file.
+      exec = [ (lib.getExe pkgs.telegram-mcp) "serve" "--http" "127.0.0.1:8766" ];
       environment = {
         TELEGRAM_STATE_DIR = "/var/lib/telegram-mcp";
         TELEGRAM_MCP_LOG_FILE = "off";
@@ -136,16 +135,20 @@ in
       }
     '') services));
 
-  # Run login and pairing commands as the service user with the same state.
+  # Run login and pairing commands (as root) in the service's user, working
+  # directory and environment: `messaging-mcp <name> ARGS...`.
   environment.systemPackages = [
     (pkgs.writeShellScriptBin "messaging-mcp" ''
       set -eu
       case "''${1:-}" in
-        whatsapp) shift; exec sudo -u ${user} ${lib.getExe pkgs.whatsapp-mcp} -store /var/lib/whatsapp-mcp "$@" ;;
-        google-messages) shift; exec sudo -u ${user} env OPENMESSAGES_DATA_DIR=/var/lib/openmessage ${lib.getExe pkgs.openmessage} "$@" ;;
-        telegram) shift; exec sudo -u ${user} env TELEGRAM_STATE_DIR=/var/lib/telegram-mcp TELEGRAM_MCP_LOG_FILE=off \
-          ${lib.getExe pkgs.telegram-mcp} --config ${config.sops.templates."telegram-mcp.env".path} "$@" ;;
-        *) echo "usage: messaging-mcp whatsapp|google-messages|telegram ARGS..." >&2; exit 2 ;;
+      ${lib.concatStrings (lib.mapAttrsToList (name: service: let dir = "/var/lib/${stateDir name}"; in ''
+        ${name}) shift; exec systemd-run --quiet --pty --wait --collect --service-type=exec \
+          -p User=${user} -p Group=${user} -p UMask=0077 -p WorkingDirectory=${dir} \
+          ${lib.optionalString (config.sops.templates ? "${stateDir name}.env") "-p EnvironmentFile=${config.sops.templates."${stateDir name}.env".path}"} \
+          ${lib.escapeShellArgs (lib.mapAttrsToList (k: v: "--setenv=${k}=${v}") (service.environment or { }))} \
+          ${lib.escapeShellArg (lib.head service.exec)} ${lib.optionalString (name == "whatsapp") "-store ${dir}"} "$@" ;;
+      '') services)}
+        *) echo "usage: messaging-mcp ${lib.concatStringsSep "|" (lib.attrNames services)} ARGS..." >&2; exit 2 ;;
       esac
     '')
   ];
