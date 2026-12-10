@@ -382,11 +382,14 @@ store. All clients use the `slack` server name.
 
 On the workstations, OpenCode connects to these apps, Browser (`browser`),
 Computer Use (`computer_use`), and Context7 (`context7-broker`) on demand.
-Call `tools.mcp.open({ server: "linear" })` in Code Mode, then use the
-server's tools on the next step. Connections last until disconnected in
-`/mcps` or the workspace is unloaded. URL-backed app connectors can share a
-connection across workspaces in the same OpenCode process when they negotiate
-MCP protocol `2026-07-28`.
+Call `tools.mcp.open({ server: "linear" })` in Code Mode, end that `execute`
+call, then use the server's tools on the next step. The result names where
+they appear: inside `execute` as `tools.<server>.<tool>(args)`, or on the
+native tool list for servers registered with `codemode: false`. Browser uses
+Code Mode, so `await tools.browser.new_page({ url })`. Connections last until
+disconnected in `/mcps` or the workspace is unloaded. URL-backed app
+connectors can share a connection across workspaces in the same OpenCode
+process when they negotiate MCP protocol `2026-07-28`.
 
 Gmail, Calendar, Docs, Drive, Sheets and Notion have separate `-personal` and
 `-voxride` servers. Chat, People, Slides and Tasks are configured but disabled

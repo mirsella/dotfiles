@@ -13,6 +13,8 @@ export default Plugin.define({
 
     type Connector = { enabled: boolean; opening?: Promise<void> };
     const managed = new Map<string, Connector>();
+    // OpenCode puts MCP tools in Code Mode unless the server sets codemode: false.
+    const codemode = new Map<string, boolean>();
     let replay: number | undefined = 0;
 
     await ctx.mcp.transform((editor) => {
@@ -27,7 +29,8 @@ export default Plugin.define({
         return usesLauncher || pluginServers.includes(name);
       });
 
-      for (const [name] of candidates) {
+      for (const [name, server] of candidates) {
+        codemode.set(name, server.codemode !== false);
         editor.update(name, (config) => {
           config.disabled = !managed.get(name)?.enabled;
         });
@@ -96,7 +99,7 @@ export default Plugin.define({
       editor.namespace({ name: "mcp", description: "Open MCP servers on demand." });
       editor.add({
         name: "open",
-        description: "Connect an MCP server before using its tools. Choose browser for web automation, computer_use for desktop interaction, or context7-broker for library docs when available. End the Code Mode call after opening; the server's tools appear on the next step.",
+        description: "Connect an MCP server before using its tools. Choose browser for web automation, computer_use for desktop interaction, or context7-broker for library docs when available. End the Code Mode call after opening; the result says where the server's tools appear on the next step.",
         input: {
           type: "object",
           properties: { server: { type: "string", enum: [...managed.keys()].sort() } },
@@ -113,7 +116,13 @@ export default Plugin.define({
           });
           await connector.opening;
           assertCurrent(server, connector);
-          return { content: `Connected ${server}. Use its native tools in the next step.` };
+          if (codemode.get(server) === false) {
+            return { content: `Connected ${server}. From the next step its tools are on your native tool list; call them directly, not inside execute.` };
+          }
+          const path = /^[A-Za-z_$][\w$]*$/.test(server) ? `tools.${server}` : `tools[${JSON.stringify(server)}]`;
+          return {
+            content: `Connected ${server}. End this execute call. In the next one, call its tools under ${path} by the paths search({ namespace: ${JSON.stringify(server)} }) returns, e.g. await ${path}.<tool>(args); hyphenated tool names use ["tool-name"].`,
+          };
         },
       });
     });
@@ -121,6 +130,7 @@ export default Plugin.define({
     return () => {
       replay = undefined;
       managed.clear();
+      codemode.clear();
     };
   },
 });
