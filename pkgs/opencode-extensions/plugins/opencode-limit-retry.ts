@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 // Match the OpenCode TUI's upper bound for a plausible Retry-After.
 const maxResetDelayMs = 45 * 24 * 60 * 60 * 1_000;
@@ -23,32 +23,34 @@ const minimumDelayMs = 30_000;
 const maxTimerMs = 2 ** 31 - 1;
 const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-// `server` is the OpenCode process that saw the failure, `launcher` its parent T3 process launcher,
-// and `t3` the T3 server that owns that launcher.
-type Pending = { resetAt: number; failedAt: number; server: number; launcher: number; t3: number };
-type Shared = { claims: Map<string, symbol>; lock: Promise<unknown> };
-const sharedKey = Symbol.for("local.opencode-limit-retry.resume");
+// Pending resumes live in one file per OpenCode server, named by its process identity. `t3` identifies
+// the T3 server that started it.
+type Pending = { resetAt: number; failedAt: number; t3: string };
+type Arm = (sessionID: string, entry: Pending) => void;
+type Shared = { claims: Map<string, symbol>; lock: Promise<unknown>; instances: Set<Arm> };
+const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v2");
 
-// A separately started OpenCode shares this config and state file, but T3 would not see turns it runs,
-// so only the server T3 started, whose parent is T3's process launcher, resumes sessions.
-async function startedByT3(launcher: number) {
-  if (process.env.T3CODE_HOME === undefined) return false;
-  const args = await readFile(`/proc/${launcher}/cmdline`, "utf8").catch(() => "");
-  return args.split("\0").includes("__process-launcher");
-}
-
-async function parentOf(pid: number) {
-  const status = await readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
-  return Number(/^PPid:\s*(\d+)/m.exec(status)?.[1] ?? 0);
-}
-
-function alive(pid: number) {
+// A PID with its start time, which a later process cannot reuse.
+async function processInfo(pid: number) {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    const [stat, cmdline] = await Promise.all([readFile(`/proc/${pid}/stat`, "utf8"), readFile(`/proc/${pid}/cmdline`, "utf8")]);
+    // Fields after the parenthesized command name start at field 3: PPid is field 4, start time field 22.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { id: `${pid}-${fields[19]}`, parent: Number(fields[1]), args: cmdline.split("\0") };
+  } catch {
+    return undefined;
   }
+}
+
+// A separately started OpenCode shares this config, but T3 would not see turns it runs. Only a server whose
+// parent is T3's process launcher, itself run by a live `t3 serve`, resumes sessions. The launcher outlives a
+// crashed T3 server, and the next T3 server stops the orphaned OpenCode without attaching to it.
+async function t3Server() {
+  if (process.env.T3CODE_HOME === undefined) return undefined;
+  const launcher = await processInfo(process.ppid);
+  if (!launcher?.args.includes("__process-launcher")) return undefined;
+  const t3 = await processInfo(launcher.parent);
+  return t3?.args.includes("serve") ? t3.id : undefined;
 }
 
 function validDelay(delay: number | undefined) {
@@ -80,13 +82,7 @@ function zonedTime(zone: string, year: number, month: number, day: number, hour:
   return at;
 }
 
-// Claude Code writes "resets Dec 14, 9pm (Europe/Paris)" and usually, but not always, adds
-// "Resets at <toLocaleString>." from the exact epoch.
-function claudeResetAt(message: string, now: number) {
-  const exact = /Resets at (.+?)\.?\s*$/.exec(message)?.[1];
-  const parsed = exact === undefined ? NaN : Date.parse(exact);
-  if (Number.isFinite(parsed)) return parsed;
-
+function humanResetAt(message: string, now: number) {
   const human = /resets (?:([A-Za-z]{3})[a-z]* (\d{1,2}), )?(\d{1,2})(?::(\d\d))?\s*([ap]m) \(([^)]+)\)/i.exec(message);
   if (human === null) return undefined;
   const [, monthName, day, hour, minute, meridiem, zone] = human;
@@ -104,6 +100,21 @@ function claudeResetAt(message: string, now: number) {
   }
 }
 
+// The claude-agent driver runs in this process and writes "Resets at <toLocaleString>." in its locale and
+// zone. Day and month order is ambiguous, so the parse counts only if it formats back to the same text.
+function exactResetAt(message: string) {
+  const text = /Resets at (.+?)\.?\s*$/.exec(message)?.[1];
+  if (text === undefined) return undefined;
+  const at = Date.parse(text);
+  return new Date(at).toLocaleString(undefined, { timeZoneName: "short" }) === text ? at : undefined;
+}
+
+// Claude Code writes "resets Dec 14, 9pm (Europe/Paris)" and usually adds the exact time as well.
+function claudeResetAt(message: string, now: number) {
+  const at = humanResetAt(message, now) ?? exactResetAt(message);
+  return at !== undefined && at > now && at <= now + maxResetDelayMs ? at : undefined;
+}
+
 export default Plugin.define({
   id: "local.opencode-limit-retry",
   async setup(ctx) {
@@ -119,31 +130,40 @@ export default Plugin.define({
       event.decision = { retry: true, delay: Math.max(delay, event.decision.retry ? event.decision.delay : 0) };
     }, { providerID: "opencode" });
 
-    const launcher = process.ppid;
-    if (!(await startedByT3(launcher))) return;
+    const t3 = await t3Server();
+    const self = (await processInfo(process.pid))?.id;
+    if (t3 === undefined || self === undefined) return;
 
-    const file = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/limit-resume.json");
+    // A per-user directory: a shared one like /tmp would let another user plant the files written here.
+    const dir = process.env.XDG_RUNTIME_DIR
+      ? join(process.env.XDG_RUNTIME_DIR, "opencode-limit-resume")
+      : join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/limit-resume");
+    const file = join(dir, `${self}.json`);
     // OpenCode loads this plugin once per project instance, and every instance sees every session's events.
-    const shared = ((globalThis as Record<symbol, Shared>)[sharedKey] ??= { claims: new Map(), lock: Promise.resolve() });
+    const shared = ((globalThis as Record<symbol, Shared>)[sharedKey] ??= {
+      claims: new Map(),
+      lock: Promise.resolve(),
+      instances: new Set(),
+    });
     const token = Symbol("instance");
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const controller = new AbortController();
 
-    const read = async (): Promise<Record<string, Pending>> => {
+    const read = async (path = file): Promise<Record<string, Pending>> => {
       try {
-        return JSON.parse(await readFile(file, "utf8"));
+        return JSON.parse(await readFile(path, "utf8"));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
         throw error;
       }
     };
 
-    // The state file is the source of truth; only one instance updates it at a time.
+    // Only this server writes its file; the lock orders its plugin instances.
     const update = <T>(change: (all: Record<string, Pending>) => T) => {
       const run = shared.lock.then(async () => {
         const all = await read();
         const result = change(all);
-        await mkdir(dirname(file), { recursive: true });
+        await mkdir(dir, { recursive: true });
         await writeFile(`${file}.tmp`, JSON.stringify(all, null, 2));
         await rename(`${file}.tmp`, file);
         return result;
@@ -154,17 +174,15 @@ export default Plugin.define({
 
     const resume = async (sessionID: string, entry: Pending) => {
       timers.delete(sessionID);
-      // Every instance that loaded the entry fires; the first one to remove it does the resume.
+      // Every instance arms the entry; the first one to remove it does the resume.
       const owned = await update((all) => {
-        const current = all[sessionID];
-        if (current?.failedAt !== entry.failedAt || current.server !== process.pid) return false;
+        // An instance disposed while it waited for the lock leaves the resume to a live one.
+        if (controller.signal.aborted || all[sessionID]?.failedAt !== entry.failedAt) return false;
         delete all[sessionID];
         return true;
       });
       if (!owned) return;
-      // T3's process launcher outlives a crashed T3 server, and the next server stops the orphaned
-      // OpenCode on startup without attaching to it, so the T3 server that saw the failure must still own it.
-      if (process.ppid !== entry.launcher || (await parentOf(entry.launcher)) !== entry.t3) {
+      if ((await t3Server()) !== entry.t3) {
         console.warn(`[limit-retry] Skipped resuming ${sessionID}: T3 no longer runs this OpenCode server`);
         return;
       }
@@ -178,9 +196,8 @@ export default Plugin.define({
       console.warn(`[limit-retry] Resumed ${sessionID} after its Claude usage limit reset`);
     };
 
-    const arm = (sessionID: string, entry: Pending) => {
+    const arm: Arm = (sessionID, entry) => {
       clearTimeout(timers.get(sessionID));
-      if (controller.signal.aborted) return;
       const wait = Math.max(entry.resetAt + resumeGraceMs - Date.now(), minimumDelayMs);
       timers.set(sessionID, setTimeout(() => {
         if (wait > maxTimerMs) return arm(sessionID, entry);
@@ -198,34 +215,41 @@ export default Plugin.define({
       if (session.model !== undefined && session.model.providerID !== "claude-agent") return;
       const resetAt = claudeResetAt(message, Date.now());
       if (resetAt === undefined) {
-        console.warn(`[limit-retry] No reset time in Claude's usage-limit message for ${sessionID}; not resuming it: ${message}`);
+        console.warn(`[limit-retry] No usable reset time in Claude's usage-limit message for ${sessionID}; not resuming it: ${message}`);
         return;
       }
-      const entry = { resetAt, failedAt, server: process.pid, launcher, t3: await parentOf(launcher) };
+      const entry = { resetAt, failedAt, t3 };
       await update((all) => void (all[sessionID] = entry));
-      arm(sessionID, entry);
+      // Any surviving instance can resume it if OpenCode disposes this one.
+      for (const armIn of shared.instances) armIn(sessionID, entry);
       console.warn(`[limit-retry] Will resume ${sessionID} after ${new Date(resetAt).toISOString()}`);
     };
 
+    shared.instances.add(arm);
     // A plugin reload keeps this server's resumes. A server that exited took T3's attachment with it.
     try {
-      const gone = new Array<[string, Pending]>();
-      for (const [sessionID, entry] of Object.entries(await read())) {
-        if (entry.server === process.pid) arm(sessionID, entry);
-        else if (!alive(entry.server)) gone.push([sessionID, entry]);
-      }
-      if (gone.length > 0) {
-        await update((all) => {
-          for (const [sessionID, entry] of gone) {
-            if (all[sessionID]?.server !== entry.server || all[sessionID]?.failedAt !== entry.failedAt) continue;
-            delete all[sessionID];
-            console.warn(`[limit-retry] Dropped the resume for ${sessionID}: the OpenCode server that saw its usage limit exited`);
-          }
-        });
-      }
+      for (const [sessionID, entry] of Object.entries(await read())) arm(sessionID, entry);
     } catch (error) {
       console.error("[limit-retry] Could not read pending resumes", error);
     }
+    // Under the lock, so only the first instance finds and reports each dead server's file.
+    await (shared.lock = shared.lock.then(async () => {
+      for (const name of await readdir(dir).catch(() => [])) {
+        const id = /^(\d+-\d+)\.json(\.tmp)?$/.exec(name)?.[1];
+        if (id === undefined || id === self || (await processInfo(Number(id.split("-")[0])))?.id === id) continue;
+        const path = join(dir, name);
+        try {
+          if (!name.endsWith(".tmp")) {
+            for (const sessionID of Object.keys(await read(path))) {
+              console.warn(`[limit-retry] Dropped the resume for ${sessionID}: the OpenCode server that saw its usage limit exited`);
+            }
+          }
+        } catch (error) {
+          console.error(`[limit-retry] Could not read ${path}`, error);
+        }
+        await rm(path, { force: true });
+      }
+    }).catch((error) => console.error("[limit-retry] Could not remove dead servers' resumes", error)));
 
     // Older failures replayed by the subscription predate this plugin, or are already in the state file.
     const loadedAt = Date.now();
@@ -243,6 +267,7 @@ export default Plugin.define({
 
     return () => {
       controller.abort();
+      shared.instances.delete(arm);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       for (const [claim, owner] of shared.claims) if (owner === token) shared.claims.delete(claim);
