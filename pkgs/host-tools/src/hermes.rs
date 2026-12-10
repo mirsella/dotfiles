@@ -1,19 +1,17 @@
-//! Owner-operated Hermes secret provisioning and service/backup operations.
+//! Owner-operated Hermes service and backup operations.
 mod archive;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{Read, Write},
+    fs,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
 };
 
 const TANK_BACKUP_DIRECTORY: &str = "/srv/backup/hermes";
@@ -186,71 +184,6 @@ fn stop_workers(user: &str, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn capture(command: &mut Command, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    let (output, written) = if let Some(bytes) = stdin {
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("Cannot start {name}"))?;
-        let mut input = child.stdin.take().context("Command stdin was not piped")?;
-        // Drain stdout while feeding input to avoid a full-pipe deadlock.
-        std::thread::scope(|scope| -> Result<_> {
-            let writer = scope.spawn(move || input.write_all(bytes));
-            let output = child.wait_with_output();
-            let written = writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("Credential input writer panicked"))?;
-            Ok((output, written))
-        })?
-    } else {
-        (command.output(), Ok(()))
-    };
-    let output = output.with_context(|| format!("Cannot run {name}"))?;
-    // Credential-bearing stderr is discarded, not buffered or reported.
-    ensure!(
-        output.status.success(),
-        "{name} exited {}; diagnostic withheld because it may contain credentials",
-        output.status
-    );
-    written.with_context(|| format!("Cannot write private input to {name}"))?;
-    Ok(output.stdout)
-}
-
-fn decrypt(path: &Path, converter: &Path) -> Result<Value> {
-    let key = env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is absent")?
-        .join(".ssh/id_ed25519_age");
-    // SOPS executes this using a shell. Reject shell characters in the two paths.
-    for path in [converter, key.as_path()] {
-        ensure!(
-            path.to_string_lossy()
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)),
-            "SOPS identity path contains shell characters"
-        );
-    }
-    let bytes = capture(
-        Command::new("sops")
-            .args(["decrypt", "--output-type", "json"])
-            .arg(path)
-            .env(
-                "SOPS_AGE_KEY_CMD",
-                format!("{} -private-key -i {}", converter.display(), key.display()),
-            ),
-        None,
-    )?;
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
 fn valid_environment_key(key: &str) -> bool {
     let mut bytes = key.bytes();
     bytes
@@ -274,240 +207,6 @@ pub(crate) fn parse_environment(text: &str) -> Result<BTreeMap<String, String>> 
             ))
         })
         .collect()
-}
-
-fn environment<K: AsRef<str>, V: AsRef<str>>(
-    values: impl IntoIterator<Item = (K, V)>,
-) -> Result<String> {
-    let mut result = String::new();
-    for (key, value) in values {
-        let key = key.as_ref();
-        let value = value.as_ref();
-        ensure!(valid_environment_key(key), "Malformed environment key");
-        ensure!(!value.contains(['\n', '\r']), "Multiline value for {key}");
-        result.push_str(key);
-        result.push('=');
-        result.push_str(value);
-        result.push('\n');
-    }
-    Ok(result)
-}
-
-fn random() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn stage_private(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
-    let parent = path.parent().context("Private file has no parent")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    Ok(staged)
-}
-
-// These outputs live in different directories. Stage both before publishing,
-// and roll back only this attempt's newly published login if secrets fail.
-fn publish_fresh_credentials(login: (&Path, &[u8]), secrets: (&Path, &[u8])) -> Result<()> {
-    let staged_login = stage_private(login.0, login.1)?;
-    let staged_secrets = stage_private(secrets.0, secrets.1)?;
-    let _login = staged_login
-        .persist_noclobber(login.0)
-        .map_err(|error| error.error)
-        .context("Cannot publish private viewer login")?;
-    if let Err(error) = staged_secrets.persist_noclobber(secrets.0) {
-        let error =
-            anyhow::Error::new(error.error).context("Cannot publish encrypted service secrets");
-        if let Err(cleanup) = fs::remove_file(login.0) {
-            return Err(error.context(format!(
-                "Could not roll back this attempt's viewer login: {cleanup}"
-            )));
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn gateway_environment(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut gateway = parse_environment(text)?;
-    // Hermes runs on the Claude subscription login. Reuse must not keep API
-    // inference credentials from earlier provider configurations.
-    for key in [
-        "OPENCODE_GO_API_KEY",
-        "OPENCODE_ZEN_API_KEY",
-        "OPENCODE_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-    ] {
-        gateway.remove(key);
-    }
-    Ok(gateway)
-}
-
-fn ensure_keyring_password(values: &mut Value) -> Result<()> {
-    let values = values
-        .as_object_mut()
-        .context("Service secrets must be an object")?;
-    if values.get("hermes_keyring_password").is_none() {
-        values.insert("hermes_keyring_password".into(), json!(random()?));
-    }
-    ensure!(
-        values["hermes_keyring_password"]
-            .as_str()
-            .is_some_and(|password| !password.is_empty() && !password.contains(['\n', '\r'])),
-        "Saved keyring password is invalid"
-    );
-    Ok(())
-}
-
-fn reuse_telegram(gateway: &mut BTreeMap<String, String>, token: &str, owner: &str) {
-    gateway.remove("HERMES_ALLOW_ALL_USERS");
-    for (key, value) in [
-        ("TELEGRAM_BOT_TOKEN", token),
-        ("TELEGRAM_ALLOWED_USERS", owner),
-        ("TELEGRAM_HOME_CHANNEL", owner),
-        ("TELEGRAM_ALLOW_ALL_USERS", "false"),
-        ("GATEWAY_ALLOW_ALL_USERS", "false"),
-    ] {
-        gateway.insert(key.to_string(), value.to_string());
-    }
-}
-
-pub fn provision(root: &Path, converter: &Path, reuse: bool) -> Result<()> {
-    let root = root.canonicalize()?;
-    let destination = root.join("secrets/hermes.yaml");
-    let mut pending_login = None;
-    let mut values = if destination.exists() {
-        ensure!(
-            reuse,
-            "Secrets already exist; never regenerate deployed credentials"
-        );
-        decrypt(&destination, converter)?
-    } else {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("HOME is absent")?;
-        let access = random()?;
-        let admin = random()?;
-        let cookies = random()?;
-        let gate = random()?;
-        let viewer = random()?;
-        let password = random()?;
-        let hash = String::from_utf8(capture(
-            Command::new("caddy").args(["hash-password", "--algorithm", "bcrypt"]),
-            Some(format!("{password}\n").as_bytes()),
-        )?)?;
-        ensure!(
-            hash.trim().starts_with("$2"),
-            "Caddy did not return a bcrypt hash"
-        );
-        let credentials = home.join(".config/hermes/viewer.json");
-        pending_login = Some((
-            credentials,
-            serde_json::to_vec_pretty(
-                &json!({"url":"https://hermes.mirsella.mooo.com/browser/","username":"mirsella","password":password}),
-            )?,
-        ));
-        json!({
-            "hermes_gateway_env":environment([("CAMOFOX_API_KEY",gate.as_str()),("HERMES_BROWSER_KEY",&gate),("TELEGRAM_ALLOW_ALL_USERS","false"),("GATEWAY_ALLOW_ALL_USERS","false")])?,
-            "hermes_browser_env":environment([("CAMOFOX_ACCESS_KEY",access.as_str()),("CAMOFOX_ADMIN_KEY",&admin),("CAMOFOX_API_KEY",&cookies)])?,
-            "hermes_control_env":environment([("CAMOFOX_ACCESS_KEY",access.as_str()),("CAMOFOX_ADMIN_KEY",&admin),("HERMES_BROWSER_KEY",&gate),("HERMES_VIEWER_KEY",&viewer)])?,
-            "hermes_caddy_env":environment([("HERMES_VIEWER_PASSWORD_HASH",hash.trim()),("HERMES_VIEWER_KEY",&viewer)])?
-        })
-    };
-    let mut gateway = gateway_environment(
-        values["hermes_gateway_env"]
-            .as_str()
-            .context("Gateway environment is absent")?,
-    )?;
-    ensure_keyring_password(&mut values)?;
-    if reuse {
-        let saved = decrypt(&root.join("secrets/services.yaml"), converter)?;
-        let saved = parse_environment(
-            saved["telegram_env"]
-                .as_str()
-                .context("Saved Telegram environment is absent")?,
-        )?;
-        let token = saved.get("TgToken").context("TgToken is absent")?;
-        let owner = saved.get("TgId").context("TgId is absent")?;
-        ensure!(
-            (4..=15).contains(&owner.len())
-                && !owner.starts_with('0')
-                && owner.bytes().all(|b| b.is_ascii_digit()),
-            "Saved Telegram destination must be a private positive numeric owner"
-        );
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .max_redirects(0)
-            .proxy(None)
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let api = |method: &str| -> Result<Value> {
-            let response = client
-                .get(format!("https://api.telegram.org/bot{token}/{method}"))
-                .call()
-                .map_err(|_| {
-                    anyhow::anyhow!("Telegram verification failed; credential withheld")
-                })?;
-            ensure!(
-                response.status().is_success(),
-                "Telegram verification was rejected"
-            );
-            let value: Value = response
-                .into_body()
-                .read_json()
-                .map_err(|_| anyhow::anyhow!("Telegram returned malformed verification data"))?;
-            ensure!(value["ok"] == true, "Telegram verification failed");
-            Ok(value["result"].clone())
-        };
-        ensure!(
-            api("getMe")?["username"] == "mirsellabot",
-            "Saved token belongs to another bot"
-        );
-        ensure!(
-            api("getWebhookInfo")?["url"] == "",
-            "Existing webhook must be resolved before long polling"
-        );
-        let chat = api(&format!("getChat?chat_id={owner}"))?;
-        ensure!(
-            chat["type"] == "private"
-                && chat["id"].as_u64().map(|id| id.to_string()).as_deref() == Some(owner),
-            "Saved destination is not the owner's private chat"
-        );
-        reuse_telegram(&mut gateway, token, owner);
-        println!("Verified @mirsellabot, private owner {owner}; existing credentials preserved");
-    }
-    values["hermes_gateway_env"] = json!(environment(&gateway)?);
-    let encrypted = capture(
-        Command::new("sops").current_dir(&root).args([
-            "encrypt",
-            "--filename-override",
-            "secrets/hermes.yaml",
-            "--input-type",
-            "json",
-            "--output-type",
-            "yaml",
-            "/dev/stdin",
-        ]),
-        Some(&serde_json::to_vec(&values)?),
-    )?;
-    if let Some((credentials, bytes)) = pending_login {
-        publish_fresh_credentials((&credentials, &bytes), (&destination, &encrypted))?;
-        println!("Private viewer login: {}", credentials.display());
-    } else {
-        stage_private(&destination, &encrypted)?
-            .persist(&destination)
-            .map_err(|error| error.error)
-            .context("Cannot replace encrypted service secrets")?;
-    }
-    println!("Encrypted service secrets: {}", destination.display());
-    Ok(())
 }
 
 // Pair effectful stops with recovery, including partially failed stops.
@@ -832,68 +531,6 @@ mod tests {
     }
 
     #[test]
-    fn credential_capture_drains_stdout_and_discards_stderr_while_sending_large_input() {
-        let directory = tempfile::tempdir().unwrap();
-        let client = directory.path().join("duplex-client");
-        crate::test_support::executable(
-            &client,
-            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=4 2>/dev/null\ndd if=/dev/zero bs=65536 count=4 >&2 2>/dev/null\ndd bs=65536 2>/dev/null\n",
-        );
-        let input = vec![b'x'; 512 * 1024];
-        let output = capture(Command::new("timeout").arg("5s").arg(&client), Some(&input)).unwrap();
-        let prefix = 4 * 65536;
-        assert_eq!(output.len(), prefix + input.len());
-        assert!(output[..prefix].iter().all(|byte| *byte == 0));
-        assert_eq!(&output[prefix..], input);
-    }
-
-    #[test]
-    fn credential_capture_reports_failed_child_without_private_diagnostics() {
-        let directory = tempfile::tempdir().unwrap();
-        let client = directory.path().join("failed-client");
-        crate::test_support::executable(
-            &client,
-            "#!/bin/sh\nprintf 'private-credential-marker' >&2\nexit 7\n",
-        );
-        let input = vec![b'x'; 512 * 1024];
-        for stdin in [None, Some(input.as_slice())] {
-            let error = capture(&mut Command::new(&client), stdin)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("exit status: 7"));
-            assert!(!error.contains("private-credential-marker"));
-        }
-    }
-
-    #[test]
-    fn telegram_reuse_restores_private_intake_without_rotating_credentials() {
-        let mut gateway = parse_environment("HERMES_BROWSER_KEY=existing-browser\nTELEGRAM_ALLOW_ALL_USERS=true\nGATEWAY_ALLOW_ALL_USERS=true\nHERMES_ALLOW_ALL_USERS=true\nTELEGRAM_ALLOWED_USERS=other\n").unwrap();
-        reuse_telegram(&mut gateway, "verified-bot", "932980505");
-        assert_eq!(gateway["TELEGRAM_ALLOW_ALL_USERS"], "false");
-        assert_eq!(gateway["GATEWAY_ALLOW_ALL_USERS"], "false");
-        assert!(!gateway.contains_key("HERMES_ALLOW_ALL_USERS"));
-        assert_eq!(gateway["TELEGRAM_BOT_TOKEN"], "verified-bot");
-        assert_eq!(gateway["TELEGRAM_ALLOWED_USERS"], "932980505");
-        assert_eq!(gateway["TELEGRAM_HOME_CHANNEL"], "932980505");
-        assert_eq!(gateway["HERMES_BROWSER_KEY"], "existing-browser");
-        let saved = gateway.clone();
-        reuse_telegram(&mut gateway, "verified-bot", "932980505");
-        assert_eq!(gateway, saved);
-    }
-
-    #[test]
-    fn gateway_removes_inference_keys_without_rotating_shared_credentials() {
-        let gateway = gateway_environment("OPENCODE_GO_API_KEY=old-go\nOPENCODE_ZEN_API_KEY=old-zen\nOPENCODE_API_KEY=old-opencode\nOPENAI_API_KEY=old-openai\nOPENROUTER_API_KEY=old-router\nHERMES_BROWSER_KEY=existing-browser\n").unwrap();
-        assert_eq!(
-            gateway.into_iter().collect::<Vec<_>>(),
-            [(
-                "HERMES_BROWSER_KEY".to_string(),
-                "existing-browser".to_string()
-            )]
-        );
-    }
-
-    #[test]
     fn backup_retention_keeps_only_the_newest_complete_archives() {
         let directory = tempfile::tempdir().unwrap();
         for index in 0..16 {
@@ -993,33 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn keyring_password_is_added_once_without_rotating_existing_values() {
-        let mut values = json!({"hermes_control_env":"existing-control"});
-        ensure_keyring_password(&mut values).unwrap();
-        assert_eq!(values["hermes_control_env"], "existing-control");
-        assert_eq!(
-            values["hermes_keyring_password"].as_str().unwrap().len(),
-            64
-        );
-        let saved = values.clone();
-        ensure_keyring_password(&mut values).unwrap();
-        assert_eq!(values, saved);
-        for invalid in ["", "invalid\npassword", "invalid\rpassword"] {
-            values["hermes_keyring_password"] = json!(invalid);
-            assert!(ensure_keyring_password(&mut values).is_err());
-            assert_eq!(values["hermes_keyring_password"], invalid);
-        }
-        for invalid in [json!(null), json!(false), json!([])] {
-            let mut malformed = invalid.clone();
-            assert!(ensure_keyring_password(&mut malformed).is_err());
-            assert_eq!(malformed, invalid);
-            values["hermes_keyring_password"] = invalid.clone();
-            assert!(ensure_keyring_password(&mut values).is_err());
-            assert_eq!(values["hermes_keyring_password"], invalid);
-        }
-    }
-
-    #[test]
     fn defaults_preserve_runtime_model_and_other_owner_settings() {
         let mut settings =
             json!({"model":{"default":"chosen","provider":"openai-codex"},"custom":true});
@@ -1084,52 +694,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_credential_publication_cleans_failure_and_preserves_existing_outputs() {
-        let directory = tempfile::tempdir().unwrap();
-        let login = directory.path().join("login/viewer.json");
-        let secrets = directory.path().join("secrets/hermes.yaml");
-        fs::create_dir_all(secrets.parent().unwrap()).unwrap();
-        fs::write(&secrets, b"existing ciphertext").unwrap();
-        assert!(
-            publish_fresh_credentials((&login, b"new login"), (&secrets, b"new ciphertext"))
-                .is_err()
-        );
-        assert!(!login.exists());
-        assert_eq!(fs::read(&secrets).unwrap(), b"existing ciphertext");
-        assert_eq!(fs::read_dir(secrets.parent().unwrap()).unwrap().count(), 1);
-        assert_eq!(fs::read_dir(login.parent().unwrap()).unwrap().count(), 0);
-        fs::remove_file(&secrets).unwrap();
-        publish_fresh_credentials((&login, b"new login"), (&secrets, b"new ciphertext")).unwrap();
-        assert_eq!(
-            fs::metadata(&login).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&secrets).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(
-            publish_fresh_credentials((&login, b"replacement"), (&secrets, b"replacement"))
-                .is_err()
-        );
-        assert_eq!(fs::read(&login).unwrap(), b"new login");
-        assert_eq!(fs::read(&secrets).unwrap(), b"new ciphertext");
-    }
-
-    #[test]
-    fn fresh_credential_staging_failure_publishes_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let login = directory.path().join("login/viewer.json");
-        let invalid_parent = directory.path().join("not-a-directory");
-        fs::write(&invalid_parent, b"keep").unwrap();
-        let secrets = invalid_parent.join("hermes.yaml");
-        assert!(publish_fresh_credentials((&login, b"login"), (&secrets, b"ciphertext")).is_err());
-        assert!(!login.exists());
-        assert_eq!(fs::read(&invalid_parent).unwrap(), b"keep");
-        assert_eq!(fs::read_dir(login.parent().unwrap()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn backup_restores_services_after_failed_stop_or_archive() {
         use std::cell::RefCell;
         for failed_step in ["stop", "archive", "restart"] {
@@ -1179,23 +743,6 @@ mod tests {
             let diagnostic = format!("{error:#}");
             assert!(diagnostic.contains("worker stop failed"));
             assert_eq!(diagnostic.contains("unit start failed"), recovery_fails);
-        }
-    }
-
-    #[test]
-    fn environment_round_trip_and_newline_denial() {
-        let values = BTreeMap::from([
-            ("TOKEN".into(), "x=y$z".into()),
-            ("OWNER".into(), "932980505".into()),
-        ]);
-        assert_eq!(
-            parse_environment(&environment(&values).unwrap()).unwrap(),
-            values
-        );
-        assert!(environment([("TOKEN", "one\ntwo")]).is_err());
-        for key in ["", "1TOKEN", "BAD-KEY", "TOKEN\nOTHER"] {
-            assert!(environment([(key, "value")]).is_err());
-            assert!(parse_environment(&format!("{key}=value\n")).is_err());
         }
     }
 }

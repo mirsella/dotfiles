@@ -129,7 +129,7 @@ pub(crate) fn plan(facts: &Facts) -> Plan {
     }
     if !probe.nixos && touches("arch/maintenance/") {
         plan.steps
-            .push("Arch maintenance: sudo python3 arch/maintenance/apply.py".into());
+            .push("Arch maintenance: sudo \"$(command -v host-tools)\" arch-maintenance".into());
     }
     if touches(&format!("arch/{host}-boot.nix")) {
         plan.steps
@@ -142,11 +142,12 @@ pub(crate) fn plan(facts: &Facts) -> Plan {
     plan
 }
 
+/// Every host has a home: NixOS hosts import theirs, Arch hosts build it standalone.
 fn hosts(flake: &Path) -> Result<Vec<String>> {
     let mut hosts = Vec::new();
     for entry in std::fs::read_dir(flake.join("hosts")).context("read hosts/")? {
         let entry = entry?;
-        if entry.path().join("default.nix").is_file() {
+        if entry.path().join("home.nix").is_file() {
             hosts.push(entry.file_name().to_string_lossy().into_owned());
         }
     }

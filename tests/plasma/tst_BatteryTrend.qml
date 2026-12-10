@@ -1,5 +1,5 @@
 import QtTest
-import "../../modules/home/plasmoids/keyboard-battery/BatteryTrend.js" as Trend
+import "../../modules/home/workstation/plasma/plasmoids/keyboard-battery/BatteryTrend.js" as Trend
 
 TestCase {
     name: "BatteryTrend"

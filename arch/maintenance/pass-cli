@@ -5,7 +5,7 @@
 # The provider is forced: any other one would log the shared session out. An
 # explicit session directory is kept; the default ignores XDG_DATA_HOME so every
 # caller finds the same session. Matches the NixOS wrapper in
-# modules/home/nixos.nix.
+# hosts/predator/home.nix.
 export PROTON_PASS_KEY_PROVIDER=fs
 : "${PROTON_PASS_SESSION_DIR:=$HOME/.local/share/proton-pass-cli/fs}"
 export PROTON_PASS_SESSION_DIR

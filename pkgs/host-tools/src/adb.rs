@@ -1357,14 +1357,13 @@ fn reconcile(
         })
         .collect::<Vec<_>>();
     // An address-named transport outlives the port it was opened on.
-    if let Some(held) = held {
-        if held.serial.parse::<SocketAddr>().is_ok()
-            && !services
-                .iter()
-                .any(|service| service.address == held.serial)
-        {
-            stale.push(&held.serial);
-        }
+    if let Some(held) = held
+        && held.serial.parse::<SocketAddr>().is_ok()
+        && !services
+            .iter()
+            .any(|service| service.address == held.serial)
+    {
+        stale.push(&held.serial);
     }
     for name in stale {
         disconnect(&mut query, name)?;

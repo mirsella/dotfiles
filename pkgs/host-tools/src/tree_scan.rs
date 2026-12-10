@@ -876,7 +876,7 @@ mod tests {
 
         let full = scan(&root, device, Some(&own), None, true)?;
         let size = full.size.expect("sizes were asked for");
-        assert!(size >= 64 * 1024 && size < 1 << 20, "{size}");
+        assert!((64 * 1024..1 << 20).contains(&size), "{size}");
         assert_eq!(full.newest_path, file);
         assert_eq!(
             full.checkouts,

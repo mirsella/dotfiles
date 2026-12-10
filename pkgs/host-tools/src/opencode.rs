@@ -1,9 +1,6 @@
-//! Pass the native service's private credential to clients without a second secret.
+//! Read the native OpenCode service's generated credential.
 use anyhow::{Context, Result, bail};
-use std::{
-    ffi::OsString, fs, io, os::unix::process::CommandExt, path::Path, process::Command,
-    time::Duration,
-};
+use std::{fs, io, path::Path, time::Duration};
 
 pub(crate) fn password(path: &Path) -> Result<Option<String>> {
     let bytes = match fs::read(path) {
@@ -22,19 +19,6 @@ pub(crate) fn password(path: &Path) -> Result<Option<String>> {
 
 pub(crate) fn wait_password(path: &Path) -> Result<String> {
     crate::util::wait_for_file(path, Duration::from_secs(30), || password(path))
-}
-
-pub fn client_env(path: &Path, command: &[OsString]) -> Result<()> {
-    let (program, args) = command
-        .split_first()
-        .context("client command is required")?;
-    let password = wait_password(path)?;
-    let error = Command::new(program)
-        .args(args)
-        .env("OPENCODE_PASSWORD", &password)
-        .env("OPENCODE_SERVER_PASSWORD", &password)
-        .exec();
-    Err(error).context("execute client with native OpenCode service credential")
 }
 
 #[cfg(test)]

@@ -78,8 +78,9 @@ pub(crate) fn statvfs(path: &Path) -> Result<libc::statvfs> {
 }
 
 pub(crate) fn available_bytes(stats: &libc::statvfs) -> Result<u64> {
-    (stats.f_bavail as u64)
-        .checked_mul(stats.f_frsize as u64)
+    stats
+        .f_bavail
+        .checked_mul(stats.f_frsize)
         .context("filesystem available-byte count overflowed")
 }
 
@@ -263,7 +264,7 @@ pub fn disk_alerts(path: &Path, test: bool) -> Result<()> {
         &state_path,
         &mut state,
         &snapshot,
-        |summary, body, critical| crate::monitoring::storage_alert(summary, body, critical),
+        crate::monitoring::storage_alert,
     )
 }
 

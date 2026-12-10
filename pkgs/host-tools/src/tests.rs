@@ -279,17 +279,6 @@ fn btrfs_thresholds() -> Result<()> {
 }
 
 #[test]
-fn audio_preserves_working_profile_and_selects_available_fallback() -> Result<()> {
-    let mut cards = json!([{"name":"bluez_card.54_B7_E5_C2_75_28","active_profile":"headset-head-unit","profiles":{"a2dp-sink-sbc_xq":{"available":"no"},"a2dp-sink":{"available":"yes"}}}]);
-    assert_eq!(hardware::audio_profile(&cards)?, Some("a2dp-sink"));
-    cards[0]["profiles"]["a2dp-sink-sbc_xq"]["available"] = json!("yes");
-    assert_eq!(hardware::audio_profile(&cards)?, Some("a2dp-sink-sbc_xq"));
-    cards[0]["active_profile"] = json!("a2dp-sink");
-    assert!(hardware::audio_profile(&cards)?.is_none());
-    Ok(())
-}
-
-#[test]
 fn wol_packet_has_exact_hardware_address_repetitions() -> Result<()> {
     let packet = hardware::magic_packet("98:29:a6:3a:a7:50")?;
     assert_eq!(packet.len(), 102);

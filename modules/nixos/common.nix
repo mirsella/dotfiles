@@ -91,7 +91,7 @@
 
   # Run prebuilt binaries (sfw firewall, npm/npx native packages) on every
   # NixOS host: nix-ld provides the /lib64 loader plus the default C/C++/ssl
-  # runtime libs. The sfw package in modules/home/nixos.nix depends on this.
+  # runtime libs. The sfw package in hosts/predator/home.nix depends on this.
   programs.nix-ld.enable = true;
 
   virtualisation.podman = {
@@ -104,15 +104,8 @@
   home-manager = {
     useGlobalPkgs = true;
     useUserPackages = true;
-    extraSpecialArgs = {
-      inherit inputs;
-      isNixOS = true;
-      hostName = config.networking.hostName;
-    };
-    users.mirsella.imports = [
-      ../home/common.nix
-      ../home/nixos.nix
-    ];
+    extraSpecialArgs = { inherit inputs; };
+    users.mirsella.imports = [ ../home/common ];
   };
 
   environment.systemPackages = with pkgs; [

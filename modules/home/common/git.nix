@@ -1,0 +1,45 @@
+{ ... }:
+{
+  programs.git = {
+    enable = true;
+    settings = {
+      user.name = "mirsella";
+      user.email = "mirsella@protonmail.com";
+      init.defaultBranch = "main";
+      pull.rebase = true;
+      push.autoSetupRemote = true;
+      core = {
+        excludesfile = "~/.config/git/ignore";
+        attributesfile = "~/.config/git/attributes";
+        editor = "nvim";
+        pager = "delta";
+      };
+      filter.lfs = {
+        required = true;
+        clean = "git-lfs clean -- %f";
+        smudge = "git-lfs smudge -- %f";
+        process = "git-lfs filter-process";
+      };
+      merge = {
+        conflictStyle = "zdiff3";
+        tool = "diffview";
+      };
+      mergetool = {
+        prompt = false;
+        keepBackup = false;
+      };
+      "mergetool \"diffview\"".cmd = ''nvim -n -c "DiffEditor $left $right $output"'';
+      "merge \"mergiraf\"" = {
+        name = "mergiraf";
+        driver = "mergiraf merge --timeout 30000 --git %O %A %B -s %S -x %X -y %Y -p %P -l %L";
+      };
+      diff.external = "difft";
+      delta = {
+        navigate = true;
+        line-numbers = true;
+        side-by-side = true;
+      };
+      interactive.diffFilter = "delta --color-only";
+    };
+  };
+}

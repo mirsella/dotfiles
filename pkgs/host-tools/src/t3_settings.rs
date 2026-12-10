@@ -296,16 +296,16 @@ impl Policy {
             remove_absent,
             &mut left_absent,
         );
-        if let Some(mut config) = local_config {
-            if self.merge(
+        if let Some(mut config) = local_config
+            && self.merge(
                 &mut config,
                 None,
                 &self.0["provider"]["config"],
                 true,
                 &mut left_absent,
-            ) {
-                current["config"] = config;
-            }
+            )
+        {
+            current["config"] = config;
         }
         left_absent
     }
@@ -434,10 +434,10 @@ impl SettingsFile {
     }
 
     fn write(self) -> Result<bool> {
-        if let Some(bytes) = &self.original {
-            if serde_json::from_slice::<Value>(bytes)? == self.value {
-                return Ok(false);
-            }
+        if let Some(bytes) = &self.original
+            && serde_json::from_slice::<Value>(bytes)? == self.value
+        {
+            return Ok(false);
         }
         self.verify_unchanged()?;
         fs::create_dir_all(self.path.parent().context("Settings path needs a parent")?)?;
@@ -1840,17 +1840,36 @@ fn write_bundle_file(path: &Path, base_dir: &Path, bundle: &Bundle) -> Result<bo
     }
 }
 
+/// Where a sync applies and re-reads settings.
+struct SyncTarget<'a> {
+    policy: &'a Policy,
+    home: &'a Path,
+    base_dir: &'a Path,
+    defaults: Option<&'a Defaults>,
+}
+
+struct SyncFlags {
+    dry_run: bool,
+    force_apply: bool,
+    force_capture: bool,
+    allow_version_mismatch: bool,
+    no_capture: bool,
+}
+
 fn sync_apply_and_snapshot(
-    policy: &Policy,
+    target: &SyncTarget,
     bundle: Bundle,
     bundle_val: Value,
     live_val: Option<Value>,
-    home: &Path,
-    base_dir: &Path,
-    defaults: Option<&Defaults>,
     forced: bool,
     direction: &str,
 ) -> Result<()> {
+    let SyncTarget {
+        policy,
+        home,
+        base_dir,
+        defaults,
+    } = *target;
     let before = live_val.clone().unwrap_or_else(|| json!({}));
     let bundle_version = bundle.version;
     let shared_projects = bundle.projects.clone();
@@ -1874,7 +1893,7 @@ fn sync_apply_and_snapshot(
     // not worth a history slot.
     if !diff.is_empty() {
         print_diff(&diff);
-        record_history(home, direction, forced, diff, &before, &after)?;
+        record_history(home, direction, forced, diff, &before, after)?;
     }
     save_state(
         home,
@@ -1893,12 +1912,15 @@ fn sync(
     home: &Path,
     base_dir: &Path,
     input: Option<PathBuf>,
-    dry_run: bool,
-    force_apply: bool,
-    force_capture: bool,
-    allow_version_mismatch: bool,
-    no_capture: bool,
+    flags: SyncFlags,
 ) -> Result<()> {
+    let SyncFlags {
+        dry_run,
+        force_apply,
+        force_capture,
+        allow_version_mismatch,
+        no_capture,
+    } = flags;
     let bundle_path = input.unwrap_or_else(|| home.join(".config/t3code/portable-settings.json"));
     let Some(mut bundle) = read_bundle_file(&bundle_path)? else {
         println!(
@@ -2070,13 +2092,15 @@ fn sync(
                 "t3-settings sync: no live T3 settings; provisioning from the portable bundle"
             );
             sync_apply_and_snapshot(
-                policy,
+                &SyncTarget {
+                    policy,
+                    home,
+                    base_dir,
+                    defaults: defaults.as_ref(),
+                },
                 bundle,
                 bundle_val,
                 None,
-                home,
-                base_dir,
-                defaults.as_ref(),
                 force_apply,
                 "apply",
             )
@@ -2152,13 +2176,15 @@ fn sync(
                 print_diff(&diff);
             }
             sync_apply_and_snapshot(
-                policy,
+                &SyncTarget {
+                    policy,
+                    home,
+                    base_dir,
+                    defaults: defaults.as_ref(),
+                },
                 bundle,
                 bundle_val,
                 Some(live_v),
-                home,
-                base_dir,
-                defaults.as_ref(),
                 force_apply,
                 direction,
             )
@@ -2312,11 +2338,13 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                 &home,
                 &base_dir,
                 input,
-                dry_run,
-                force_apply,
-                force_capture,
-                allow_version_mismatch,
-                no_capture,
+                SyncFlags {
+                    dry_run,
+                    force_apply,
+                    force_capture,
+                    allow_version_mismatch,
+                    no_capture,
+                },
             )?;
             copy_hex_dictionary(&home, &base_dir, dry_run);
         }

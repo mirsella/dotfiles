@@ -1,11 +1,9 @@
 use crate::util;
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader},
     net::UdpSocket,
-    process::{Command, Stdio},
+    process::Command,
 };
 
 mod ryzen;
@@ -38,72 +36,6 @@ pub fn lid() -> Result<()> {
         fb.trim()
     );
     Ok(())
-}
-
-const CARD: &str = "bluez_card.54_B7_E5_C2_75_28";
-pub fn audio_profile(cards: &Value) -> Result<Option<&'static str>> {
-    for card in cards.as_array().context("invalid pactl card list")? {
-        if card["name"] != CARD {
-            continue;
-        }
-        let active = card["active_profile"]
-            .as_str()
-            .context("missing active audio profile")?;
-        if matches!(active, "a2dp-sink-sbc_xq" | "a2dp-sink") {
-            return Ok(None);
-        }
-        let profiles = card["profiles"]
-            .as_object()
-            .context("missing audio profiles")?;
-        for profile in ["a2dp-sink-sbc_xq", "a2dp-sink"] {
-            if profiles
-                .get(profile)
-                .is_some_and(|v| v["available"] == "yes")
-            {
-                if profile == "a2dp-sink" {
-                    eprintln!("Preferred SBC-XQ profile unavailable; using A2DP fallback");
-                }
-                return Ok(Some(profile));
-            }
-        }
-        eprintln!("No available A2DP profile for {CARD}; retaining current profile");
-    }
-    Ok(None)
-}
-
-fn ensure_audio() -> Result<()> {
-    if let Some(profile) =
-        audio_profile(&util::json("pactl", &["--format=json", "list", "cards"])?)?
-    {
-        println!("Forcing {CARD} to {profile}");
-        if let Err(error) = util::run("pactl", &["set-card-profile", CARD, profile]) {
-            eprintln!(
-                "Failed to set {profile} on {CARD}: {error:#}; continuing to watch audio events"
-            );
-        }
-    }
-    Ok(())
-}
-
-pub fn audio_watch() -> Result<()> {
-    let mut child = Command::new("pactl")
-        .arg("subscribe")
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let events = child.stdout.take().context("pactl stdout missing")?;
-    let result = (|| -> Result<()> {
-        ensure_audio()?;
-        for event in BufReader::new(events).lines() {
-            let event = event?;
-            if event.contains("on card") || event.contains("on server") {
-                ensure_audio()?;
-            }
-        }
-        bail!("pactl event stream closed");
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
 }
 
 pub fn magic_packet(mac: &str) -> Result<Vec<u8>> {

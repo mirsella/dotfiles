@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -99,10 +99,12 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
         .find(|row| row["path"] == "dev/scratch/job")
         .unwrap();
     assert_eq!(row["state"], "waiting");
-    assert!(row["reason"]
-        .as_str()
-        .unwrap()
-        .contains("dev/scratch/job/output/report.txt until"));
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("dev/scratch/job/output/report.txt until")
+    );
 
     run(&home, &["auto"])?;
     assert_eq!(fs::read_to_string(&file)?, "result\n");
@@ -233,18 +235,20 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
     assert!(!preview.contains("dev/scratch/outside-window"));
     assert!(!preview.contains("dev/scratch/held"));
     assert!(within.is_dir());
-    assert!(!sweep(&[
-        "clean",
-        "--only",
-        "workspaces",
-        "--older-than",
-        "1h",
-        "--within",
-        "3d",
-        "--dry-run"
-    ])?
-    .status
-    .success());
+    assert!(
+        !sweep(&[
+            "clean",
+            "--only",
+            "workspaces",
+            "--older-than",
+            "1h",
+            "--within",
+            "3d",
+            "--dry-run"
+        ])?
+        .status
+        .success()
+    );
 
     run(&["clean", "--within", "1d", "--yes"])?;
     assert!(!already_due.exists());

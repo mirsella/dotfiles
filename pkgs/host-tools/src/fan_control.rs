@@ -743,10 +743,10 @@ fn daemon(hardware: Hardware, path: &Path, status: Option<&Path>) -> Result<()> 
         }
         if let Err(error) =
             connection.process(next_sample.saturating_duration_since(Instant::now()))
+            && !STOP.load(Ordering::Relaxed)
+            && !RELOAD.load(Ordering::Relaxed)
         {
-            if !STOP.load(Ordering::Relaxed) && !RELOAD.load(Ordering::Relaxed) {
-                return Err(error).context("Process fan-controller D-Bus events");
-            }
+            return Err(error).context("Process fan-controller D-Bus events");
         }
     }
 }

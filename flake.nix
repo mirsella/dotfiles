@@ -120,7 +120,7 @@
       customPackages = (import ./pkgs pkgs) // inputPackages pkgs;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
-      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "opencode" "codexbar-plasmoid" ];
+      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "codexbar-plasmoid" ];
       # These build from this checkout or pin their own sources; nix-update
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
@@ -156,7 +156,7 @@
       );
       updatePackages = pkgs.writeShellApplication {
         name = "update-packages";
-        runtimeInputs = [ pkgs.nix pkgs.nix-update pkgs.python3 ];
+        runtimeInputs = [ pkgs.nix pkgs.nix-update pkgs.host-tools ];
         text = ''
           if [[ ! -f flake.nix || ! -d pkgs ]]; then
             echo "Run from the dotfiles repository root" >&2
@@ -165,17 +165,19 @@
 
           nix flake update
           ${updateCommands}
-          python3 ${./scripts/update-immich.py}
+          host-tools update-immich
           nix flake check --no-build --no-update-lock-file
         '';
       };
       hostDirs = nixpkgs.lib.mapAttrs (name: _: ./hosts + "/${name}") (
         nixpkgs.lib.filterAttrs (_: type: type == "directory") (builtins.readDir ./hosts)
       );
-      homeModules = builtins.mapAttrs (_: directory: directory + "/home.nix") (
-        nixpkgs.lib.filterAttrs
-          (_: directory: builtins.pathExists (directory + "/home.nix")) hostDirs
-      );
+      # A host with hardware-configuration.nix runs NixOS (Predator) and its
+      # home.nix goes into that system; the others are Arch workstations with
+      # standalone Home Manager.
+      isNixOSHost = directory: builtins.pathExists (directory + "/hardware-configuration.nix");
+      nixosHosts = nixpkgs.lib.filterAttrs (_: isNixOSHost) hostDirs;
+      archHosts = nixpkgs.lib.filterAttrs (_: directory: !isNixOSHost directory) hostDirs;
       hostModules = builtins.mapAttrs (hostName: directory: {
         # Keep the pinned Bootvine module when nixpkgs also ships one.
         disabledModules = [ "services/system/bootvine.nix" ];
@@ -193,16 +195,13 @@
         nixpkgs.overlays = overlays;
         home-manager.sharedModules = [
           inputs.sops-nix.homeManagerModules.sops
-          inputs.plasma-manager.homeModules.plasma-manager
         ];
-        home-manager.users.mirsella.imports = nixpkgs.lib.optional
-          (builtins.hasAttr hostName homeModules) homeModules.${hostName};
-      }) hostDirs;
+        home-manager.users.mirsella.imports = [ (directory + "/home.nix") ];
+      }) nixosHosts;
     in
     {
       packages.x86_64-linux = customPackages // {
         update-packages = updatePackages;
-        workstation-memory-config = pkgs.callPackage ./arch/memory.nix { };
         ci = pkgs.linkFarm "dotfiles-ci" (
           nixpkgs.lib.mapAttrsToList
             (name: path: { name = "check-${name}"; inherit path; })
@@ -221,32 +220,25 @@
         modules = [ module ];
       }) hostModules;
 
-      homeConfigurations = builtins.mapAttrs (hostName: module:
+      homeConfigurations = builtins.mapAttrs (hostName: directory:
         home-manager.lib.homeManagerConfiguration {
           inherit pkgs;
-          extraSpecialArgs = {
-            inherit hostName inputs;
-            isNixOS = false;
-          };
+          extraSpecialArgs = { inherit hostName inputs; };
           modules = [
-            ./modules/home/common.nix
-            module
+            ./modules/home/common
+            ./modules/home/arch
+            (directory + "/home.nix")
             sops-nix.homeManagerModules.sops
             inputs.plasma-manager.homeModules.plasma-manager
-            {
-              targets.genericLinux.enable = true;
-              targets.genericLinux.gpu.enable = false;
-            }
           ];
         }
-      ) homeModules;
+      ) archHosts;
 
       checks.x86_64-linux = builtins.mapAttrs (name: test:
         builtins.deepSeq (import test self)
           (pkgs.runCommand "${name}-invariants" { } ''touch "$out"'')
       ) {
         hosts = ./tests/hosts.nix;
-        memory = ./tests/memory.nix;
         predator = ./tests/predator.nix;
       } // {
         codexbar-plasmoid = pkgs.codexbar-plasmoid;
@@ -291,27 +283,12 @@
           rustfmt --check --edition 2024 $(find ${./pkgs/host-tools/src} -name '*.rs')
           touch "$out"
         '';
-        claude-managed-mcp = pkgs.runCommand "claude-managed-mcp-tests" {
-          nativeBuildInputs = [ pkgs.python3 ];
-        } ''
-          python3 ${./tests/claude-managed-mcp.py} ${pkgs.jaq}/bin/jaq ${./modules/home/claude-managed-mcp.jq}
+        claude-managed-mcp = pkgs.runCommand "claude-managed-mcp-tests" { } ''
+          bash ${./tests/claude-managed-mcp.sh} ${pkgs.jaq}/bin/jaq ${./modules/home/common/claude-managed-mcp.jq}
           touch "$out"
         '';
-        data-unlock = pkgs.runCommand "data-unlock-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-          python3 ${./tests/data-unlock.py} ${pkgs.systemd} < ${pkgs.writeText "predator-crypttab" self.nixosConfigurations.predator.config.environment.etc.crypttab.text}
-          touch "$out"
-        '';
-        arch-maintenance = pkgs.runCommand "arch-maintenance-tests" {
-          nativeBuildInputs = [ pkgs.python3 ];
-          src = nixpkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = nixpkgs.lib.fileset.unions [
-              ./tests/arch-maintenance.py
-              ./arch/maintenance/apply.py
-            ];
-          };
-        } ''
-          PYTHONDONTWRITEBYTECODE=1 python3 "$src/tests/arch-maintenance.py"
+        data-unlock = pkgs.runCommand "data-unlock-tests" { } ''
+          bash ${./tests/data-unlock.sh} ${pkgs.systemd} ${pkgs.writeText "predator-crypttab" self.nixosConfigurations.predator.config.environment.etc.crypttab.text}
           touch "$out"
         '';
       };
@@ -323,7 +300,7 @@
         '';
       };
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = with pkgs; [ cargo clippy dbus openssl pkg-config python3 rustc rustfmt sqlite ];
+        packages = with pkgs; [ cargo clippy dbus openssl pkg-config rustc rustfmt sqlite ];
         shellHook = ''
           # Workstation Cargo settings use nightly-only flags and backends.
           export CARGO_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/host-tools-cargo"

@@ -1,6 +1,7 @@
 mod adb;
 mod agent_tools;
 mod arch_eac_repo;
+mod arch_maintenance;
 mod attention;
 mod backup;
 mod boot_keys;
@@ -14,6 +15,7 @@ mod hardware;
 mod hermes;
 mod hex_model;
 mod hex_settings;
+mod keyboard_battery;
 mod maintenance;
 mod mcp;
 mod memory;
@@ -36,6 +38,7 @@ mod tests;
 mod theme;
 mod tree_scan;
 mod uki;
+mod update_immich;
 mod util;
 mod worktree_prune;
 mod zfs_capacity;
@@ -102,11 +105,6 @@ enum Commands {
     CodexPluginHash {
         root: PathBuf,
     },
-    OpencodeClientEnv {
-        config: PathBuf,
-        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
-        command: Vec<std::ffi::OsString>,
-    },
     T3Settings {
         #[arg(long, global = true)]
         base_dir: Option<PathBuf>,
@@ -132,8 +130,6 @@ enum Commands {
     },
     AgentToolsEnvironment {
         file: PathBuf,
-        #[arg(long)]
-        path_prefix: Option<std::ffi::OsString>,
     },
     AgentToolsT3Opencode,
     /// Refresh the local repository for the official signed CachyOS EAC kernel.
@@ -166,14 +162,6 @@ enum Commands {
     },
     /// Fill a browser field from a command's stdout without exposing the value.
     BrowserSecret(browser_secret::Options),
-    HermesProvision {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        #[arg(long)]
-        ssh_to_age: PathBuf,
-        #[arg(long)]
-        reuse_mirsellabot: bool,
-    },
     HermesConfigure {
         #[arg(long)]
         config: PathBuf,
@@ -270,13 +258,27 @@ Examples:
         #[arg(long)]
         watch: bool,
     },
-    AudioWatch,
     /// Fetch NASA's latest APOD image and apply it to every Plasma desktop.
     NasaWallpaper,
     ThemeWatch {
         /// dconf binary to drive.
         #[arg(long, default_value = "dconf")]
         dconf: String,
+    },
+    /// Install the root-owned Arch maintenance files from arch/maintenance.
+    ArchMaintenance {
+        #[arg(long, default_value = "arch/maintenance")]
+        source: PathBuf,
+        /// Install only the host-tools pin and process OOM protection.
+        #[arg(long)]
+        oom_only: bool,
+    },
+    /// Print the split keyboard's battery levels as JSON, or null when disconnected.
+    KeyboardBattery,
+    /// Bump modules/nixos/immich.nix to the newest Immich release in its major.
+    UpdateImmich {
+        #[arg(default_value = "modules/nixos/immich.nix")]
+        module: PathBuf,
     },
     OomProtect {
         #[arg(long)]
@@ -319,7 +321,6 @@ fn run() -> Result<()> {
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
         Commands::DeployPlan { flake } => deploy_plan::run(&flake),
         Commands::FanControl { action } => fan_control::run(action),
-        Commands::OpencodeClientEnv { config, command } => opencode::client_env(&config, &command),
         Commands::McpWithCredential {
             file,
             variable,
@@ -332,9 +333,7 @@ fn run() -> Result<()> {
         Commands::HexModel { hex } => hex_model::run(&hex),
         Commands::BootstrapAgentTools { package } => agent_tools::bootstrap(&package),
         Commands::AgentToolsBackups { action } => migration_backups::run(action),
-        Commands::AgentToolsEnvironment { file, path_prefix } => {
-            agent_tools::environment(&file, path_prefix.as_deref())
-        }
+        Commands::AgentToolsEnvironment { file } => agent_tools::environment(&file),
         Commands::AgentToolsT3Opencode => agent_tools::t3_opencode(),
         Commands::ArchEacRepo {
             config,
@@ -347,11 +346,6 @@ fn run() -> Result<()> {
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::BrowserControl { config } => browser::run(&config),
         Commands::BrowserSecret(options) => browser_secret::run(options),
-        Commands::HermesProvision {
-            root,
-            ssh_to_age,
-            reuse_mirsellabot,
-        } => hermes::provision(&root, &ssh_to_age, reuse_mirsellabot),
         Commands::Hermes { action } => hermes::operations(action),
         Commands::HermesConfigure { config, defaults } => hermes::configure(&config, &defaults),
         Commands::StorageAlerts { test } => monitoring::alerts(test),
@@ -408,9 +402,13 @@ fn run() -> Result<()> {
         }
         Commands::LidScreen => hardware::lid(),
         Commands::Ryzenadj { watch } => hardware::ryzenadj(watch),
-        Commands::AudioWatch => hardware::audio_watch(),
         Commands::NasaWallpaper => nasa_wallpaper::run(),
         Commands::ThemeWatch { dconf } => theme::run(&dconf),
+        Commands::ArchMaintenance { source, oom_only } => {
+            arch_maintenance::apply(&source, oom_only)
+        }
+        Commands::KeyboardBattery => keyboard_battery::run(),
+        Commands::UpdateImmich { module } => update_immich::run(&module),
         Commands::OomProtect { user } => memory::run(&user),
         Commands::BtrfsSpaceCheck { notify, path } => maintenance::btrfs(&path, notify),
         Commands::DiskAlerts { path, test } => maintenance::disk_alerts(&path, test),
@@ -449,6 +447,6 @@ fn hermes_lifecycle_cli_requires_archive_only_for_restore() {
     ])
     .unwrap();
     assert!(
-        matches!(parsed.command, Commands::Hermes { action: hermes::Operation::Restore { archive } } if archive == PathBuf::from("backup.tar.gz"))
+        matches!(parsed.command, Commands::Hermes { action: hermes::Operation::Restore { archive } } if archive == *"backup.tar.gz")
     );
 }

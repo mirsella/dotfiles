@@ -59,15 +59,13 @@ fn palette_background(kdeglobals: &str, group: &str) -> Option<(u32, u32, u32)> 
         let line = line.trim();
         if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             in_group = section == group;
-        } else if in_group {
-            if let Some(value) = line.strip_prefix("BackgroundNormal=") {
-                let mut channels = value
-                    .trim()
-                    .split(',')
-                    .map(|c| c.trim().parse::<u8>().ok().map(u32::from));
-                let rgb = (channels.next()??, channels.next()??, channels.next()??);
-                return channels.next().is_none().then_some(rgb);
-            }
+        } else if in_group && let Some(value) = line.strip_prefix("BackgroundNormal=") {
+            let mut channels = value
+                .trim()
+                .split(',')
+                .map(|c| c.trim().parse::<u8>().ok().map(u32::from));
+            let rgb = (channels.next()??, channels.next()??, channels.next()??);
+            return channels.next().is_none().then_some(rgb);
         }
     }
     None

@@ -1,6 +1,5 @@
 {
   inputs,
-  isNixOS,
   lib,
   pkgs,
   ...
@@ -8,8 +7,8 @@
 {
   imports = [
     inputs.hermes-agent.homeManagerModules.default
-    ../../modules/home/workstation.nix
-    (import ../../modules/home/llama-server.nix {
+    ../../modules/home/workstation
+    (import ../../modules/home/workstation/llama-server.nix {
       quant = "IQ2_M";
       hash = "sha256-/KmdSIv/XUAci8awEQxTd8dD8P+zptGcGuSjuQcfos0=";
     })
@@ -38,13 +37,12 @@
   };
   programs.plasma.configFile.kscreenlockerrc.Authenticators.Fingerprint = true;
   services.adb-wireless.serials = [ "188b31ee" "A20AAFYS0202" ];
-  home.packages = [ pkgs.host-tools ];
 
-  home.file.".local/share/arch-uki" = lib.mkIf (!isNixOS) {
+  home.file.".local/share/arch-uki" = {
     source = import ../../arch/laptop-boot.nix { inherit pkgs lib; };
   };
 
-  systemd.user.services.ryzenadj-laptop = lib.mkIf (!isNixOS) {
+  systemd.user.services.ryzenadj-laptop = {
     Unit = {
       Description = "Maintain RyzenAdj limits and recover stuck performance throttling";
       # After a kernel upgrade, ryzen_smu exists only for the new kernel until
@@ -62,57 +60,6 @@
       RestartSec = 5;
       StateDirectory = "ryzenadj-laptop";
       StateDirectoryMode = "0700";
-    };
-    Install.WantedBy = [ "default.target" ];
-  };
-
-  systemd.user.services.hardware-alerts = lib.mkIf (!isNixOS) {
-    Unit = {
-      Description = "Show persistent desktop alerts for kernel hardware warnings";
-      # A broken follower must surface as a failed unit, not restart forever.
-      StartLimitIntervalSec = 300;
-      StartLimitBurst = 5;
-      # Notifications are exported by plasmashell once the session is up.
-      After = [ "plasma-plasmashell.service" ];
-    };
-    Service = {
-      Type = "simple";
-      ExecStart = "${lib.getExe pkgs.host-tools} hardware-alerts";
-      # Optional: mirrors alerts to Telegram when the env file with the bot
-      # credentials exists; local desktop alerts work without it.
-      EnvironmentFile = "-%h/.config/telegram.env";
-      Environment = [
-        "PATH=/usr/bin:/bin"
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus"
-      ];
-      Restart = "always";
-      RestartSec = 5;
-      StateDirectory = "hardware-alerts";
-      StateDirectoryMode = "0700";
-    };
-    Install.WantedBy = [ "default.target" ];
-  };
-
-  systemd.user.services.lu-acton-2-a2dp-watch = {
-    Unit = {
-      Description = "Keep LU ACTON 2 on A2DP output";
-      After = [
-        "wireplumber.service"
-        "pipewire.service"
-        "pipewire-pulse.service"
-      ];
-      Wants = [
-        "wireplumber.service"
-        "pipewire.service"
-        "pipewire-pulse.service"
-      ];
-    };
-    Service = {
-      Type = "simple";
-      ExecStart = "${lib.getExe pkgs.host-tools} audio-watch";
-      Environment = "PATH=${if isNixOS then lib.makeBinPath [ pkgs.pulseaudio ] else "/usr/bin:/bin"}";
-      Restart = "always";
-      RestartSec = 2;
     };
     Install.WantedBy = [ "default.target" ];
   };

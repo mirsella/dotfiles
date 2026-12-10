@@ -17,10 +17,7 @@
   gzip,
   procps,
   util-linux,
-  appimage-run,
-  nix,
   nodejs,
-  isNixOS ? false,
 }:
 let
   # Anthropic publishes no versioned installer URL; this hash pins the current
@@ -35,7 +32,7 @@ let
     hash = "sha256-flm2OUAW74PtHpRoR3aeAb821AYsXFryV3/T4igoX9k=";
   };
   desktopLauncher = writeShellScript "t3code-nightly" ''
-    exec ${lib.optionalString isNixOS "${lib.getExe appimage-run} "}"$HOME/.local/share/t3code/app/T3-Code-nightly.AppImage" "$@"
+    exec "$HOME/.local/share/t3code/app/T3-Code-nightly.AppImage" "$@"
   '';
   desktopEntry = writeText "t3code.desktop" ''
     [Desktop Entry]
@@ -49,9 +46,6 @@ let
     StartupWMClass=t3code
     MimeType=x-scheme-handler/t3code;
   '';
-  # The user manager can inherit a PATH without any NixOS profiles. T3
-  # and its provider updaters invoke tools like cp, curl and systemctl by name.
-  nixosServicePath = "/run/wrappers/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin";
   t3OpenCodeConfig = writeText "t3-opencode.json" (builtins.toJSON {
     experimental.codemode_agents = false;
     plugins = [
@@ -72,7 +66,7 @@ let
     # installs the runtime secrets.
     EnvironmentFile=-%h/.config/environment.d/55-secrets.conf
     # Run after any shell-environment loader and retain its other exports.
-    ExecStartPre=%h/.local/state/agent-tools/installed/bin/host-tools agent-tools-environment %t/t3code-service-environment.env${lib.optionalString isNixOS " --path-prefix ${nixosServicePath}"}
+    ExecStartPre=%h/.local/state/agent-tools/installed/bin/host-tools agent-tools-environment %t/t3code-service-environment.env
     # Apply before T3 watches its settings; a bad local setting must not stop T3.
     ExecStartPre=-%h/.local/state/agent-tools/installed/bin/host-tools agent-tools-t3-opencode
   '';
@@ -80,7 +74,8 @@ let
     builtins.toJSON {
       inherit claudeInstaller claudeVersion;
       curl = lib.getExe curl;
-      nixStore = if isNixOS then "${nix}/bin/nix-store" else "/usr/bin/nix-store";
+      # Pacman owns Nix on the workstations.
+      nixStore = "/usr/bin/nix-store";
       shell = lib.getExe bash;
       installerPath = lib.makeBinPath [
         bash

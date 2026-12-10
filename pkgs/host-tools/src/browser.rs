@@ -987,12 +987,12 @@ async fn housekeeping(app: Shared) {
     loop {
         ticker.tick().await;
         let mut runtime = app.runtime.lock().await;
-        if idle(&runtime) {
-            if let Err(error) = app.stop(&mut runtime).await {
-                eprintln!("browser-control: idle checkpoint/stop failed: {error:#}");
-                runtime.error =
-                    Some("Storage checkpoint failed; browser retained for recovery.".into());
-            }
+        if idle(&runtime)
+            && let Err(error) = app.stop(&mut runtime).await
+        {
+            eprintln!("browser-control: idle checkpoint/stop failed: {error:#}");
+            runtime.error =
+                Some("Storage checkpoint failed; browser retained for recovery.".into());
         }
     }
 }

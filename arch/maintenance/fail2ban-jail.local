@@ -1,5 +1,5 @@
-# Installed to /etc/fail2ban/jail.d/sshd.local by apply.py. Fragments there load
-# after jail.local, so this file wins.
+# host-tools arch-maintenance installs this as /etc/fail2ban/jail.d/sshd.local.
+# Fragments there load after jail.local, so this file wins.
 [DEFAULT]
 backend = systemd
 bantime = 1m

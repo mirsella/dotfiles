@@ -1,8 +1,8 @@
 { ... }:
 {
   imports = [
-    ../../modules/home/workstation.nix
-    (import ../../modules/home/llama-server.nix {
+    ../../modules/home/workstation
+    (import ../../modules/home/workstation/llama-server.nix {
       quant = "IQ3_S";
       hash = "sha256-I6jmeSSBtvHQ661ROZ6e4qLCvoUlsJ7Rrmc3gRFZ+JI=";
       contextSize = 65536;
@@ -27,11 +27,4 @@
   };
   # The tower's power button shuts down; the laptop keeps the logout dialog.
   programs.plasma.configFile.powerdevilrc."AC/SuspendAndShutdown".PowerButtonAction = 8;
-
-  xdg.configFile."systemd/user/xdg-desktop-portal.service.d/override.conf".text = ''
-    [Service]
-    MemoryMax=1G
-    Restart=always
-    RestartSec=1
-  '';
 }

@@ -502,17 +502,11 @@ pub fn t3_opencode() -> Result<()> {
     crate::t3_settings::configure_owned_opencode(&base_dir, &path)
 }
 
-fn service_path(home: &Path, inherited: &OsStr, prefix: Option<&OsStr>) -> Result<OsString> {
+fn service_path(home: &Path, inherited: &OsStr) -> Result<OsString> {
     let mut paths = vec![home.join(".local/bin")];
-    // On Arch, keep native tools ahead of the Home Manager profile. The user
-    // manager can start without that profile even when Home Manager is active.
-    let arch_profile = prefix.is_none().then(|| home.join(".nix-profile/bin"));
-    for path in prefix
-        .into_iter()
-        .chain([inherited])
-        .flat_map(env::split_paths)
-        .chain(arch_profile)
-    {
+    // Keep native tools ahead of the Home Manager profile. The user manager
+    // can start without that profile even when Home Manager is active.
+    for path in env::split_paths(inherited).chain([home.join(".nix-profile/bin")]) {
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -520,9 +514,9 @@ fn service_path(home: &Path, inherited: &OsStr, prefix: Option<&OsStr>) -> Resul
     Ok(env::join_paths(paths)?)
 }
 
-pub fn environment(file: &Path, path_prefix: Option<&OsStr>) -> Result<()> {
+pub fn environment(file: &Path) -> Result<()> {
     let inherited = env::var_os("PATH").context("PATH is unset")?;
-    let path = service_path(&home()?, &inherited, path_prefix)?;
+    let path = service_path(&home()?, &inherited)?;
     let existing = match fs::read_to_string(file) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -820,22 +814,15 @@ mod tests {
     }
 
     #[test]
-    fn service_path_prefers_writable_agents_then_platform_profiles() -> Result<()> {
+    fn service_path_prefers_writable_agents_then_native_tools() -> Result<()> {
         let home = Path::new("/home/user");
         let inherited = OsStr::new("/usr/bin:/home/user/.local/bin:/home/user/custom/bin");
-        let nixos = OsStr::new("/etc/profiles/per-user/user/bin:/run/current-system/sw/bin");
-        let arch = service_path(home, inherited, None)?;
-        assert_eq!(
-            arch,
-            "/home/user/.local/bin:/usr/bin:/home/user/custom/bin:/home/user/.nix-profile/bin"
-        );
-        assert_eq!(service_path(home, &arch, None)?, arch);
-        let path = service_path(home, inherited, Some(nixos))?;
+        let path = service_path(home, inherited)?;
         assert_eq!(
             path,
-            "/home/user/.local/bin:/etc/profiles/per-user/user/bin:/run/current-system/sw/bin:/usr/bin:/home/user/custom/bin"
+            "/home/user/.local/bin:/usr/bin:/home/user/custom/bin:/home/user/.nix-profile/bin"
         );
-        assert_eq!(service_path(home, &path, Some(nixos))?, path);
+        assert_eq!(service_path(home, &path)?, path);
         Ok(())
     }
 
