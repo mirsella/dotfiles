@@ -6,7 +6,7 @@
   Sync only reviewed changes; never overwrite concurrent work with a
   whole-tree sync. Stop `nixos-upgrade.timer`, wait for any queued or running
   `nixos-upgrade.service`, and restore the timer if it was active before.
-- Follow [Rebuild](../../README.md#rebuild): build the toplevel as `mirsella`
+- Follow [Rebuild](../../docs/rebuild.md#rebuild): build the toplevel as `mirsella`
   over SSH, then activate it as root. Root cannot evaluate this user-owned
   Git flake; a transient user unit has no `nix` on `PATH`. Wait on the
   existing build rather than restarting it.
@@ -37,7 +37,7 @@
 - Keep recovery bundles root-only. Preserve atomic publication, retention of
   seven complete recovery/database bundles, and success-only Healthchecks
   pings. Backup schedules and restore steps are in
-  [Predator storage](../../README.md#predator-storage) and
-  [authenticated boot](../../README.md#predator-authenticated-boot).
+  [Predator storage](../../docs/predator.md#predator-storage) and
+  [authenticated boot](../../docs/boot.md#predator-authenticated-boot).
 - Use `gtrash put` for ad-hoc deletion in noninteractive shells. Native
   deletion in scripts is permanent; interactive `rm` already uses gtrash.

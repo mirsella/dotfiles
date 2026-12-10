@@ -1,13 +1,14 @@
 # Dotfiles
 
-- Work in `~/dev/dotfiles`. The flake discovers `hosts/<hostname>/default.nix`
-  and requires each host's `hardware-configuration.nix`. `home.nix` also
-  exposes standalone Home Manager for Arch. Use the system rebuild on NixOS.
-- Put system configuration in NixOS modules and generated user settings,
-  packages, services, and SOPS wiring in Home Manager. Chezmoi owns editable
-  app config under `dotfiles/`; `.chezmoiignore` marks Home Manager paths.
-  Keep hardware settings in the host directory. `main` and `laptop` share
-  Plasma; `predator` is headless.
+- Work in `~/dev/dotfiles`. The flake discovers `hosts/<hostname>/`: a host
+  with `hardware-configuration.nix` (only `predator`) is NixOS; the others
+  (`main`, `laptop`) are Arch with standalone Home Manager from `home.nix`.
+- Home modules live in `modules/home/{common,arch,workstation}/`, one file per
+  program. Put anything main and laptop could share in `workstation/`; host
+  `home.nix` files keep only hardware and per-device values. Root-owned Arch
+  files live in `arch/`, Predator's system in `modules/nixos/` and
+  `hosts/predator/`. Chezmoi owns editable app config under `dotfiles/`;
+  `.chezmoiignore` marks Home Manager paths.
 - Review staged and unstaged changes before `chezmoi add`, `edit`, or `re-add`:
   Chezmoi can commit and push unrelated work. Retire one-time migrations after
   all affected hosts finish; keep deployment evidence in Git history.
@@ -21,10 +22,10 @@
 | Area | Guidance |
 | --- | --- |
 | "Deploy" | [Deploy](docs/deploy.md): commit and push everything, fast-forward the other checkouts, then apply only on hosts whose built configuration or applied files changed. The request authorizes those steps. |
-| Host rebuilds and recovery | [README](README.md#rebuild). Before any Predator deploy, boot, storage, or backup work, read [Predator rules](hosts/predator/AGENTS.md). `disko.nix` formats all five data disks; use it only for a fresh Predator install. |
+| Host rebuilds and recovery | [Rebuild](docs/rebuild.md#rebuild). Before any Predator deploy, boot, storage, or backup work, read [Predator rules](hosts/predator/AGENTS.md). `disko.nix` formats all five data disks; use it only for a fresh Predator install. |
 | Main fan control | [Main rules](hosts/main/AGENTS.md) apply to the unit, curves, and Rust controller. |
 | Host tools, tests, and workspace cleanup | [Host tools rules](pkgs/host-tools/AGENTS.md) and [sweep operations](docs/sweep.md). `sweep` alone owns workspace cleanup. |
-| Desktop, app config, and skills | [Local operations](docs/local-operations.md#desktop-and-agent-configuration), [OpenCode extensions](README.md#opencode-extensions), and [MCPs](README.md#direct-app-mcps). |
+| Desktop, app config, and skills | [Local operations](docs/local-operations.md#desktop-and-agent-configuration), [OpenCode extensions](docs/agents.md#opencode-extensions), and [MCPs](docs/agents.md#direct-app-mcps). |
 | Nextcloud, LAN hosts, SSH keys, and manual system files | [Local operations](docs/local-operations.md). Use the configured `nextcloud:` rclone remote. |
 
 Keep this file for rules that apply across the repo and links to rules that
@@ -39,4 +40,4 @@ guide; read the linked rules before editing across directories.
 - For a full evaluation, materialize Hermes's filtered sources first:
   `nix eval .#ci.drvPath --raw --no-update-lock-file`, then
   `nix flake check . --no-build --no-update-lock-file`. See
-  [Checks](README.md#checks) for executable checks. GitHub Actions builds `.#ci`.
+  [Checks](docs/rebuild.md#checks) for executable checks. GitHub Actions builds `.#ci`.

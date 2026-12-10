@@ -13,7 +13,7 @@ it and move on.
 1. Review `git status` and the full diff. Commit everything that belongs in
    the repository as one or more conventional commits. Leave out stray
    build output or secrets and say why.
-2. Run the [checks](../README.md#checks) when Nix files changed.
+2. Run the [checks](rebuild.md#checks) when Nix files changed.
 3. Record `old=$(git rev-parse @{u})`, then `git pull --rebase` and
    `git push`.
 
@@ -52,10 +52,11 @@ Hosts with no target are skipped. Say which ones and why.
   `out=$(nix build .#homeConfigurations.$(hostname).activationPackage --no-link --print-out-paths) && "$out/activate"`
 - **Chezmoi:** `chezmoi apply`. Its hooks sync T3 and Hex settings; a T3 or
   Hex settings conflict stops the hook. Report it rather than forcing a side.
-- **Arch root maintenance:** `sudo python3 arch/maintenance/apply.py`.
+- **Arch root maintenance:** from the checkout root,
+  `sudo "$(command -v host-tools)" arch-maintenance`.
 - **Laptop UKI:** boot-sensitive. Ask before running
   `sudo /usr/local/libexec/host-tools arch-uki ~/.local/share/arch-uki`. See
-  [Laptop authenticated boot](../README.md#laptop-authenticated-boot-arch).
+  [Laptop authenticated boot](boot.md#laptop-authenticated-boot-arch).
 - **Main fan or RGB units:** read [Main rules](../hosts/main/AGENTS.md) first.
 - **Predator system:** follow [Predator rules](../hosts/predator/AGENTS.md):
   1. Record whether `nixos-upgrade.timer` is active, stop it, and wait for

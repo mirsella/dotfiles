@@ -1,0 +1,365 @@
+# Workstations
+
+## Workstation load
+
+Run `peer-load` on either workstation to check the other one. Specify `main`,
+`laptop`, or `predator` to check one machine, or use `peer-load --all` to
+compare all three. It prints the one-minute Linux load average divided by
+online logical CPUs as a percentage. Lower means less load
+relative to that machine's CPU count; `100%` is one task per logical CPU on
+average, and the number can go higher. This is not CPU utilization or memory
+usage: Linux load also includes tasks in uninterruptible waits, such as disk I/O.
+
+The **Computer Load** desktop widget shows all three machines and a rolling
+30-minute chart. It reads the local load directly and uses the existing SSH
+aliases and noninteractive login for the other two. **Keyboard Battery** shows
+charge for both ZMK halves and keeps 14 days of history on each workstation,
+including across Plasma restarts. After the first one-point drop, each half
+shows a remaining-time range. A detected recharge starts a new estimate. The
+range reflects the resolution of the whole-percent gauge, so it narrows as
+more discharge is observed; it is not a guarantee about future usage. The
+estimate includes elapsed idle and sleep time. Both widgets refresh every
+30 seconds and leave gaps when readings are missing. The load chart starts
+fresh when Plasma restarts.
+
+## CodexBar
+
+The widget shows the Claude subscription and the Claude Platform promotional
+credit. `secrets/codexbar.yaml` holds the shared CodexBar config
+snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
+of `~/.config/codexbar/config.json`.
+
+Home Manager installs the patched Plasma widget, and the widget's
+`~/.local/bin/codexbar` launcher runs the pinned Nix CLI (0.85.0 crashes on the
+Claude Platform probe). A pacman `codexbar-cli` is optional. Activate Home
+Manager:
+
+```sh
+home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
+"$home_profile/activate"
+codexbar usage --provider claude --format json
+```
+
+After pulling dotfiles updates on another workstation, repeat the activation.
+Refresh the Plasma widget after changing its credentials.
+Claude uses each machine's own local login.
+
+## Hex voice dictation
+
+`modules/home/workstation/hex.nix` starts Hex with the graphical session on main and laptop.
+Home Manager owns `hex.service` and a hidden XDG autostart entry so the app's
+Launch at login toggle cannot create a second login launcher. `hex-model.service`
+installs the selected model if needed. Nix compiles Hex from the upstream `dev`
+branch with upstream's own `nix/package.nix`, through the `hex` flake input,
+including matching Mesa Vulkan drivers. The CLI and desktop
+launcher use that same Nix package. `nix flake update` advances the input;
+activate Home Manager after updating it to install a newer commit, then
+restart `hex.service` after activation to use the new build immediately. Hex
+does not replace the Nix-owned executable itself.
+
+Chezmoi tracks `~/.config/hex/portable-settings.json`, captured from the current
+preferences with `hex-settings capture`. The bundle selects Cohere Transcribe,
+English transcription and UI, Meta+Space dictation, Ctrl+Alt+V paste-last,
+toggle recording, the current Labs switches and five-minute idle unloading.
+T3's portable settings also select Cohere and English. Both applications use the
+same checksum-verified Q8_0 model: Home Manager links T3's model cache entry to
+Hex's downloaded file. There is one 2.41 GB download per machine, outside Git and
+the Nix store. Loading it in both apps can still use separate RAM/GPU memory.
+The allowlist in `pkgs/host-tools/src/hex-settings-allowlist.json` includes
+shortcuts, output modes, rewrite prompts and vocabulary. Review personal text
+in those preferences before saving it to Git.
+
+Microphone names, local folders, keyboard input-source IDs, model recents,
+calendar identifiers, capture routing and migration state stay on each device.
+Credentials, portal tokens, recordings, history and model downloads never enter
+the bundle. Do not add `~/.local/share/hex` to chezmoi.
+
+`chezmoi re-add` captures preferences before saving the portable file. Apply
+merges bundle changes without replacing private fields; Hex reloads the file
+while idle. Local-only edits remain untouched until capture. Conflicting edits
+stop sync: choose `hex-settings capture` for live settings or
+`hex-settings sync --force-apply` for the bundle, then re-add after capture.
+The helper keeps a baseline and the last overwritten settings file, mode 0600,
+under `~/.local/state/hex-settings`. It has no background watcher.
+
+```sh
+chezmoi re-add ~/.config/hex/portable-settings.json
+hex-settings sync --dry-run
+```
+
+Chezmoi auto-commits and pushes; review unrelated staged changes before re-add.
+On a new workstation, apply the portable file and chezmoi hook configuration,
+then activate Home Manager. Portal approvals and microphone selection remain
+device-local.
+
+## Workstation memory
+
+Main and laptop share `arch/maintenance/zram-generator.conf` and
+`arch/maintenance/99-swappiness.conf`. They set zstd zram to twice physical RAM
+in logical capacity, with priority 100, swappiness 150 and watermark scale 125.
+Zram allocates physical RAM as needed; the logical limit does not reserve that
+amount. Predator keeps its existing server defaults.
+
+`sudo "$(command -v host-tools)" arch-maintenance` installs both into `/etc`. Sysctl
+changes apply immediately. Reboot to apply a changed zram capacity;
+resetting an active device would require moving its swapped pages elsewhere.
+Files under `dotfiles/system/main/` are captured system backups, not the policy
+source.
+
+## Workstation build memory
+
+`workstation-oom-protect.service` runs the root-owned `host-tools oom-protect`
+process policy on the desktops. Every 250 ms it sets `oom_score_adj=-900` for
+mirsella's Rio and WezTerm executables. They remain eligible for kernel
+OOM killing, but are strongly deprioritized. Agent servers such as OpenCode and
+T3 keep the default score. Compilers and WASM build tools get
+`+800`; Cargo gets `+500`. The kernel considers memory usage along with these
+adjustments, so they express a preference rather than a strict kill order.
+While it runs, the policy publishes `300` in `/run/oom-protect/long-build-score`.
+A build that takes hours to redo reads that file, sets the score on itself before
+starting its tools, and the policy leaves it on its compilers, so another
+session's short check is killed before a release's link step. Without the file
+such a build changes nothing, so it behaves the same on hosts without the policy.
+The policy uses executable names, so changing a thread's name does not change
+its priority. Newly started processes receive the policy on the next scan.
+A process that refuses the change, such as an anti-cheat game, keeps its score
+and is logged once; the policy carries on with the others. The service never
+hits a start limit: failed restarts back off to five minutes and keep trying.
+
+Linux inherits OOM scores across fork and exec. The policy resets inherited
+`-900` scores to `+200` when a child runs another executable, so browsers,
+shells and build scripts do not retain their parent's protection. This reserves
+`-900` for the listed interactive executables within this user's processes.
+Home Manager sets
+`OOMPolicy=continue` and `ManagedOOMPreference=avoid` on the Rio/WezTerm
+application templates. An OOM-killed child must not stop the whole terminal;
+oomd prefers other cgroups if monitoring is enabled.
+
+On Arch, the maintenance installer installs the policy. To install just this
+service, without running storage maintenance:
+
+```sh
+sudo "$(command -v host-tools)" arch-maintenance --oom-only
+```
+
+Apply the Home Manager profile for the user-service drop-ins.
+
+Main's `/etc` also sets oomd's `SwapUsedLimit=95%`, backed up under
+`dotfiles/system/main/` by `dotfiles/update-system-backup.sh`. The threshold is
+dormant because no cgroups are opted into oomd monitoring.
+
+## Android wireless debugging
+
+`adb-wireless.service` starts at login on the workstations. It subscribes to ADB's
+device-change notifications and reconnects each configured phone (`188b31ee` on
+every workstation, plus the FP3 `A20AAFYS0202` on the laptop) using its current
+IP and port from mDNS. While connected it re-checks mDNS every five seconds and
+reads the device socket's local payload counters every minute, but otherwise
+waits without running anything else. A disconnect wakes it immediately; while
+disconnected it retries discovery every two seconds through ADB's local server at
+`127.0.0.1:5037`.
+ADB's native auto-connect handles new announcements. The service starts the server
+if it exits and logs state changes and connection errors to the user journal.
+It waits up to 90 seconds for a default route before starting: the ADB server
+binds its mDNS responder to the interfaces that exist when it starts, so a login
+that beats the Wi-Fi lease would otherwise leave discovery dead until restart.
+That server also serves USB phones and every other ADB client, so stopping or
+restarting the unit ends only the watcher (`KillMode=process`). To restart the
+server itself, run `adb kill-server`; the watcher starts a new one.
+ADB enables `SO_KEEPALIVE` with a one-second idle and probe interval on each
+device socket, so each connected phone is woken once a second while a transport
+is open. The watcher holds that connection only while it is wanted. It drops a
+transport once its phone has stopped advertising for fifteen seconds and has
+stopped acknowledging those probes (`lastack` in `ss`). Discovery alone is not
+enough: multicast between Wi-Fi clients is unreliable, and the laptop's ADB
+server loses a phone that main still sees for minutes to hours. A transport
+kept without an advertisement is logged as such. Only mDNS gives a transport's
+address, so the watcher notes each one it holds in
+`$XDG_RUNTIME_DIR/adb-watch/<serial>`. A restarted watcher takes that transport
+up again if the phone is unadvertised but still answers there. A connected,
+unadvertised phone with no such note is logged as unwatched until it advertises
+again.
+
+A phone that advertises nothing and has no transport is dialled at the noted
+address: first when the fifteen seconds end, then after one minute, doubling up
+to every 15 minutes. That reconnects a phone whose connection dropped while it
+stayed on Wi-Fi, such as after the workstation resumes from suspend, without
+waiting for discovery. It cannot reach a phone that rejoined Wi-Fi or had
+Wireless debugging toggled, because either one moves the port; only a new
+advertisement gives the new one. A transport dialled this way is named after
+its address, and the watcher drops it for the advertised name once ADB's
+auto-connect adds that. After this host turns Wireless debugging off, the note
+is removed and nothing is dialled.
+
+The workstations share the phone's idle shutdown. When a sample shows payload
+traffic, the watcher updates `/data/local/tmp/adb-wireless/<hostname>` on the
+phone, at most every 30 minutes while the phone stays in use, and leaves that
+write out of its own accounting. Keepalive probes carry no payload, so they never
+count as use; the counters come from `ss`, which is why the unit's PATH carries
+`iproute2`.
+
+Android build tools (Gradle's Android plugin, Android Studio, Flutter) read the
+property list of every phone the ADB server lists, including phones a build does
+not target, so builds for a USB phone used to keep Wireless debugging on
+indefinitely. Each marker command also prints the size of `getprop`'s output. A
+sample in which the workstation sent at most 512 bytes per read and received
+one to four property lists, each within 2% of that size, is logged as a
+build-tool read and is not use. Everything else still counts, and so does every
+change until the phone has reported a list of at least 16 KB. A sample that
+finds the socket moving is read again a second later, so a read in flight is
+not split in two.
+
+Once a watcher has seen no traffic for three hours
+(`services.adb-wireless.idleMinutes`), it reads all workstations' marker ages on
+the phone's clock. Its own marker also recovers the idle history after a daemon
+restart or workstation reboot, without starting another three-hour window.
+Reconnecting only resets the socket counters, not the idle deadline, and suspend
+counts toward the deadline. A marker younger than the limit plus those 30 minutes
+keeps Wireless debugging on until it ages out; otherwise the watcher records the
+closing listener and runs
+`settings put global adb_wifi_enabled 0`, which turns Wireless debugging off
+and ends every connection. A host that is offline or whose watcher stopped
+simply leaves its marker ageing. Use from a host whose watcher is not running is
+not recorded. Shutdown comes three to four hours after the last use from any
+workstation. An empty history starts and records a new idle window. After an
+automatic shutdown, a new Android listener retires the previous session's markers,
+including any another watcher wrote during shutdown. An ordinary port change or
+TCP reconnect without a closing session preserves history. Manually toggling
+debugging without an automatic shutdown also preserves the previous idle history.
+While all hosts are idle the phone sees only one marker read at startup and at
+each deadline. If the
+markers cannot be read or the shutdown fails,
+Wireless debugging stays on and the watcher asks again after 15 minutes.
+Enabling Wireless debugging again on the phone itself, from a Quick Settings tile
+or Developer options, makes it advertise and the watchers reconnect within
+seconds.
+
+Each marker contains JSON with the latest detected activity: the watched serial
+and IP:port, detection time on the workstation, sampling interval, and previous,
+current and delta TCP byte counters, including retransmissions. It also records
+the publication time on the phone, so a delayed marker write is distinguishable
+from new traffic. The reason is `payload_changed`, `counters_decreased`,
+`unknown_baseline` or `new_session` (initialization, not detected traffic). The
+journal logs each detected change, each discounted build-tool read and each
+successful marker publication. Only the
+watched device's socket counts; USB phones and local connections to the shared
+ADB server do not.
+
+These counters cannot identify a shell command, an app or intentional use, so
+`command` is explicitly `null`. This is a traffic trace, not a command audit.
+Markers replace the previous record rather than growing indefinitely; the
+journal retains earlier detections. Marker modification times still coordinate
+shutdown, and tracing adds no phone polling or extra marker writes. Reading a
+marker with `adb shell cat` is itself ADB activity.
+
+It uses Android Studio's SDK at `~/.local/share/android/sdk/platform-tools/adb`.
+Pair each workstation once through Android's **Wireless debugging → Pair device
+with pairing code**, then run `adb pair IP:PAIRING_PORT`. Keep Wireless debugging
+enabled and the phone on a LAN where mDNS reaches the workstation. If Android
+turns Wireless debugging off, enable it again on the phone. The service cannot
+turn it on remotely after losing ADB access.
+
+After applying Home Manager on Arch, start the service for the current login:
+
+```sh
+systemctl --user start adb-wireless.service
+journalctl --user -u adb-wireless.service -f
+adb devices -l
+```
+
+`adb-status` (`host-tools adb-status`, linked into `~/.local/bin` by Home
+Manager) prints what the watcher last saw of each phone: its
+connection, the earliest time Wireless debugging can turn off, the last use
+this host counted, the newest use recorded on the phone by any workstation and
+the build-tool reads it ignored. It reads the status files the watcher keeps in
+`$XDG_RUNTIME_DIR/adb-watch/<serial>.json` and never contacts the phone;
+`--json` prints them as they are. The shutdown time is a lower bound: it comes
+from the markers this watcher has read, and another workstation's later use
+moves it without this host knowing until its own deadline.
+
+Stop `adb-wireless.service` before intentionally disconnecting a watched phone,
+otherwise it reconnects when ADB reports the disconnect. Watched serials default
+in `modules/home/workstation/adb-wireless.nix`; a host adds phones it is paired with, as the
+laptop does for the FP3.
+
+## Laptop RyzenAdj recovery
+
+`ryzenadj-laptop` maintains the laptop's existing limits on AC power in performance
+mode. Each application selects `ryzenadj --max-performance` first, then writes the
+custom power and temperature limits. This applies on startup, entry into AC
+performance mode, readback drift and recovery retries, including after a profile
+cycle. Limits are only written on AC power, so the last applied values stay in
+place on battery until another platform profile reprograms them.
+
+It samples every five seconds. A sample is suspicious only when the CPU is busy
+(at least 60%, excluding I/O wait) while package power is at most 17 W and mean
+CPU frequency is at most 1.8 GHz; an idle machine fails the busy check, so low
+clocks and low power alone never start recovery. A core at or above 85 °C is
+treated as thermal throttling rather than a stuck cap. Two consecutive suspicious
+samples reapply RyzenAdj, and three reapply attempts five seconds apart are
+followed by one balanced-to-performance cycle when the condition persists and the
+ten-minute cooldown allows it.
+
+Recovery requires a core temperature below 85°C and an APU skin reading below
+50°C. CPU use excludes I/O wait; memory pressure does not veto recovery when the
+CPUs are still busy. These checks are a heuristic for the observed low-power state,
+not proof of a firmware fault. Recovery does not disable thermal protection or
+raise the configured limits.
+
+Profile cycles have a ten-minute cooldown, saved in the service's state directory
+so restarting the service cannot bypass it. Once the recovery commands finish,
+the watcher observes for up to three minutes. Five seconds at or above 20 W counts
+as recovery even if CPU use falls; high clocks alone count only while CPU use is
+at least 60%. An unsuccessful or inconclusive attempt does not disable monitoring
+or future recovery. Another sustained low-power episode can trigger an attempt
+after the cooldown expires. If the charger or selected profile changes during
+recovery, the watcher aborts rather than forcing performance mode.
+If returning from balanced to performance fails, it retries that step every five
+seconds while the charger and profile checks still permit it.
+
+Read recovery decisions with `journalctl --user -u ryzenadj-laptop`. While a busy CPU is stuck at low power
+and clocks, the watcher logs temperatures, recovery state and remaining cooldown
+at most once per minute, even when recovery is blocked. Episode start and sustained
+recovery are logged separately from command completion, including delayed recovery
+after the verification window. These observations do not prove the commands caused
+the recovery.
+
+## Arch maintenance
+
+`arch/maintenance/` holds the root-owned maintenance for both workstations:
+
+```sh
+sudo "$(command -v host-tools)" arch-maintenance
+```
+
+On the Arch Btrfs workstations, `/nix` and `/var/lib/docker` mount from separate
+`@nix` and `@docker` subvolumes, keeping their churn out of Timeshift root snapshots.
+
+The installer preserves machine-specific Nix and Timeshift settings. It schedules
+daily Nix GC with 7-day generation retention, two weekly and one monthly
+Timeshift snapshot plus two pre-upgrade snapshots, a 1 GiB journal cap, old Docker
+builder cache pruning, and a daily Btrfs space check. When `fail2ban` is installed, the
+installer also enables its SSH jail: three failed logins ban an address for a
+minute, then five, ten, twenty minutes for repeat offenders, doubling up to a
+week, and the LAN is trusted. Arch
+uses btrfs-progs' monthly scrub timer and its own space-check unit. Home
+Manager turns on the kernel's dynamic and periodic data reclaim for every
+mounted Btrfs (`/etc/tmpfiles.d/btrfs-reclaim.conf`), which compacts mostly
+empty block groups when unallocated space falls below about ten data chunks,
+so no scheduled balance runs.
+The workstation Home Manager profile caps the kache build cache at 150 GiB.
+Predator uses the equivalent Nix GC, journal and fail2ban settings from
+`modules/nixos/common.nix`.
+
+On Arch, `modules/home/arch/package-cache.nix` configures the native weekly
+`paccache.timer` to keep the newest cached version of each package. Home Manager
+activation requires `pacman-contrib` and passwordless sudo to install its root
+service drop-in and enable the timer on main and laptop. It does not uninstall
+packages or prune Paru's build directories. Run `sudo systemctl start
+paccache.service` to clean the cache immediately; older cached versions will no
+longer be available for offline downgrades.
+
+On Arch, Home Manager also prunes the user's Nix profiles daily with the same
+7-day retention; the root timer cannot prune profiles in the user's XDG state
+directory. Active profiles and their dependencies stay rooted, including main's
+GGUF model. Builds can also trigger GC below 10 GiB free, targeting 20 GiB free.

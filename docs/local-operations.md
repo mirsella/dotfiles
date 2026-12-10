@@ -4,7 +4,7 @@
 
 - Plasma Manager owns the panel, widgets, wallpaper, global shortcuts, and
   KWin/input/KRunner/power/lock-screen settings in
-  [`modules/home/plasma.nix`](../modules/home/plasma.nix). Port GUI changes
+  [`modules/home/workstation/plasma/default.nix`](../modules/home/workstation/plasma/default.nix). Port GUI changes
   there. The host `home.nix` files provide screen size, sensors, and
   hardware-specific keys only. Layout scripts apply at next login when
   changed; `~/.local/share/plasma-manager/run_all.sh` applies them now and
@@ -23,7 +23,7 @@
   `~/.claude/CLAUDE.md`. Claude does not read `~/.agents`; add new skill
   sources to Git and rebuild Home Manager to create their links. Do not
   track duplicate links or template the skill files.
-- The [agent setup guide](../README.md#opencode-codex-claude-code-and-t3-code)
+- The [agent setup guide](agents.md#opencode-codex-claude-code-and-t3-code)
   covers writable agent installs and T3 settings, on the workstations only.
   Bootstrap seeds missing installs; it leaves existing launchers and partial
   installs alone. Arch uses pacman/AUR for other apps except Hex; Home Manager
@@ -45,12 +45,12 @@
   and run `sudo locale-gen` before applying [`locale.conf`](../dotfiles/etc/locale.conf)
   to `/etc/locale.conf` and Chezmoi's `~/.config/environment.d/10-locale.conf`.
   Locale changes take effect after a fresh login.
-- On Arch, [`arch/maintenance/apply.py`](../arch/maintenance/apply.py)
-  installs root-owned Nix GC/cache settings, Timeshift retention, storage
-  timers, the SSH fail2ban jail, and the `/usr/local/bin/pass-cli` file-key
-  wrapper. The Nix daemon ignores cache settings from an untrusted Home
-  Manager config. System Caddy (`/etc/caddy/Caddyfile`, `caddy.service`),
-  udev rules, and pacman hooks remain manual.
+- On Arch, `host-tools arch-maintenance` installs root-owned Nix GC/cache
+  settings, Timeshift retention, storage timers, the SSH fail2ban jail, the I/O
+  scheduler udev rule, memory policy and the `/usr/local/bin/pass-cli` file-key
+  wrapper. The Nix daemon ignores cache settings from an untrusted Home Manager
+  config. System Caddy (`/etc/caddy/Caddyfile`, `caddy.service`) and pacman
+  hooks remain manual.
 - Laptop uses Plasma lid defaults. Predator stays awake; `lid-screen.nix`
   blanks only its display on lid close. Its Freebox is `192.168.1.1`. SMART
   runs daily short and weekly long tests on all six drives. If the Toshiba's
