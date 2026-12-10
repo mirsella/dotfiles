@@ -3,7 +3,20 @@ let
   physical = import ../../hosts/predator/disks.nix;
   mountpoint = "/srv/backup/recovery";
   dataset = config.fileSystems.${mountpoint}.device;
-  messagingUnits = "whatsapp-mcp.service openmessage.service telegram-mcp.service";
+  # Restart only the daemons that were running, so one stopped on purpose
+  # (for example while pairing again) stays stopped after the backup.
+  messagingActive = "/run/messaging-backup.active";
+  messagingStop = pkgs.writeShellScript "messaging-backup-stop" ''
+    for unit in whatsapp-mcp.service openmessage.service telegram-mcp.service; do
+      ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit" && echo "$unit"
+    done > ${messagingActive}
+    xargs --no-run-if-empty ${pkgs.systemd}/bin/systemctl stop < ${messagingActive}
+  '';
+  messagingStart = pkgs.writeShellScript "messaging-backup-start" ''
+    [ -f ${messagingActive} ] || exit 0
+    xargs --no-run-if-empty ${pkgs.systemd}/bin/systemctl start < ${messagingActive}
+    rm ${messagingActive}
+  '';
   jobs = {
     db-backup = {
       description = "Back up Nextcloud and Immich databases and Nextcloud configuration";
@@ -57,8 +70,8 @@ let
       out = "${mountpoint}/messaging";
       directories = [ ];
       serviceConfig = {
-        ExecStartPre = "${pkgs.systemd}/bin/systemctl stop ${messagingUnits}";
-        ExecStopPost = "${pkgs.systemd}/bin/systemctl start ${messagingUnits}";
+        ExecStartPre = messagingStop;
+        ExecStopPost = messagingStart;
       };
       commands = [
         {
