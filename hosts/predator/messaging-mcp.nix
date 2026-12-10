@@ -27,6 +27,7 @@ let
         "serve" "-allow-remote" "-addr" "127.0.0.1:8765"
       ];
       path = [ pkgs.ffmpeg-headless ];
+      health = { tool = "pairing_status"; expect."/state" = "ready"; };
     };
     google-messages = {
       port = 7007;
@@ -43,6 +44,8 @@ let
         OPENMESSAGES_PORT = "7007";
       };
       path = [ pkgs.ffmpeg-headless ];
+      # Google cookies rotate while connected; a long outage needs a new pairing.
+      health = { tool = "get_status"; expect = { "/google/connected" = true; "/google/paired" = true; }; };
     };
     telegram = {
       port = 8766;
@@ -71,15 +74,36 @@ let
         TELEGRAM_FILE_ROOTS = ''["/var/lib/telegram-mcp/files"]'';
       };
       path = [ pkgs.ffmpeg-headless ];
+      health = { tool = "get_me"; expect."/_" = "users.userFull"; };
     };
   };
+  healthConfig = pkgs.writers.writeJSON "messaging-mcp-health.json" (lib.mapAttrsToList (name: service: {
+    inherit name;
+    inherit (service.health) tool expect;
+    url = "http://127.0.0.1:${toString service.port}/mcp";
+    token_file = config.sops.secrets."messaging-mcp-${name}".path;
+  }) services);
   stateDir = name: {
     whatsapp = "whatsapp-mcp";
     google-messages = "openmessage";
     telegram = "telegram-mcp";
   }.${name};
+  hermesTokenVar = name: "MESSAGING_MCP_${lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] name)}_TOKEN";
 in
 {
+  # Hermes runs on this host: it reaches the daemons on loopback instead of
+  # through Caddy, with the bearers from its own environment file.
+  options.predator.messagingMcp.hermesServers = lib.mkOption {
+    readOnly = true;
+    default = lib.mapAttrs (name: service: {
+      url = "http://127.0.0.1:${toString service.port}/mcp";
+      headers.Authorization = "Bearer \${${hermesTokenVar name}}";
+      enabled = true;
+      lazy = true;
+    }) services;
+  };
+
+  config = {
   users.users.${user} = {
     isSystemUser = true;
     group = user;
@@ -92,7 +116,17 @@ in
   sops.templates = lib.genAttrs [ "whatsapp-mcp.env" "telegram-mcp.env" ] (file: {
     content = services.${lib.removeSuffix "-mcp.env" file}.env;
     owner = user;
-  });
+  }) // {
+    # Rendered into ~/.hermes/.env by the Hermes units' preStart (run as the owner).
+    "hermes-messaging-mcp.env" = {
+      content = lib.concatStrings (lib.mapAttrsToList (name: _: ''
+        ${hermesTokenVar name}=${placeholder name}
+      '') services);
+      owner = config.services.hermes-agent.user;
+      restartUnits = [ "hermes-agent.service" ];
+    };
+  };
+  services.hermes-agent.environmentFiles = [ config.sops.templates."hermes-messaging-mcp.env".path ];
 
   systemd.services = lib.mapAttrs' (name: service: lib.nameValuePair (stateDir name) {
     inherit (service) description;
@@ -130,7 +164,23 @@ in
       RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
       SystemCallArchitectures = "native";
     };
-  }) services;
+  }) services // {
+    messaging-mcp-health = {
+      description = "Check the messaging MCP sessions";
+      after = map (name: "${stateDir name}.service") (lib.attrNames services);
+      unitConfig.OnSuccess = [ "healthchecks-ping@messaging-health.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = user;
+        Group = user;
+        ExecStart = "${pkgs.host-tools}/bin/host-tools mcp-health ${healthConfig}";
+      };
+    };
+  };
+  systemd.timers.messaging-mcp-health = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = { OnBootSec = "10min"; OnUnitActiveSec = "15min"; };
+  };
 
   # Rewrite Host to the loopback bind: the daemons reject other authorities.
   services.caddy.virtualHosts."mirsella.mooo.com".extraConfig = lib.mkBefore (lib.concatStrings
@@ -160,4 +210,5 @@ in
       esac
     '')
   ];
+  };
 }

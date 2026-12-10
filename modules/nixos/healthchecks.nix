@@ -14,6 +14,8 @@ let
     "sanoid"
     "restic-backup"
     "restic-check"
+    "messaging-backup"
+    "messaging-health"
   ];
   secretDir = lib.dirOf config.sops.secrets."healthchecks-${builtins.head checks}".path;
   ping = pkgs.writeShellScript "healthchecks-ping" ''

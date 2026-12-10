@@ -3,6 +3,7 @@ let
   physical = import ../../hosts/predator/disks.nix;
   mountpoint = "/srv/backup/recovery";
   dataset = config.fileSystems.${mountpoint}.device;
+  messagingUnits = "whatsapp-mcp.service openmessage.service telegram-mcp.service";
   jobs = {
     db-backup = {
       description = "Back up Nextcloud and Immich databases and Nextcloud configuration";
@@ -45,6 +46,24 @@ let
           args = [
             "--create" "--file=ente-config.tar" "--directory=/run/ente_api" "museum.yaml"
           ];
+        }
+      ];
+    };
+    # Linked-device sessions; restoring them avoids pairing each app again.
+    # Stop the daemons so their SQLite stores are copied at rest.
+    messaging-backup = {
+      description = "Back up WhatsApp, Google Messages and Telegram MCP sessions";
+      startAt = "23:15";
+      out = "${mountpoint}/messaging";
+      directories = [ ];
+      serviceConfig = {
+        ExecStartPre = "${pkgs.systemd}/bin/systemctl stop ${messagingUnits}";
+        ExecStopPost = "${pkgs.systemd}/bin/systemctl start ${messagingUnits}";
+      };
+      commands = [
+        {
+          program = "${pkgs.gnutar}/bin/tar";
+          args = [ "--create" "--file=messaging.tar" "--directory=/var/lib" "whatsapp-mcp" "openmessage" "telegram-mcp" ];
         }
       ];
     };
@@ -94,7 +113,7 @@ in
         output = job.out;
         inherit (job) commands directories;
       }}";
-    };
+    } // job.serviceConfig or { };
   }) jobs // {
     sanoid.after = [ "ente-db-backup.service" ];
     ente-db-backup-alert = {

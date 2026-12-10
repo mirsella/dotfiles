@@ -529,7 +529,7 @@ in {
         auth.adopt_external_logins = false;
         skills.external_dirs = [ "${ownerHome}/.agents/skills" ];
         skills.disabled = [ "personal-accounts" ];
-        mcp_servers = appMcpServers // {
+        mcp_servers = appMcpServers // config.predator.messagingMcp.hermesServers // {
           # T3 OAuth needs HTTPS when connecting from another host.
           t3-laptop = {
             url = "https://prod-7211ed9b8a5dfa5b.t3coderelay.com/mcp";

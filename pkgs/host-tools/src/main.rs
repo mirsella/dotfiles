@@ -98,6 +98,11 @@ enum Commands {
         #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
         command: Vec<std::ffi::OsString>,
     },
+    /// Call a status tool on each MCP server in a JSON list and fail when any
+    /// session is unusable.
+    McpHealth {
+        config: PathBuf,
+    },
     ClaudeBrowserHook {
         browser_mcp: PathBuf,
     },
@@ -326,6 +331,7 @@ fn run() -> Result<()> {
             variable,
             command,
         } => mcp::with_credential(&file, &variable, &command),
+        Commands::McpHealth { config } => mcp::health(&config),
         Commands::ClaudeBrowserHook { browser_mcp } => claude_hook::run(&browser_mcp),
         Commands::CodexPluginHash { root } => codex_plugin::run(&root),
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),

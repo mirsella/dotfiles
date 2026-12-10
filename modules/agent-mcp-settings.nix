@@ -10,7 +10,9 @@ in
   inherit inventory directServers;
   # Hermes merges persistent settings, so write both enabled and disabled states.
   # The merge never deletes keys: remove retired servers from config.yaml by hand.
+  # lazy: register tools from Hermes' schema cache and start the launcher only
+  # on the first call; Tool Search already defers the schemas themselves.
   hermesServers = command: lib.mapAttrs (name: server:
-    server // { enabled = inventory.direct.${name}.enabled or true; }
+    server // { enabled = inventory.direct.${name}.enabled or true; lazy = true; }
   ) (directServers command);
 }

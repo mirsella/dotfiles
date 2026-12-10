@@ -381,6 +381,13 @@ messaging servers to Predator,
 through `mcp-remote`. Predator's Hermes calls the same launcher from the Nix
 store. All clients use the `slack` server name.
 
+Hermes marks every app server `lazy`: it registers tools from its schema cache
+and starts the launcher on the first call, so idle servers cost no process.
+Its Tool Search keeps MCP schemas out of the prompt until a tool is described.
+A server never connected before connects once at startup to fill the cache.
+Hermes only adds missing settings, so a changed server entry in
+`config.yaml` must be deleted by hand before the next activation rewrites it.
+
 On the workstations, OpenCode connects to these apps, Browser (`browser`),
 Computer Use (`computer_use`), and Context7 (`context7-broker`) on demand.
 Call `tools.mcp.open({ server: "linear" })` in Code Mode, end that `execute`
@@ -431,15 +438,25 @@ OpenMessage) and Telegram (`telegram`, KiaroSama/Telegram-mcp) run once, on
 Predator ([`messaging-mcp.nix`](../hosts/predator/messaging-mcp.nix)), as the
 `messaging-mcp` user with state in `/var/lib/{whatsapp-mcp,openmessage,telegram-mcp}`.
 Each binds loopback and checks its own bearer token; Caddy publishes them at
-`https://mirsella.mooo.com/mcp/<name>`, and every client, Hermes included,
-reaches them through `mcp-remote` with that token from `secrets/agent-mcp.json`.
+`https://mirsella.mooo.com/mcp/<name>`, and workstation clients reach them
+through `mcp-remote` with that token from `secrets/agent-mcp.json`. Predator's
+Hermes skips Caddy and connects to the loopback ports with the tokens from its
+`.env`.
 Pair or log in on Predator with `messaging-mcp <app> <command>`:
 `whatsapp login -phone +NUMBER`, `google-messages pair --google` (paste the
 messages.google.com `Cookie` header, then confirm the emoji on the phone), and
 `telegram login --account default`. Telegram also needs `telegram-api-id` and
 `telegram-api-hash` from my.telegram.org in the same SOPS file. Telegram asks
-the owner before a first message to a new recipient or a bulk send; approve
-with `messaging-mcp telegram approve FINGERPRINT`.
+Telegram owner approvals are off: the service's preStart writes an indefinite
+bypass for the logged-in account. Hard refusals still apply.
+
+`messaging-mcp-health` calls each server's status tool every 15 minutes and
+pings the `messaging-health` healthchecks.io check only when all three
+sessions work. A missed ping usually means Google Messages lost its session:
+OpenMessage rotates its Google cookies only while connected, so pair again.
+`messaging-backup` stops the daemons at 23:15, archives their state to
+`/srv/backup/recovery/messaging` and starts them again. Restore that archive
+into `/var/lib` instead of pairing each app again.
 
 To renew a shared credential, replace its entry in `secrets/agent-mcp.json` with SOPS,
 activate the host configuration and reconnect the affected MCP. The Fly org
