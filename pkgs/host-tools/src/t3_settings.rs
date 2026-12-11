@@ -1455,6 +1455,23 @@ fn ensure_native_password(home: &Path, base_dir: &Path) -> Result<bool> {
 
 const SECTIONS: [&str; 4] = ["client", "desktop", "keybindings", "server"];
 
+/// T3 stores read-aloud settings as one object, but portable captures skip
+/// `environmentId` because it names a local environment. The object still
+/// requires the key, so fill the schema default after merging instead of
+/// writing a file the desktop app cannot decode.
+fn merge_client_settings(
+    policy: &Policy,
+    client: &mut Value,
+    saved: &Value,
+    remove_absent: bool,
+) -> bool {
+    let left_absent = policy.merge_section_with("client", client, saved, remove_absent);
+    if let Some(read_aloud) = client.get_mut("readAloud").and_then(Value::as_object_mut) {
+        read_aloud.entry("environmentId").or_insert(Value::Null);
+    }
+    left_absent
+}
+
 fn apply(
     policy: &Policy,
     mut bundle: Bundle,
@@ -1480,7 +1497,7 @@ fn apply(
         &keybindings.value,
     )?;
     let mut left_absent =
-        policy.merge_section_with("client", &mut client.value, &bundle.client, remove_absent);
+        merge_client_settings(policy, &mut client.value, &bundle.client, remove_absent);
     left_absent |= policy.merge_section_with(
         "desktop",
         &mut desktop.value,
@@ -3031,6 +3048,25 @@ mod tests {
             "the T3 bundle must not carry a second copy of the dictionary"
         );
         Ok(())
+    }
+
+    #[test]
+    fn client_merge_restores_required_read_aloud_environment() {
+        let policy = Policy::new();
+        let saved = json!({"readAloud": {"provider": "off", "model": ""}});
+        let mut local = json!({"readAloud": {"provider": "system", "environmentId": "env_local"}});
+        merge_client_settings(&policy, &mut local, &saved, true);
+        assert_eq!(local["readAloud"]["provider"], "off");
+        assert_eq!(local["readAloud"]["model"], "");
+        assert_eq!(local["readAloud"]["environmentId"], "env_local");
+
+        let mut fresh = json!({});
+        merge_client_settings(&policy, &mut fresh, &saved, true);
+        assert_eq!(fresh["readAloud"]["environmentId"], Value::Null);
+
+        let mut absent = json!({"language": "en"});
+        merge_client_settings(&policy, &mut absent, &json!({}), true);
+        assert!(absent.get("readAloud").is_none());
     }
 
     #[test]
