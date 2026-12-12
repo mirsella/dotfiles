@@ -330,7 +330,8 @@ assert lib.assertMsg (
     ping = server.sops.secrets.healthchecks-nixos-upgrade;
   in
   upgrade.enable
-  && upgrade.dates == "04:00"
+  && upgrade.dates == "01:00"
+  && unit.unitConfig.OnFailure == [ "failure-alert@%n.service" ]
   && upgrade.operation == "switch"
   && !upgrade.upgrade
   && !upgrade.allowReboot

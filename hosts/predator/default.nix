@@ -153,7 +153,8 @@
     flake = "path:${inputs.self.outPath}#${config.networking.hostName}";
     operation = "switch";
     upgrade = false;
-    dates = "04:00";
+    # The build may start from 01:00; activation waits for 04:00 to 07:00.
+    dates = "01:00";
     randomizedDelaySec = "0";
     persistent = false;
     allowReboot = false;
@@ -163,7 +164,11 @@
     script = lib.mkForce ''
       exec ${lib.getExe pkgs.host-tools} predator-upgrade ${lib.escapeShellArg config.system.autoUpgrade.flake} mirsella
     '';
-    unitConfig.ConditionPathExists = config.sops.secrets.healthchecks-nixos-upgrade.path;
+    unitConfig = {
+      ConditionPathExists = config.sops.secrets.healthchecks-nixos-upgrade.path;
+      # A skipped ExecCondition is not a failure, so only real failures email.
+      OnFailure = [ "failure-alert@%n.service" ];
+    };
     serviceConfig = {
       ExecCondition = "${lib.getExe pkgs.host-tools} predator-upgrade-ready mirsella";
       # A skipped ExecCondition must not ping Healthchecks as a success.

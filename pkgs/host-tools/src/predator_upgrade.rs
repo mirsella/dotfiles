@@ -1,5 +1,5 @@
 use crate::{predator_boot, util};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{Local, Timelike};
 use serde::Deserialize;
 use std::{thread, time::Duration};
@@ -18,6 +18,37 @@ const MAINTENANCE: &[&str] = &[
     "fstrim.service",
     "nix-gc.service",
 ];
+
+/// Flake inputs the nightly upgrade keeps at their locked revisions.
+const HELD_INPUTS: &[&str] = &[
+    // Predator can't build these packages; a workstation deploy refreshes them.
+    "nixpkgs-workstation-built",
+    // Private and workstation-only; root on Predator has no GitHub key.
+    "sleev-offline",
+    // Overridden with the latest Hermes release.
+    "hermes-agent",
+    "hermes-release-stamp",
+];
+
+/// The flake's direct inputs minus `HELD_INPUTS`, from `nix flake metadata --json`.
+fn refreshed_inputs(metadata: &str) -> Result<Vec<String>> {
+    let locks = &serde_json::from_str::<serde_json::Value>(metadata)?["locks"];
+    let root = locks["root"].as_str().context("flake lock names no root")?;
+    let inputs = locks["nodes"][root]["inputs"]
+        .as_object()
+        .context("flake lock root has no inputs")?;
+    for held in HELD_INPUTS {
+        ensure!(
+            inputs.contains_key(*held),
+            "held input {held} is no longer a flake input"
+        );
+    }
+    Ok(inputs
+        .keys()
+        .filter(|name| !HELD_INPUTS.contains(&name.as_str()))
+        .cloned()
+        .collect())
+}
 
 fn capture(program: &str, args: &[&str]) -> Result<String> {
     util::output("timeout", &[&["30s", program], args].concat())
@@ -106,28 +137,59 @@ fn check_idle(user: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn wait_until_idle(user: &str) -> Result<()> {
-    for attempt in 0..24 {
+/// Local wall-clock hours in which a phase may start.
+#[derive(Clone, Copy)]
+pub struct Window {
+    phase: &'static str,
+    start: u32,
+    end: u32,
+}
+
+/// The build takes over two hours on Predator, so it starts early enough to
+/// finish before activation opens.
+pub const BUILD: Window = Window {
+    phase: "build",
+    start: 1,
+    end: 4,
+};
+const ACTIVATION: Window = Window {
+    phase: "activation",
+    start: 4,
+    end: 7,
+};
+
+impl Window {
+    /// Whether the window has opened; an error once it has closed.
+    fn open(self, hour: u32) -> Result<bool> {
         ensure!(
-            (4..6).contains(&Local::now().hour()),
-            "outside the 04:00 to 06:00 upgrade window"
+            hour < self.end,
+            "no verified idle slot for the {} before {:02}:00",
+            self.phase,
+            self.end
         );
-        let bytes = available_bytes(&capture("df", &["-B1", "--output=avail", "/"])?)?;
-        ensure!(
-            bytes >= MIN_FREE,
-            "root has {:.1} GiB free; the daily upgrade requires at least 30 GiB",
-            bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-        );
-        match check_idle(user) {
-            Ok(()) if (4..6).contains(&Local::now().hour()) => return Ok(()),
-            Ok(()) => break,
-            Err(error) => eprintln!("Predator upgrade deferred: {error:#}"),
-        }
-        if attempt < 23 {
-            thread::sleep(RECHECK);
-        }
+        Ok(hour >= self.start)
     }
-    bail!("no verified idle slot before 06:00")
+}
+
+pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
+    loop {
+        if window.open(Local::now().hour())? {
+            let bytes = available_bytes(&capture("df", &["-B1", "--output=avail", "/"])?)?;
+            ensure!(
+                bytes >= MIN_FREE,
+                "root has {:.1} GiB free; the daily upgrade requires at least 30 GiB",
+                bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            match check_idle(user) {
+                Ok(()) => {
+                    window.open(Local::now().hour())?;
+                    return Ok(());
+                }
+                Err(error) => eprintln!("Predator {} deferred: {error:#}", window.phase),
+            }
+        }
+        thread::sleep(RECHECK);
+    }
 }
 
 #[derive(Deserialize)]
@@ -172,7 +234,14 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         .rsplit_once('#')
         .context("expected a deployed flake reference with a hostname")?;
     let release = latest_hermes_release()?;
-    eprintln!("Building Predator with Hermes {release} and refreshed nixpkgs");
+    let inputs = refreshed_inputs(&util::output(
+        "nix",
+        &["flake", "metadata", "--json", source],
+    )?)?;
+    eprintln!(
+        "Building Predator with Hermes {release} and refreshed {}",
+        inputs.join(", ")
+    );
     let scratch = tempfile::tempdir_in("/run")?;
     let result = scratch.path().join("system");
     let target = format!("{source}#nixosConfigurations.{host}.config.system.build.toplevel");
@@ -185,33 +254,30 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         format!("{{ outputs = {{ self }}: {{ releaseTag = \"{release}\"; }}; }}\n"),
     )?;
     let stamp_input = format!("path:{}", util::path(&stamp)?);
-    util::run(
-        "nix",
-        &[
-            "build",
-            "--refresh",
-            "--update-input",
-            "nixpkgs",
-            "--no-write-lock-file",
-            "--override-input",
-            "hermes-agent",
-            &hermes_input,
-            "--override-input",
-            "hermes-release-stamp",
-            &stamp_input,
-            "--out-link",
-            util::path(&result)?,
-            &target,
-        ],
-    )?;
+    let mut args = vec!["build", "--refresh", "--no-write-lock-file"];
+    for input in &inputs {
+        args.extend(["--update-input", input]);
+    }
+    args.extend([
+        "--override-input",
+        "hermes-agent",
+        &hermes_input,
+        "--override-input",
+        "hermes-release-stamp",
+        &stamp_input,
+        "--out-link",
+        util::path(&result)?,
+        &target,
+    ]);
+    util::run("nix", &args)?;
     let system = result.canonicalize()?;
     let candidate = util::read(system.join("etc/hermes-release-revision"))?;
     let current = util::read("/etc/hermes-release-revision")?;
-    wait_until_idle(user).context("defer activation after the build")?;
+    wait_until_idle(user, ACTIVATION).context("defer activation after the build")?;
     if candidate != current {
         eprintln!("Hermes revision changed; backing up and verifying its state before activation");
         util::run("systemctl", &["start", "hermes-backup.service"])?;
-        wait_until_idle(user).context("defer activation after the Hermes backup")?;
+        wait_until_idle(user, ACTIVATION).context("defer activation after the Hermes backup")?;
     }
     match predator_boot::switch(&system)? {
         predator_boot::SwitchOutcome::Activated => Ok(()),
@@ -232,6 +298,30 @@ mod tests {
         assert!(has_login(r#"[{"class":"manager"},{"class":"user"}]"#)?);
         assert!(has_login(r#"[{"class":"future-class"}]"#)?);
         assert!(has_login(r#"[{}]"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refreshes_every_direct_input_except_held_ones() -> Result<()> {
+        let metadata = r#"{"locks":{"root":"root","nodes":{"root":{"inputs":{
+            "nixpkgs":"nixpkgs","home-manager":"home-manager_2",
+            "nixpkgs-workstation-built":"nixpkgs_3","sleev-offline":"sleev-offline",
+            "hermes-agent":"hermes-agent","hermes-release-stamp":["hermes-agent"]}},
+            "nixpkgs":{}}}}"#;
+        assert_eq!(refreshed_inputs(metadata)?, ["home-manager", "nixpkgs"]);
+        let renamed = metadata.replace("\"sleev-offline\":", "\"offline\":");
+        assert!(refreshed_inputs(&renamed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn build_opens_at_one_and_activation_closes_at_seven() -> Result<()> {
+        assert!(!BUILD.open(0)?);
+        assert!(BUILD.open(1)? && BUILD.open(3)?);
+        assert!(BUILD.open(4).is_err() && BUILD.open(23).is_err());
+        assert!(!ACTIVATION.open(3)?);
+        assert!(ACTIVATION.open(4)? && ACTIVATION.open(6)?);
+        assert!(ACTIVATION.open(7).is_err());
         Ok(())
     }
 

@@ -8,8 +8,8 @@
     };
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Builds Predator packages too large for its capped nix-daemon. Predator's
-    # daily upgrade refreshes only `nixpkgs`, so these keep the store paths
-    # that a workstation deploy copied there.
+    # daily upgrade holds this input, so these keep the store paths that a
+    # workstation deploy copied there.
     nixpkgs-workstation-built.url = "github:NixOS/nixpkgs/nixos-unstable";
     bootvine = {
       url = "git+https://codeberg.org/wvhulle/bootvine?ref=refs/tags/v0.1.3";

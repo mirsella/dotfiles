@@ -27,20 +27,31 @@ ssh predator "sudo predator-boot switch $toplevel"
 
 Packages listed in `workstationBuilt` in `flake.nix` (Telegram MCP, whose
 generated TL crate needs more than 3.4 GB in rustc) come from the separate
-`nixpkgs-workstation-built` input. The daily upgrade refreshes only `nixpkgs`,
+`nixpkgs-workstation-built` input. The daily upgrade keeps that input locked,
 so it reuses their copied store paths instead of rebuilding them.
 
-Predator's daily upgrade refreshes `nixpkgs` and selects the latest stable
-Hermes release from GitHub against the deployed configuration's read-only
-source in the Nix store. Before activating a different Hermes revision, it
+Predator's daily upgrade refreshes every direct flake input except those in
+`HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`, so nixpkgs, Home
+Manager, the CachyOS kernel and the overlays all move to their latest
+revisions. It also selects the latest stable Hermes release from GitHub. It
+builds against the deployed configuration's read-only source in the Nix
+store. Inputs pinned to a revision or tag in `flake.nix` stay put, and so do
+package sources under `pkgs/`; `nix-update` advances those on a workstation.
+The held inputs are `nixpkgs-workstation-built`, `sleev-offline` (private and
+workstation-only; Predator's root has no GitHub key) and the Hermes inputs,
+which the upgrade overrides. Before activating a different Hermes revision, it
 requires the existing Hermes backup service to publish a verified backup.
 The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
 container images such as Immich.
-The timer starts checking at 04:00 local time. It waits until there are no
+The timer starts checking at 01:00 local time. It waits until there are no
 logins, active SSH or web connections, active Hermes work, heavy load, or running
-backups or storage maintenance. It skips the day if there is no idle slot
-before 06:00, or if root has less than 30 GiB free. The idle check runs
-before the build, after the build, and again after any pre-switch Hermes backup.
+backups or storage maintenance. The build takes over two hours on Predator, so
+it must start in an idle slot before 04:00. Activation waits for an idle slot
+from 04:00 to 07:00. Each check also needs 30 GiB free on root. Without an
+idle slot or free space before the build, the run skips the day; after the
+build, it fails. The idle check runs before the build, after the build, and
+again after any pre-switch Hermes backup. A failed run, but not a skipped one,
+emails its recent log through `failure-alert@`.
 A successful switch restarts affected services without rebooting. A new
 kernel or initrd takes effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful

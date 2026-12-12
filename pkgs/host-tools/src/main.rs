@@ -152,7 +152,7 @@ enum Commands {
         #[command(subcommand)]
         action: predator_boot::Operation,
     },
-    /// Wait for Predator's unattended upgrade window and an idle host.
+    /// Wait for Predator's unattended build window and an idle host.
     PredatorUpgradeReady {
         user: String,
     },
@@ -348,7 +348,9 @@ fn run() -> Result<()> {
         } => arch_eac_repo::run(&config, &keyring, &repository),
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
-        Commands::PredatorUpgradeReady { user } => predator_upgrade::wait_until_idle(&user),
+        Commands::PredatorUpgradeReady { user } => {
+            predator_upgrade::wait_until_idle(&user, predator_upgrade::BUILD)
+        }
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::BrowserControl { config } => browser::run(&config),
         Commands::BrowserSecret(options) => browser_secret::run(options),
