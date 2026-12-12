@@ -7,7 +7,7 @@ buildNpmPackage {
     hash = "sha256-gWCyL8a+pNQrOcOdsZ6xeTM5Hw7vjSyMtQ2dHG6HMx8=";
   };
   nodejs = nodejs_22;
-  npmDepsHash = "sha256-ssz0R2hrx4JvidVupQLsBSEiZ7EFGhaNFSDYW2R2aNE=";
+  npmDepsHash = "sha256-J7vPIZDD5UTOwIalriZqDjYlZP/lO9tVPMwWSxtJxG0=";
   npmFlags = [ "--omit=dev" "--legacy-peer-deps" "--ignore-scripts" ];
   npmInstallFlags = [ "--omit=dev" ];
   npmRebuildFlags = [ "--ignore-scripts" ];

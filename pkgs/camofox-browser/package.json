@@ -13,7 +13,7 @@
     "swagger-jsdoc": "^6.2.8"
   },
   "overrides": {
-    "swagger-jsdoc": { "glob": "13.0.6" },
+    "glob": "14.0.9",
     "body-parser": "2.4.0",
     "qs": "6.17.0",
     "fast-uri": "3.1.9",
