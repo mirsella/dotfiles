@@ -46,7 +46,6 @@ async function processInfo(pid: number) {
 // parent is T3's process launcher, itself run by a live `t3 serve`, resumes sessions. The launcher outlives a
 // crashed T3 server, and the next T3 server stops the orphaned OpenCode without attaching to it.
 async function t3Server() {
-  if (process.env.T3CODE_HOME === undefined) return undefined;
   const launcher = await processInfo(process.ppid);
   if (!launcher?.args.includes("__process-launcher")) return undefined;
   const t3 = await processInfo(launcher.parent);

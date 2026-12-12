@@ -42,7 +42,8 @@ afterAll(() => {
 beforeEach(async () => {
   state = await mkdtemp(join(tmpdir(), "limit-retry-"));
   process.env.XDG_RUNTIME_DIR = state;
-  process.env.T3CODE_HOME = state;
+  // T3 does not always pass its home to OpenCode; the process tree alone identifies its servers.
+  delete process.env.T3CODE_HOME;
   setParent(launcher);
   jest.useFakeTimers({ now });
 });
@@ -232,11 +233,9 @@ test("a resume is dropped once the T3 server that saw the failure is gone", asyn
 });
 
 test("an OpenCode server T3 does not run never resumes", async () => {
-  // Not started by T3, started directly by a process, or left by a crashed T3 server.
-  for (const unmanaged of [() => delete process.env.T3CODE_HOME, () => setParent(process.pid), () => setParent(orphan.pid!)]) {
-    process.env.T3CODE_HOME = state;
-    setParent(launcher);
-    unmanaged();
+  // Started directly by another process, or left by a crashed T3 server.
+  for (const parent of [process.pid, orphan.pid!]) {
+    setParent(parent);
     await save(saved());
     const { prompts, fail, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
     await fail(message);
