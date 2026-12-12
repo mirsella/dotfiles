@@ -207,9 +207,9 @@ Chezmoi restores the active login keys for that hostname.
 The retired `id_ed25519_age` keys exist only in those Pass notes. They still
 decrypt the archived Mighty Minions iOS VM backups on Nextcloud; restore one to
 a private 0600 file only for that and delete it afterwards.
-`~/.ssh/id_ed25519_voxride` (desktops, Pass only) is the classic Voxride SOPS
-key; it can be deleted once every Voxride repository lists the desktop
-post-quantum identity instead.
+The retired `id_ed25519_voxride` keys are also only in Pass. The Voxride
+repositories now list the desktop post-quantum identity instead; restore one
+only to decrypt a commit from before that switch.
 
 ### Age identities
 
