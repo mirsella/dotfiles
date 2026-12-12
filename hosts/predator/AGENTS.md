@@ -24,7 +24,8 @@
 
 - `disko.nix` formats all five data disks. Reinstall by mounting the existing
   storage without disko; preserve LUKS headers, ZFS pools, `/var/lib/sbctl`,
-  `/var/lib/predator-boot`, and `/etc/ssh/ssh_host_ed25519_key`.
+  `/var/lib/predator-boot`, `/etc/ssh/ssh_host_ed25519_key`, and the SOPS
+  identity `/var/lib/sops-nix/key.txt`.
 - Keep the initrd OS separator and Lanzaboote signature companion hook.
   Signed SHA-256 PCR 11 policies unlock root at `enter-initrd` and data at
   `enter-initrd:leave-initrd`, before host sysinit closes that window. Only

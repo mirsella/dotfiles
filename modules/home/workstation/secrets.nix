@@ -4,7 +4,9 @@ let
 in
 {
   sops = {
-    age.sshKeyPaths = [ "${home}/.ssh/id_ed25519_age" ];
+    # Post-quantum identity shared by the desktops; see docs/local-operations.md#age-identities.
+    age.keyFile = "${home}/.config/sops/age/keys.txt";
+    age.sshKeyPaths = [ ];
     defaultSopsFile = ../../../secrets/services.yaml;
     secrets =
       builtins.mapAttrs (_: path: { path = "${home}/.config/${path}"; }) (

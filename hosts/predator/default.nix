@@ -22,7 +22,10 @@
 
   nixpkgs.overlays = [ inputs.nix-cachyos-kernel.overlays.pinned ];
 
-  sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+  # Root-only post-quantum identity; see docs/local-operations.md#age-identities.
+  sops.age.keyFile = "/var/lib/sops-nix/key.txt";
+  sops.age.sshKeyPaths = [ ];
+  sops.gnupg.sshKeyPaths = [ ];
   sops.useSystemdActivation = true;
   sops.secrets = builtins.mapAttrs (_: path: {
     sopsFile = ../../secrets/services.yaml;

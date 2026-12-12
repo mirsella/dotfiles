@@ -201,14 +201,34 @@ Run `sudo sshd -t` before `sudo systemctl reload sshd`, then test a new login
 before closing the current session.
 
 The Chezmoi `ssh/<hostname>` template directory and the `SSH backup: <hostname>`
-notes in Proton Pass contain age-encrypted copies. The desktops share the
-recovery identity at `~/.config/chezmoi/ssh-backup-age.txt`; Predator has a
-separate identity that decrypts only Predator's backups. Keep an offline copy
-of the desktop identity for recovery if both workstations are lost. Restore
-`~/.ssh/id_ed25519_age` from the host's archive before initializing Chezmoi
-and SOPS; it is the old Ed25519 key kept for decryption. Keep both identity
-files at mode `0600`. Chezmoi restores the active login keys for that
-hostname.
+notes in Proton Pass contain copies encrypted to the desktop identity and,
+for Predator, also to Predator's user identity (see [Age identities](#age-identities)).
+Chezmoi restores the active login keys for that hostname.
+`~/.ssh/id_ed25519_age` no longer decrypts these dotfiles; it stays on the
+desktops as a SOPS recipient in the Mighty Minions repositories.
+
+### Age identities
+
+Every secret in this repository is encrypted only to post-quantum age
+identities (`age1pq1…`, ML-KEM-768 + X25519). SSH keys cannot replace them:
+ML-DSA only signs. Each identity is a plaintext note in the Proton Pass
+`Personal` vault; restore it there first, at mode `0600`.
+
+| Identity (Proton Pass note) | Location | Decrypts |
+| --- | --- | --- |
+| `age identity: desktop (main, laptop)` | `~/.config/sops/age/keys.txt` on main and laptop | `secrets/*`, Chezmoi `.age` files, every SSH backup |
+| `age identity: predator user` | `~/.config/sops/age/keys.txt` on Predator | Chezmoi `.age` files, Predator's SSH backups |
+| `age identity: predator sops-nix` | `/var/lib/sops-nix/key.txt` on Predator (root) | `secrets/*` |
+
+`~/.config/sops/age/keys.txt` is the SOPS default, so `sops` finds it in any
+project. `.sops.yaml` and the `[age]` section of
+[`chezmoi.toml.tmpl`](../dotfiles/private_dot_config/chezmoi/chezmoi.toml.tmpl)
+list the recipients. After changing a recipient, run `sops updatekeys -y` and
+then `sops rotate -i` on each file in `secrets/` (rotation replaces the data
+key that old recipients could unwrap), and re-encrypt every Chezmoi `.age` file.
+The note `Predator: ssh_host_ed25519_key (old sops key)` keeps the key that
+SOPS used before the migration on 2026-12-12; the old desktop keys are in the
+`SSH backup` notes.
 
 ### Phone (Termux)
 

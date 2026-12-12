@@ -100,7 +100,7 @@ let
         {
           program = "${pkgs.gnutar}/bin/tar";
           args = [ "--create" "--dereference" "--file=system-secrets.tar" "--directory=/" ]
-            ++ map (lib.removePrefix "/") ([ "/var/lib/sbctl" "/var/lib/predator-boot" ] ++ config.sops.age.sshKeyPaths);
+            ++ map (lib.removePrefix "/") ([ "/var/lib/sbctl" "/var/lib/predator-boot" "/etc/ssh/ssh_host_ed25519_key" config.sops.age.keyFile ]);
         }
       ];
     };

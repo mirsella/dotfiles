@@ -35,6 +35,6 @@ After installing Arch, the pacman packages and Nix, clone this repository to
 apply to the workstations.
 
 Preserve the host's encrypted SSH backup and GPG signing key when reinstalling.
-Workstation SOPS secrets use `~/.ssh/id_ed25519_age`; Predator uses
-`/etc/ssh/ssh_host_ed25519_key` for SOPS and recovery. See
-[SSH keys and recovery](local-operations.md#ssh-keys-and-recovery).
+Restore the host's age identity from Proton Pass before Home Manager or
+Chezmoi decrypts anything; see [Age identities](local-operations.md#age-identities)
+and [SSH keys and recovery](local-operations.md#ssh-keys-and-recovery).

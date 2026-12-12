@@ -29,7 +29,8 @@
 .ssh/id_ed25519_rpi
 .ssh/id_mldsa44_ed25519
 {{- end }}
-.config/chezmoi/ssh-backup-age.txt
+.config/sops/age/
+.config/sops/age/**
 .config/npm/npmrc
 
 # OpenCode generates device-local service credentials and connection state.
