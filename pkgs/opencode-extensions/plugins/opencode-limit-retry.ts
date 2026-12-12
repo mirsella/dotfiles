@@ -13,14 +13,17 @@ const resettableLimits = new Set([
   "provider.model-budget-limit",
 ]);
 
-// The claude-agent driver fails the turn with Claude Code's own usage-limit text. T3 shows the failed
-// turn as usage-limited but cannot read the locale-formatted reset, so this plugin resumes it instead.
+// The claude-agent driver fails a spent Claude plan as provider.quota, with the reset in retryAfterMs when Claude
+// Code reported one, and Claude Code's own limit text. T3 shows the failed turn as usage-limited but cannot read
+// the reset, so this plugin resumes it instead. An empty balance is quota too, answered with 402; it never resets.
 const claudeUsageLimit = /You've hit your [^\n]*limit|Claude Code subscription limit reached/;
 const resumeText = "Continue where you left off.";
 const resumeGraceMs = 60_000;
 // Give T3 time to attach to the session after OpenCode starts before an overdue resume runs.
 const minimumDelayMs = 30_000;
-const maxTimerMs = 2 ** 31 - 1;
+// Timers run on a clock that stops while the machine sleeps, so a long wait is checked against the wall
+// clock at least this often.
+const checkMs = 60_000;
 const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
 // Pending resumes live in one file per OpenCode server, named by its process identity. `t3` identifies
@@ -109,9 +112,10 @@ function exactResetAt(message: string) {
   return new Date(at).toLocaleString(undefined, { timeZoneName: "short" }) === text ? at : undefined;
 }
 
-// Claude Code writes "resets Dec 14, 9pm (Europe/Paris)" and usually adds the exact time as well.
-function claudeResetAt(message: string, now: number) {
-  const at = humanResetAt(message, now) ?? exactResetAt(message);
+// The driver's retryAfterMs is exact. Without it, Claude Code's text writes "resets Dec 14, 9pm (Europe/Paris)"
+// and usually adds the exact time as well.
+function claudeResetAt(message: string, failedAt: number, retryAfterMs: number | undefined, now: number) {
+  const at = validDelay(retryAfterMs) ? failedAt + retryAfterMs! : (humanResetAt(message, now) ?? exactResetAt(message));
   return at !== undefined && at > now && at <= now + maxResetDelayMs ? at : undefined;
 }
 
@@ -199,24 +203,26 @@ export default Plugin.define({
 
     const arm: Arm = (sessionID, entry) => {
       clearTimeout(timers.get(sessionID));
-      const wait = Math.max(entry.resetAt + resumeGraceMs - Date.now(), minimumDelayMs);
-      timers.set(sessionID, setTimeout(() => {
-        if (wait > maxTimerMs) return arm(sessionID, entry);
+      const due = Math.max(entry.resetAt + resumeGraceMs, Date.now() + minimumDelayMs);
+      const wait = () => {
+        const left = due - Date.now();
+        if (left > 0) return void timers.set(sessionID, setTimeout(wait, Math.min(left, checkMs)));
         resume(sessionID, entry).catch((error) => console.error(`[limit-retry] Could not resume ${sessionID}`, error));
-      }, Math.min(wait, maxTimerMs)));
+      };
+      wait();
     };
 
-    const track = async (sessionID: string, message: string, failedAt: number) => {
+    const track = async (sessionID: string, error: { message: string; retryAfterMs?: number }, failedAt: number) => {
       const claim = `${sessionID}:${failedAt}`;
       if (shared.claims.has(claim)) return;
       shared.claims.set(claim, token);
       const session = await ctx.session.get({ sessionID });
       // A subagent's failure belongs to its parent turn, which T3 resumes as a whole.
       if (session.parentID !== undefined) return;
-      if (session.model !== undefined && session.model.providerID !== "claude-agent") return;
-      const resetAt = claudeResetAt(message, Date.now());
+      if (session.model?.providerID !== "claude-agent") return;
+      const resetAt = claudeResetAt(error.message, failedAt, error.retryAfterMs, Date.now());
       if (resetAt === undefined) {
-        console.warn(`[limit-retry] No usable reset time in Claude's usage-limit message for ${sessionID}; not resuming it: ${message}`);
+        console.warn(`[limit-retry] No usable reset time in Claude's usage-limit failure for ${sessionID}; not resuming it: ${error.message}`);
         return;
       }
       const entry = { resetAt, failedAt, t3 };
@@ -270,8 +276,9 @@ export default Plugin.define({
           continue;
         }
         if (event.type !== "session.execution.failed" || event.created < loadedAt - minimumDelayMs) continue;
-        if (!claudeUsageLimit.test(event.data.error.message)) continue;
-        await track(event.data.sessionID, event.data.error.message, event.created).catch((error) =>
+        const { error } = event.data;
+        if (!(error.type === "provider.quota" && error.status !== 402) && !claudeUsageLimit.test(error.message)) continue;
+        await track(event.data.sessionID, error, event.created).catch((error) =>
           console.error(`[limit-retry] Could not schedule a resume for ${event.data.sessionID}`, error),
         );
       }

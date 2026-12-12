@@ -97,8 +97,8 @@ async function fixture(session: Record<string, any> = {}) {
     wake();
     await settle();
   };
-  const fail = (message: string, created = Date.now()) =>
-    emit({ type: "session.execution.failed", created, data: { sessionID: "ses_1", error: { type: "unknown", message } } });
+  const fail = (message: string, created = Date.now(), error: Record<string, unknown> = {}) =>
+    emit({ type: "session.execution.failed", created, data: { sessionID: "ses_1", error: { type: "unknown", message, ...error } } });
   const enqueue = (type: "user" | "synthetic", created = Date.now()) =>
     emit({ type: "session.inbox.enqueued", created, data: { sessionID: "ses_1", inboxID: "msg_1", item: { type, payload: { text: "hi" } } } });
   return { info, prompts, fail, enqueue, dispose };
@@ -153,6 +153,32 @@ test("the reset comes from Claude's zoned text, then its locale-formatted one, a
   }
 });
 
+test("a typed quota failure resumes at its retryAfterMs, whatever its text says", async () => {
+  for (const [text, retryAfterMs, resetAt] of [
+    ["Claude changed its wording", 2 * 3_600_000, now + 2 * 3_600_000],
+    // The driver's exact reset wins over the minute-rounded text.
+    [message, 80 * 60_000 + 30_000, now + 80 * 60_000 + 30_000],
+    // Without it, the text still gives the reset.
+    [message, undefined, Date.parse("2026-12-10T14:20:00.000Z")],
+  ] as const) {
+    await rm(stateFile(), { force: true });
+    const { fail, dispose } = await fixture();
+    await fail(text, now, { type: "provider.quota", status: 429, ...(retryAfterMs && { retryAfterMs }) });
+    expect((await pending()).ses_1.resetAt).toBe(resetAt);
+    dispose();
+  }
+});
+
+test("a resume due while the machine slept runs soon after it wakes", async () => {
+  const { prompts, fail, dispose } = await fixture();
+  await fail(message);
+  // Timers stop while suspended: the wall clock jumps past the reset while they barely move.
+  setSystemTime(new Date(now + 3 * 3_600_000));
+  await advance(60_000);
+  expect(prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
+  dispose();
+});
+
 test("a prompt sent after the failure cancels the resume", async () => {
   const { prompts, fail, enqueue, dispose } = await fixture();
   await fail(message);
@@ -177,13 +203,16 @@ test("an empty turn OpenCode runs right after the failure does not cancel the re
 });
 
 test("other failures, subagents and other providers are ignored", async () => {
-  for (const [session, text] of [
-    [{}, "Provider returned 500"],
-    [{ parentID: "ses_0" }, message],
-    [{ model: { providerID: "anthropic", id: "opus" } }, message],
+  for (const [session, text, error] of [
+    [{}, "Provider returned 500", {}],
+    // An empty balance is quota too, but it never resets.
+    [{}, "Insufficient balance", { type: "provider.quota", status: 402, retryAfterMs: 60_000 }],
+    [{ parentID: "ses_0" }, message, {}],
+    [{ model: { providerID: "anthropic", id: "opus" } }, message, {}],
+    [{ model: undefined }, message, {}],
   ] as const) {
     const { fail, dispose } = await fixture(session);
-    await fail(text);
+    await fail(text, Date.now(), error);
     await expect(pending()).rejects.toThrow();
     dispose();
   }
