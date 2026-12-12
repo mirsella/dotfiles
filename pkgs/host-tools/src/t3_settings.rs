@@ -2821,6 +2821,8 @@ mod tests {
                 json!({
                     "fallbackModelSelection": {"instanceId": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
                     "simlockDeviceHostsEnabled": true,
+                    "backgroundCompactionEnabled": true,
+                    "threadGroupsEnabled": true,
                     "snoozePresets": [
                         {"kind": "after", "minutes": 60},
                         {"kind": "at", "day": "today", "time": "18:00"}
