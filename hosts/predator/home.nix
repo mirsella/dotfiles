@@ -46,7 +46,7 @@ in
     cargo-watch
     chafa
     chezmoi
-    clang_18
+    clang
     cmake
     delta
     deno
