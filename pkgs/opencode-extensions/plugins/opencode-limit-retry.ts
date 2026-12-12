@@ -158,15 +158,16 @@ export default Plugin.define({
       }
     };
 
-    // Only this server writes its file; the lock orders its plugin instances.
-    const update = <T>(change: (all: Record<string, Pending>) => T) => {
+    // Only this server writes its file; the lock orders its plugin instances. `change` reports whether it
+    // changed anything, and the file is written only then.
+    const update = (change: (all: Record<string, Pending>) => boolean) => {
       const run = shared.lock.then(async () => {
         const all = await read();
-        const result = change(all);
+        if (!change(all)) return false;
         await mkdir(dir, { recursive: true });
         await writeFile(`${file}.tmp`, JSON.stringify(all, null, 2));
         await rename(`${file}.tmp`, file);
-        return result;
+        return true;
       });
       shared.lock = run.catch(() => {});
       return run;
@@ -186,10 +187,10 @@ export default Plugin.define({
         console.warn(`[limit-retry] Skipped resuming ${sessionID}: T3 no longer runs this OpenCode server`);
         return;
       }
-      const session = await ctx.session.get({ sessionID }).catch(() => undefined);
-      // Someone already resumed it, or the session is gone.
-      if (session === undefined || session.outcome !== "failed" || (session.time.busy ?? 0) > entry.failedAt) {
-        console.warn(`[limit-retry] Skipped resuming ${sessionID}: it ran again or no longer exists`);
+      // A prompt sent after the failure already cancelled the entry. The session's outcome is no signal:
+      // OpenCode can run an empty, "succeeded" turn right after the failure.
+      if ((await ctx.session.get({ sessionID }).catch(() => undefined)) === undefined) {
+        console.warn(`[limit-retry] Skipped resuming ${sessionID}: it no longer exists`);
         return;
       }
       await ctx.session.prompt({ sessionID, text: resumeText });
@@ -219,7 +220,10 @@ export default Plugin.define({
         return;
       }
       const entry = { resetAt, failedAt, t3 };
-      await update((all) => void (all[sessionID] = entry));
+      await update((all) => {
+        all[sessionID] = entry;
+        return true;
+      });
       // Any surviving instance can resume it if OpenCode disposes this one.
       for (const armIn of shared.instances) armIn(sessionID, entry);
       console.warn(`[limit-retry] Will resume ${sessionID} after ${new Date(resetAt).toISOString()}`);
@@ -255,6 +259,16 @@ export default Plugin.define({
     const loadedAt = Date.now();
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        // Someone, or T3 itself, continued the session after the failure, so it needs no resume from here.
+        if (event.type === "session.inbox.enqueued" && event.data.item.type === "user") {
+          const { sessionID } = event.data;
+          await update((all) => {
+            if (!(all[sessionID]?.failedAt < event.created)) return false;
+            delete all[sessionID];
+            return true;
+          }).catch((error) => console.error(`[limit-retry] Could not cancel the resume for ${sessionID}`, error));
+          continue;
+        }
         if (event.type !== "session.execution.failed" || event.created < loadedAt - minimumDelayMs) continue;
         if (!claudeUsageLimit.test(event.data.error.message)) continue;
         await track(event.data.sessionID, event.data.error.message, event.created).catch((error) =>

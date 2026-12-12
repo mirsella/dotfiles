@@ -73,8 +73,6 @@ async function fixture(session: Record<string, any> = {}) {
   const info = {
     id: "ses_1",
     model: { providerID: "claude-agent", id: "opus" },
-    outcome: "failed",
-    time: { busy: now - 60_000 },
     ...session,
   };
   const ctx = {
@@ -94,12 +92,16 @@ async function fixture(session: Record<string, any> = {}) {
     },
   };
   const dispose = (await plugin.setup(ctx as any)) as () => void;
-  const fail = async (message: string, created = Date.now()) => {
-    events.push({ type: "session.execution.failed", created, data: { sessionID: "ses_1", error: { type: "unknown", message } } });
+  const emit = async (event: Record<string, any>) => {
+    events.push(event);
     wake();
     await settle();
   };
-  return { info, prompts, fail, dispose };
+  const fail = (message: string, created = Date.now()) =>
+    emit({ type: "session.execution.failed", created, data: { sessionID: "ses_1", error: { type: "unknown", message } } });
+  const enqueue = (type: "user" | "synthetic", created = Date.now()) =>
+    emit({ type: "session.inbox.enqueued", created, data: { sessionID: "ses_1", inboxID: "msg_1", item: { type, payload: { text: "hi" } } } });
+  return { info, prompts, fail, enqueue, dispose };
 }
 
 // The plugin's state writes are real file I/O, which fake timers do not advance.
@@ -151,12 +153,26 @@ test("the reset comes from Claude's zoned text, then its locale-formatted one, a
   }
 });
 
-test("a session that ran again before the reset is not resumed", async () => {
-  const { info, prompts, fail, dispose } = await fixture();
+test("a prompt sent after the failure cancels the resume", async () => {
+  const { prompts, fail, enqueue, dispose } = await fixture();
   await fail(message);
-  info.time = { busy: now + 60_000 };
+  // Neither an earlier prompt nor OpenCode's own synthetic items count as someone continuing it.
+  await enqueue("user", now - 1);
+  await enqueue("synthetic", now + 1);
+  expect(Object.keys(await pending())).toEqual(["ses_1"]);
+  await enqueue("user", now + 1);
+  expect(await pending()).toEqual({});
   await advance(82 * 60_000);
   expect(prompts).toEqual([]);
+  dispose();
+});
+
+test("an empty turn OpenCode runs right after the failure does not cancel the resume", async () => {
+  const { info, prompts, fail, dispose } = await fixture();
+  await fail(message);
+  Object.assign(info, { outcome: "succeeded", time: { busy: now + 5, idle: now + 7 } });
+  await advance(81 * 60_000);
+  expect(prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
   dispose();
 });
 
@@ -202,8 +218,8 @@ async function save(entries: object, server = self) {
 
 test("pending resumes survive a plugin reload and run once across instances", async () => {
   await save(saved());
-  const a = await fixture({ time: { busy: now - 7_300_000 } });
-  const b = await fixture({ time: { busy: now - 7_300_000 } });
+  const a = await fixture();
+  const b = await fixture();
   await advance(29_000);
   expect([...a.prompts, ...b.prompts]).toEqual([]);
   await advance(1_000);
@@ -217,7 +233,7 @@ test("resumes from an OpenCode server that exited are dropped", async () => {
   // The PID is live but started at another time, as after PID reuse.
   await save(saved(), `${process.pid}-1`);
   await writeFile(`${stateFile(`${process.pid}-1`)}.tmp`, "{");
-  const { prompts, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
+  const { prompts, dispose } = await fixture();
   await advance(60_000);
   expect(prompts).toEqual([]);
   await expect(pending(`${process.pid}-1`)).rejects.toThrow();
@@ -228,7 +244,7 @@ test("resumes from an OpenCode server that exited are dropped", async () => {
 test("resumes owned by another running OpenCode server are left to it", async () => {
   const other = await processId(launcher);
   await save(saved(), other);
-  const { prompts, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
+  const { prompts, dispose } = await fixture();
   await advance(60_000);
   expect(prompts).toEqual([]);
   expect(await pending(other)).toEqual(saved());
@@ -237,7 +253,7 @@ test("resumes owned by another running OpenCode server are left to it", async ()
 
 test("a resume is dropped once the T3 server that saw the failure is gone", async () => {
   await save(saved(`${t3.pid}-1`));
-  const { prompts, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
+  const { prompts, dispose } = await fixture();
   await advance(60_000);
   expect(prompts).toEqual([]);
   expect(await pending()).toEqual({});
@@ -249,7 +265,7 @@ test("an OpenCode server T3 does not run never resumes", async () => {
   for (const parent of [process.pid, otherLauncher, impostorLauncher, orphan.pid!]) {
     setParent(parent);
     await save(saved());
-    const { prompts, fail, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
+    const { prompts, fail, dispose } = await fixture();
     await fail(message);
     await advance(82 * 60_000);
     expect(prompts).toEqual([]);
