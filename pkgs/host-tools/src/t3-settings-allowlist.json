@@ -104,6 +104,8 @@
     "githubStarPromptDismissed": true,
     "htmlPreviewWidth": true,
     "sideThreadOpenTarget": true,
+    "threadPopoutWindowsEnabled": true,
+    "usageLimitsShowUsed": true,
     "sidebarRowLayout": {"*": [true]},
     "threadDetailsOrder": [true],
     "readAloud": {
