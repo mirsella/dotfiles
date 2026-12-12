@@ -6,7 +6,9 @@ source alias.nu
 source plugins.nu
 source notif.nu
 source t3.nu
-source ~/.cache/wtp-init.nu
+# Only hosts with wtp have its generated init; Termux does not.
+const wtp_init = ("~/.cache/wtp-init.nu" | path expand)
+source (if ($wtp_init | path exists) { $wtp_init } else { null })
 
 $env.config.buffer_editor = "nvim"
 $env.config.show_banner = false

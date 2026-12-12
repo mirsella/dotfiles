@@ -1,3 +1,22 @@
+{{- if eq .chezmoi.os "android" }}
+# Termux gets only the Nushell shell setup; everything else is desktop or host
+# state, including encrypted files, SSH keys, scripts and externals.
+**
+!.config
+!.config/nushell
+!.config/nushell/alias.nu
+!.config/nushell/completion-strings.nu
+!.config/nushell/completions.nu
+!.config/nushell/config.nu
+!.config/nushell/env.nu
+!.config/nushell/functions.nu
+!.config/nushell/notif.nu
+!.config/nushell/plugins.nu
+!.config/nushell/t3.nu
+!.config/nushell/autoload
+!.config/nushell/autoload/*.nu
+!.config/starship.toml
+{{- end }}
 # npm writes account tokens into these device-local files.
 .npmrc
 **/.npmrc

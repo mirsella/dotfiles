@@ -79,7 +79,8 @@ for path in [
   }
 }
 
-if ("ANDROID_HOME" in $env) {
+# Hosts without an Android SDK, such as Termux, need no NDK environment.
+if ($env.ANDROID_HOME | path exists) {
   let android_ndk_roots = (glob $"($env.ANDROID_HOME)/ndk/*" | sort --natural | reverse)
 
   if (($android_ndk_roots | length) > 0) {
@@ -89,8 +90,6 @@ if ("ANDROID_HOME" in $env) {
     $env.NDK_HOME = $latest_android_ndk_root
   } else {
     print --stderr $"No Android NDK found under '($env.ANDROID_HOME)/ndk'; unsetting Android NDK environment"
-    hide-env ANDROID_NDK_HOME ANDROID_NDK_ROOT NDK_HOME
+    hide-env --ignore-errors ANDROID_NDK_HOME ANDROID_NDK_ROOT NDK_HOME
   }
-} else {
-  print --stderr "ANDROID_HOME is not set; skipping Android NDK environment"
 }
