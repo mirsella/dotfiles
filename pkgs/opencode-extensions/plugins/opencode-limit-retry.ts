@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 // Match the OpenCode TUI's upper bound for a plausible Retry-After.
 const maxResetDelayMs = 45 * 24 * 60 * 60 * 1_000;
@@ -43,13 +43,14 @@ async function processInfo(pid: number) {
 }
 
 // A separately started OpenCode shares this config, but T3 would not see turns it runs. Only a server whose
-// parent is T3's process launcher, itself run by a live `t3 serve`, resumes sessions. The launcher outlives a
+// parent is T3's `t3 __process-launcher`, itself run by a live `t3 serve`, resumes sessions. The launcher outlives a
 // crashed T3 server, and the next T3 server stops the orphaned OpenCode without attaching to it.
 async function t3Server() {
+  const runsT3 = ({ args }: { args: string[] }, command: string) => basename(args[0]) === "t3" && args.includes(command);
   const launcher = await processInfo(process.ppid);
-  if (!launcher?.args.includes("__process-launcher")) return undefined;
+  if (launcher === undefined || !runsT3(launcher, "__process-launcher")) return undefined;
   const t3 = await processInfo(launcher.parent);
-  return t3?.args.includes("serve") ? t3.id : undefined;
+  return t3 !== undefined && runsT3(t3, "serve") ? t3.id : undefined;
 }
 
 function validDelay(delay: number | undefined) {

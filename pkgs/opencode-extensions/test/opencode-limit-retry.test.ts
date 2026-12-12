@@ -11,7 +11,11 @@ let state: string;
 // Stand in for `t3 serve` and the process launcher it runs, the parent of the OpenCode server T3 starts.
 let t3: ChildProcess;
 let launcher: number;
-// A launcher whose T3 server is gone.
+// Launchers that are not T3's: one run by `t3 serve` under another name, one run by a `serve` that is not T3,
+// and one whose T3 server is gone.
+let otherLauncher: number;
+let impostor: ChildProcess;
+let impostorLauncher: number;
 let orphan: ChildProcess;
 let self: string;
 let t3Id: string;
@@ -23,19 +27,27 @@ async function processId(pid: number) {
   return `${pid}-${stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]}`;
 }
 
+// A `serve` process named `name` that runs one `__process-launcher` per entry of `launchers`, named by it.
+// Detached, so afterAll can kill each process group, `sleep` included.
+async function fakeServe(name: string, ...launchers: string[]) {
+  const script = launchers.map((launcher) => `exec -a ${launcher} bash -c "sleep 600; :" __process-launcher & echo $!; `).join("");
+  const serve = spawn("bash", ["-c", `${script}wait`, "serve"], { stdio: ["ignore", "pipe", "ignore"], argv0: name, detached: true });
+  let out = "";
+  for await (const chunk of serve.stdout!) if ((out += chunk).split("\n").length > launchers.length) break;
+  return { serve, launchers: out.trim().split("\n").map(Number) };
+}
+
 beforeAll(async () => {
-  // Detached, so afterAll can kill each process group, `sleep` included.
-  t3 = spawn("bash", ["-c", 'bash -c "sleep 600; :" __process-launcher & echo $!; wait', "serve"], { stdio: ["ignore", "pipe", "ignore"], detached: true });
-  launcher = Number(await new Promise<string>((resolve) => t3.stdout!.once("data", (data) => resolve(String(data)))));
-  orphan = spawn("bash", ["-c", "sleep 600; :", "__process-launcher"], { stdio: "ignore", detached: true });
+  ({ serve: t3, launchers: [launcher, otherLauncher] } = await fakeServe("t3", "t3", "bash"));
+  ({ serve: impostor, launchers: [impostorLauncher] } = await fakeServe("bash", "t3"));
+  orphan = spawn("bash", ["-c", "sleep 600; :", "__process-launcher"], { stdio: "ignore", argv0: "t3", detached: true });
   await new Promise((resolve) => orphan.once("spawn", resolve));
   self = await processId(process.pid);
   t3Id = await processId(t3.pid!);
 });
 
 afterAll(() => {
-  process.kill(-t3.pid!);
-  process.kill(-orphan.pid!);
+  for (const group of [t3, impostor, orphan]) process.kill(-group.pid!);
   setParent(realParent);
 });
 
@@ -233,8 +245,8 @@ test("a resume is dropped once the T3 server that saw the failure is gone", asyn
 });
 
 test("an OpenCode server T3 does not run never resumes", async () => {
-  // Started directly by another process, or left by a crashed T3 server.
-  for (const parent of [process.pid, orphan.pid!]) {
+  // Started directly by another process, by a launcher that is not T3's, or left by a crashed T3 server.
+  for (const parent of [process.pid, otherLauncher, impostorLauncher, orphan.pid!]) {
     setParent(parent);
     await save(saved());
     const { prompts, fail, dispose } = await fixture({ time: { busy: now - 7_300_000 } });
