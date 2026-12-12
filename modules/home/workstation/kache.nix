@@ -33,6 +33,7 @@ in
         [cache]
         local_max_size = "${config.workstation.kache.maxSize}"
         cache_executables = false
+        bypass_crates = ["mobile"]
         explain_miss = true
         record_sessions = true
       '';

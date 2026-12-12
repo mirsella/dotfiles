@@ -56,15 +56,25 @@ emission class, and drops the capped lint levels as for stable units. Either
 half alone, loud `unused-externs`, or any other forced lint still keys every
 flag.
 
+`build-script-executables.patch` caches build-script binaries even with
+`cache_executables = false`. Cargo runs them and never hands them to the user,
+they are small, and they change only with their build dependencies. While
+executable caching was on, on Dec 12, build scripts hit 436 times and missed
+20. With it off, compiling them uncached took 7.1k seconds on main and 4.5k on
+the laptop over Dec 8-11.
+
 Main keeps 300 GiB and the laptop 200 GiB, both with executable caching off and
 no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
 evicted entries and the laptop under 1k. Keep executable caching off: Mighty
 Minions test executables are about 2 GB each and relink after any workspace
 edit. Enabling it on Dec 12 stored 115 GB of them in one build with no hits,
-and the GC that followed evicted 70 GB of reusable entries. There is no
-local shadow eviction policy. Compare same-host build lanes with matched
-inputs; distinguish Cargo freshness, cache restores, compiler work and waits.
-Compiler-time sums are not build wall time.
+and the GC that followed evicted 70 GB of reusable entries. `bypass_crates`
+skips the Mighty Minions `mobile` crate: its staticlib entries took 33 GB on the
+laptop with 1 hit in 47 builds, for about 6 s of compile each. The rule lives
+here because a project `.kache.toml` replaces this file instead of layering on
+it. There is no local shadow eviction policy. Compare same-host build lanes
+with matched inputs; distinguish Cargo freshness, cache restores, compiler work
+and waits. Compiler-time sums are not build wall time.
 
 `kache-observe.timer` captures read-only compressed observations twice daily in
 `~/.local/state/kache-observations`. It retains at most 60 snapshots and 512 MiB,

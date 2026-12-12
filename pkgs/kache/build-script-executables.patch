@@ -1,0 +1,89 @@
+diff --git a/src/build_script.rs b/src/build_script.rs
+index 39388750..ba8ac3f0 100644
+--- a/src/build_script.rs
++++ b/src/build_script.rs
+@@ -141,15 +141,19 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
+     build_script_output_for(args, std::env::var_os("CARGO_BIN_NAME").is_some())
+ }
+ 
++/// Whether this compiles a Cargo build script. Recognition uses the
++/// invocation snapshot and does not require an output yet.
++pub(crate) fn is_build_script_compilation(args: &RustcArgs) -> bool {
++    build_script_output_for(
++        args,
++        args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
++    )
++    .is_some()
++}
++
+ /// Build-script outputs that can receive a native launcher on this host.
+-/// Recognition uses the invocation snapshot and does not require an output yet.
+ pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
+-    cfg!(unix)
+-        && build_script_output_for(
+-            args,
+-            args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
+-        )
+-        .is_some()
++    cfg!(unix) && is_build_script_compilation(args)
+ }
+ 
+ /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index f88e4d86..e8eb8ed3 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -226,9 +226,14 @@ where
+ 
+ /// Whether `cache_executables = false` sends this compile through uncached:
+ /// it links a binary or a test. A check or clippy of one emits metadata only,
+-/// no executable, so it is cached whatever `cache_executables` says.
++/// no executable, so it is cached whatever `cache_executables` says. So is a
++/// Cargo build script: Cargo runs it and never hands it to the user, it is
++/// small, and it changes only with its own build dependencies.
+ fn skips_uncached_executable(args: &RustcArgs, cache_executables: bool) -> bool {
+-    args.is_user_facing_executable() && args.emits_link() && !cache_executables
++    args.is_user_facing_executable()
++        && args.emits_link()
++        && !cache_executables
++        && !crate::build_script::is_build_script_compilation(args)
+ }
+ 
+ /// Whether the pre-key incremental lanes may run. Never on a re-entry after a
+diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
+index 4390c703..85e34b17 100644
+--- a/src/wrapper/tests.rs
++++ b/src/wrapper/tests.rs
+@@ -14841,6 +14841,32 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
+     }
+ }
+ 
++#[test]
++fn a_build_script_is_cached_when_executables_are_off() {
++    let out = "/nowhere/debug/build/pkg/0123456789abcdef/out";
++    let rustc = |crate_name: &str| {
++        RustcArgs::parse(
++            &[
++                "rustc",
++                "--crate-name",
++                crate_name,
++                "--crate-type",
++                "bin",
++                "--emit=dep-info,link",
++                "build.rs",
++                "--out-dir",
++                out,
++            ]
++            .map(String::from),
++        )
++        .unwrap()
++    };
++
++    let build_script = rustc("build_script_build");
++    assert!(!skips_uncached_executable(&build_script, false));
++    assert!(skips_uncached_executable(&rustc("app"), false));
++}
++
+ #[test]
+ fn only_complete_loose_bundles_with_all_object_occurrences_get_the_coff_key() {
+     let out = names(&["/", "lib.rmeta", "one.obj", "one.obj", "extra.obj"]);

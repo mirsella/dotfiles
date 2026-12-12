@@ -25,6 +25,7 @@ rustPlatform.buildRustPackage rec {
     ./exec-lease.patch
     ./profile-weights.patch
     ./nightly-capped-units.patch
+    ./build-script-executables.patch
   ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \
