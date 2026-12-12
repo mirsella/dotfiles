@@ -204,8 +204,12 @@ The Chezmoi `ssh/<hostname>` template directory and the `SSH backup: <hostname>`
 notes in Proton Pass contain copies encrypted to the desktop identity and,
 for Predator, also to Predator's user identity (see [Age identities](#age-identities)).
 Chezmoi restores the active login keys for that hostname.
-`~/.ssh/id_ed25519_age` no longer decrypts these dotfiles; it stays on the
-desktops as a SOPS recipient in the Mighty Minions repositories.
+The retired `id_ed25519_age` keys exist only in those Pass notes. They still
+decrypt the archived Mighty Minions iOS VM backups on Nextcloud; restore one to
+a private 0600 file only for that and delete it afterwards.
+`~/.ssh/id_ed25519_voxride` (desktops, Pass only) is the classic Voxride SOPS
+key; it can be deleted once every Voxride repository lists the desktop
+post-quantum identity instead.
 
 ### Age identities
 
