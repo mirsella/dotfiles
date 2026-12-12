@@ -1636,9 +1636,34 @@ fn decide(load: &StateLoad, live: Option<&Value>, bundle: &Value) -> Decision {
                 (false, false) => Decision::InSync,
                 (true, false) => Decision::CaptureLive,
                 (false, true) => Decision::ApplyBundle,
+                // Both sides moved, but if one side's edits already appear in
+                // the other (e.g. a newly allowlisted field that every host
+                // gains), taking the other side loses nothing.
+                (true, true) if carries(state.live.as_ref(), live, bundle) => Decision::ApplyBundle,
+                (true, true) if carries(Some(&state.bundle), bundle, live) => Decision::CaptureLive,
                 (true, true) => Decision::Conflict,
             }
         }
+    }
+}
+
+/// Whether every change from `base` to `changed` is also present in `target`.
+fn carries(base: Option<&Value>, changed: &Value, target: &Value) -> bool {
+    if base == Some(changed) {
+        return true;
+    }
+    match (base, changed, target) {
+        (Some(Value::Object(base)), Value::Object(changed), Value::Object(target)) => base
+            .keys()
+            .chain(changed.keys())
+            .all(|key| match (base.get(key), changed.get(key)) {
+                (before, after) if before == after => true,
+                (_, None) => !target.contains_key(key),
+                (before, Some(after)) => target
+                    .get(key)
+                    .is_some_and(|target| carries(before, after, target)),
+            }),
+        _ => changed == target,
     }
 }
 
@@ -3287,6 +3312,22 @@ mod tests {
         // Both changed: conflict.
         assert_eq!(
             decide(&load, Some(&live_changed), &bundle_changed),
+            Decision::Conflict
+        );
+        // Both changed, but one side already carries the other's edits.
+        let both = sync_bundle(json!({"client": {"a": 2, "b": true}}));
+        let live_added = sync_bundle(json!({"client": {"a": 1, "b": true}}));
+        assert_eq!(
+            decide(&load, Some(&live_added), &both),
+            Decision::ApplyBundle
+        );
+        assert_eq!(
+            decide(&load, Some(&both), &live_added),
+            Decision::CaptureLive
+        );
+        let live_removed = sync_bundle(json!({"server": {}}));
+        assert_eq!(
+            decide(&load, Some(&live_removed), &bundle_changed),
             Decision::Conflict
         );
         // Live reappeared after a provisioning that could not snapshot it: the
