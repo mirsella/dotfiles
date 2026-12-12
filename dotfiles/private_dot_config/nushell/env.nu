@@ -25,6 +25,13 @@ let pnpm_home = ($env.PNPM_HOME? | default $"($env.HOME)/.local/share/pnpm")
 let xdg_cache_home = ($env.XDG_CACHE_HOME? | default $"($env.HOME)/.cache")
 let local_bin = $"($env.HOME)/.local/bin"
 
+# SSH logins skip environment.d, so tools started from them (including T3 and its
+# agents) would fall back to ~/.rustup and the system gem path.
+$env.ANDROID_HOME = $android_home
+$env.CARGO_HOME = $cargo_home
+$env.RUSTUP_HOME = ($env.RUSTUP_HOME? | default $"($env.HOME)/.local/share/rustup")
+$env.GEM_HOME = $gem_home
+
 # Writable agent installs must take precedence over system packages.
 $env.PATH = [$local_bin] ++ ($env.PATH | where {|path| $path != $local_bin })
 
