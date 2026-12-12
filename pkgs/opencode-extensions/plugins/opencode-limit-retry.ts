@@ -57,7 +57,7 @@ async function processInfo(pid: number) {
     const [stat, cmdline] = await Promise.all([readFile(`/proc/${pid}/stat`, "utf8"), readFile(`/proc/${pid}/cmdline`, "utf8")]);
     // Fields after the parenthesized command name start at field 3: PPid is field 4, start time field 22.
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { pid, id: `${pid}-${fields[19]}`, parent: Number(fields[1]), args: cmdline.split("\0").slice(0, -1) };
+    return { id: `${pid}-${fields[19]}`, parent: Number(fields[1]), args: cmdline.split("\0").slice(0, -1) };
   } catch {
     return undefined;
   }
@@ -77,7 +77,7 @@ async function t3Server() {
   // The CLI finds the server by its data directory: `--base-dir`, else T3CODE_HOME, else ~/.t3.
   const flag = t3.args.findIndex((arg) => arg === "--base-dir" || arg.startsWith("--base-dir="));
   const fromFlag = flag < 0 ? undefined : t3.args[flag].includes("=") ? t3.args[flag].slice("--base-dir=".length) : t3.args[flag + 1];
-  const environ = fromFlag ? "" : await readFile(`/proc/${t3.pid}/environ`, "utf8").catch(() => "");
+  const environ = fromFlag ? "" : await readFile(`/proc/${launcher.parent}/environ`, "utf8").catch(() => "");
   const baseDir = fromFlag || /(?:^|\0)T3CODE_HOME=([^\0]+)/.exec(environ)?.[1] || join(homedir(), ".t3");
   return { cli: t3.args[0], baseDir };
 }
