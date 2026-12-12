@@ -523,6 +523,13 @@ fn stage_generations(
     let links = work.join("profiles");
     fs::create_dir_all(&stage)?;
     fs::create_dir(&links)?;
+    // Lanzaboote compares against the installed loaders before replacing them.
+    for path in LOADER_IMAGES {
+        let installed = config.esp.join(path);
+        if fs::exists(&installed)? {
+            copy_file(&installed, &stage.join(path))?;
+        }
+    }
     // Let Lanzaboote reuse the installed image identities and payloads. Its
     // garbage collector can only see this private copy.
     for path in previous {
@@ -1416,12 +1423,6 @@ fn install(config: &Config, esp_changed: &mut bool) -> Result<()> {
     let retained = profile.systems(generations)?;
     let snapshot = BootSnapshot::capture(config, default)?;
     let stage = snapshot.work.path().join("esp");
-    for path in LOADER_IMAGES {
-        let installed = config.esp.join(path);
-        if fs::exists(&installed)? {
-            copy_file(&installed, &stage.join(path))?;
-        }
-    }
     let staged = stage_generations(
         config,
         &keys,
