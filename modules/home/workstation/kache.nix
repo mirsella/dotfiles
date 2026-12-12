@@ -32,7 +32,7 @@ in
       text = ''
         [cache]
         local_max_size = "${config.workstation.kache.maxSize}"
-        cache_executables = true
+        cache_executables = false
         explain_miss = true
         record_sessions = true
       '';

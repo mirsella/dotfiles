@@ -56,11 +56,12 @@ emission class, and drops the capped lint levels as for stable units. Either
 half alone, loud `unused-externs`, or any other forced lint still keys every
 flag.
 
-Main keeps 300 GiB and the laptop 200 GiB, both with executable caching on and
+Main keeps 300 GiB and the laptop 200 GiB, both with executable caching off and
 no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
-evicted entries and the laptop under 1k; executables and build scripts that
-skipped the cache cost main 13k elapsed seconds. There is no local shadow
-eviction policy. Compare same-host build lanes with matched
+evicted entries and the laptop under 1k. Keep executable caching off: one
+Mighty Minions `game_sim_tests` build links 56 test executables of about 2 GB
+each, and enabling it on Dec 12 grew the laptop store by 100 GiB in one build.
+There is no local shadow eviction policy. Compare same-host build lanes with matched
 inputs; distinguish Cargo freshness, cache restores, compiler work and waits.
 Compiler-time sums are not build wall time.
 

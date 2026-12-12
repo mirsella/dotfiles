@@ -24,7 +24,7 @@
     };
   };
   programs.git.settings.user.signingkey = "E88ECCA3AA187BC1";
-  # 150 GiB evicted little here; the margin holds cached executables.
+  # 150 GiB evicted little here; the extra 50 GiB is cheap headroom.
   workstation.kache.maxSize = "200GiB";
 
   desktop.plasma = {
