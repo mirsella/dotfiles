@@ -51,7 +51,8 @@ beforeAll(async () => {
   await mkdir(join(root, "bin"));
   await writeFile(
     cli,
-    `#!/usr/bin/env bash
+    // Build sandboxes have no /usr/bin/env.
+    `#!${Bun.which("bash")}
 echo "$*" >> "$FAKE_T3/calls"
 case "$2" in
   show)
@@ -61,7 +62,7 @@ case "$2" in
     # Hangs once, with a child in its process group and one that left it, both holding its output open.
     if [ -e "$FAKE_T3/send-hang" ]; then
       sleep 600 & echo $! > "$FAKE_T3/grouped"
-      setsid sleep 600 & echo $! > "$FAKE_T3/escaped"
+      set -m; sleep 600 & echo $! > "$FAKE_T3/escaped"; set +m
       rm "$FAKE_T3/send-hang"
       exec sleep 600
     fi
