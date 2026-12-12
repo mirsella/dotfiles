@@ -1,13 +1,21 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, jest, setSystemTime, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, jest, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import plugin from "../plugins/opencode-limit-retry";
 
 const now = Date.parse("2026-12-10T13:00:00.000Z");
 const realParent = process.ppid;
+const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v3");
+let root: string;
+// T3's data directory, holding its state database.
+let base: string;
 let state: string;
+// Where the fake T3 CLI logs its calls and reads its answers.
+let fake: string;
 // Stand in for `t3 serve` and the process launcher it runs, the parent of the OpenCode server T3 starts.
 let t3: ChildProcess;
 let launcher: number;
@@ -17,8 +25,7 @@ let otherLauncher: number;
 let impostor: ChildProcess;
 let impostorLauncher: number;
 let orphan: ChildProcess;
-let self: string;
-let t3Id: string;
+let logs: string[];
 
 const setParent = (pid: number) => Object.defineProperty(process, "ppid", { value: pid, configurable: true });
 
@@ -31,56 +38,93 @@ async function processId(pid: number) {
 // Detached, so afterAll can kill each process group, `sleep` included.
 async function fakeServe(name: string, ...launchers: string[]) {
   const script = launchers.map((launcher) => `exec -a ${launcher} bash -c "sleep 600; :" __process-launcher & echo $!; `).join("");
-  const serve = spawn("bash", ["-c", `${script}wait`, "serve"], { stdio: ["ignore", "pipe", "ignore"], argv0: name, detached: true });
+  const serve = spawn("bash", ["-c", `${script}wait`, "serve", "--base-dir", base], { stdio: ["ignore", "pipe", "ignore"], argv0: name, detached: true });
   let out = "";
   for await (const chunk of serve.stdout!) if ((out += chunk).split("\n").length > launchers.length) break;
   return { serve, launchers: out.trim().split("\n").map(Number) };
 }
 
 beforeAll(async () => {
-  ({ serve: t3, launchers: [launcher, otherLauncher] } = await fakeServe("t3", "t3", "bash"));
-  ({ serve: impostor, launchers: [impostorLauncher] } = await fakeServe("bash", "t3"));
-  orphan = spawn("bash", ["-c", "sleep 600; :", "__process-launcher"], { stdio: "ignore", argv0: "t3", detached: true });
+  root = await mkdtemp(join(tmpdir(), "limit-retry-"));
+  base = join(root, "t3");
+  const cli = join(root, "bin/t3");
+  await mkdir(join(root, "bin"));
+  await writeFile(
+    cli,
+    `#!/usr/bin/env bash
+echo "$*" >> "$FAKE_T3/calls"
+case "$2" in
+  show)
+    if [ -e "$FAKE_T3/show-fail" ]; then rm "$FAKE_T3/show-fail"; exit 1; fi
+    cat "$FAKE_T3/show.json" ;;
+  send)
+    # Hangs once, with a child in its process group and one that left it, both holding its output open.
+    if [ -e "$FAKE_T3/send-hang" ]; then
+      sleep 600 & echo $! > "$FAKE_T3/grouped"
+      setsid sleep 600 & echo $! > "$FAKE_T3/escaped"
+      rm "$FAKE_T3/send-hang"
+      exec sleep 600
+    fi
+    exit "$(cat "$FAKE_T3/send-status" 2>/dev/null || echo 0)" ;;
+esac
+`,
+  );
+  await chmod(cli, 0o755);
+  await mkdir(join(base, "userdata"), { recursive: true });
+  const db = new Database(join(base, "userdata/statev2.sqlite"));
+  db.run("create table orchestration_v2_projection_provider_threads (provider_thread_id text primary key, thread_id text, payload_json text not null)");
+  const row = db.query("insert into orchestration_v2_projection_provider_threads values (?, ?, ?)");
+  // T3 can keep several provider threads for one session, all of the same thread.
+  row.run("pt_1", "thread_1", JSON.stringify({ nativeThreadRef: { driver: "opencode", nativeId: "ses_1" } }));
+  row.run("pt_2", "thread_1", JSON.stringify({ nativeThreadRef: { driver: "opencode", nativeId: "ses_1" } }));
+  // Another driver's native id that happens to match.
+  row.run("pt_codex", "thread_codex", JSON.stringify({ nativeThreadRef: { driver: "codex", nativeId: "ses_1" } }));
+  row.run("pt_3", "thread_3", JSON.stringify({ nativeThreadRef: { driver: "opencode", nativeId: "ses_3" } }));
+  for (const thread of ["thread_4a", "thread_4b"]) row.run(`pt_${thread}`, thread, JSON.stringify({ nativeThreadRef: { driver: "opencode", nativeId: "ses_4" } }));
+  db.close();
+
+  ({ serve: t3, launchers: [launcher, otherLauncher] } = await fakeServe(cli, cli, "bash"));
+  ({ serve: impostor, launchers: [impostorLauncher] } = await fakeServe("bash", cli));
+  orphan = spawn("bash", ["-c", "sleep 600; :", "__process-launcher"], { stdio: "ignore", argv0: cli, detached: true });
   await new Promise((resolve) => orphan.once("spawn", resolve));
-  self = await processId(process.pid);
-  t3Id = await processId(t3.pid!);
 });
 
-afterAll(() => {
+afterAll(async () => {
   for (const group of [t3, impostor, orphan]) process.kill(-group.pid!);
   setParent(realParent);
+  await rm(root, { recursive: true, force: true });
 });
 
 beforeEach(async () => {
-  state = await mkdtemp(join(tmpdir(), "limit-retry-"));
-  process.env.XDG_RUNTIME_DIR = state;
-  // T3 does not always pass its home to OpenCode; the process tree alone identifies its servers.
-  delete process.env.T3CODE_HOME;
+  state = await mkdtemp(join(root, "state-"));
+  fake = await mkdtemp(join(root, "fake-"));
+  process.env.XDG_STATE_HOME = state;
+  process.env.FAKE_T3 = fake;
+  await answer({ status: "failed", latestRunId: "run_1", activeRunId: null });
+  delete (globalThis as Record<symbol, unknown>)[sharedKey];
   setParent(launcher);
+  logs = [];
+  for (const level of ["warn", "error"] as const) spyOn(console, level).mockImplementation((...args) => void logs.push(args.join(" ")));
   jest.useFakeTimers({ now });
 });
 
-afterEach(async () => {
+afterEach(() => {
   jest.useRealTimers();
   setSystemTime();
-  await rm(state, { recursive: true, force: true });
+  jest.restoreAllMocks();
 });
+
+const answer = (thread: object) => writeFile(join(fake, "show.json"), JSON.stringify({ thread, messages: [], error: null }));
+const calls = async () => (await readFile(join(fake, "calls"), "utf8").catch(() => "")).split("\n").filter(Boolean);
+const sends = async () => (await calls()).filter((call) => call.startsWith("thread send"));
+const send = (thread = "thread_1") => `thread send ${thread} Continue where you left off. --base-dir ${base}`;
 
 async function fixture(session: Record<string, any> = {}) {
   const events: any[] = [];
   let wake = () => {};
-  const prompts: any[] = [];
-  const info = {
-    id: "ses_1",
-    model: { providerID: "claude-agent", id: "opus" },
-    ...session,
-  };
+  const info = { id: "ses_1", model: { providerID: "claude-agent", id: "opus" }, ...session };
   const ctx = {
-    session: {
-      hook: async () => {},
-      get: async () => info,
-      prompt: async (input: any) => void prompts.push(input),
-    },
+    session: { hook: async () => {}, get: async () => info },
     event: {
       async *subscribe({ signal }: { signal: AbortSignal }) {
         while (!signal.aborted) {
@@ -92,63 +136,93 @@ async function fixture(session: Record<string, any> = {}) {
     },
   };
   const dispose = (await plugin.setup(ctx as any)) as () => void;
-  const emit = async (event: Record<string, any>) => {
-    events.push(event);
+  const fail = async (message: string, created = Date.now(), error: Record<string, unknown> = {}) => {
+    events.push({ type: "session.execution.failed", created, data: { sessionID: info.id, error: { type: "unknown", message, ...error } } });
     wake();
     await settle();
   };
-  const fail = (message: string, created = Date.now(), error: Record<string, unknown> = {}) =>
-    emit({ type: "session.execution.failed", created, data: { sessionID: "ses_1", error: { type: "unknown", message, ...error } } });
-  const enqueue = (type: "user" | "synthetic", created = Date.now()) =>
-    emit({ type: "session.inbox.enqueued", created, data: { sessionID: "ses_1", inboxID: "msg_1", item: { type, payload: { text: "hi" } } } });
-  return { info, prompts, fail, enqueue, dispose };
+  return { fail, dispose };
 }
 
-// The plugin's state writes are real file I/O, which fake timers do not advance.
+// The plugin's file I/O and T3 CLI calls are real, which fake timers do not advance.
 async function settle() {
   for (let i = 0; i < 100; i++) await stat(state);
 }
+
+async function until(check: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 2_000; i++) {
+    if (await check()) return;
+    await Bun.spawn(["true"]).exited;
+  }
+  throw new Error(`timed out; logs: ${logs.join("\n")}`);
+}
+
+const logged = (pattern: RegExp) => until(() => logs.some((line) => pattern.test(line)));
 
 async function advance(ms: number) {
   jest.advanceTimersByTime(ms);
   await settle();
 }
 
-const stateFile = (server = self) => join(state, "opencode-limit-resume", `${server}.json`);
-const pending = async (server = self) => JSON.parse(await readFile(stateFile(server), "utf8"));
+const dir = () => join(state, "opencode/limit-resume");
+const stateFile = (sessionID = "ses_1") => join(dir(), `${sessionID}.json`);
+const pending = async (sessionID = "ses_1") => JSON.parse(await readFile(stateFile(sessionID), "utf8"));
+const files = () => readdir(dir()).catch(() => []);
+const exists = (file: string) => stat(file).then(
+  () => true,
+  () => false,
+);
+const entry = (fields: object = {}) => ({ thread: "thread_1", run: "run_1", baseDir: base, resetAt: now - 3_600_000, failedAt: now - 7_200_000, ...fields });
+
+async function save(name: string, value: object) {
+  await mkdir(dir(), { recursive: true });
+  await writeFile(join(dir(), name), JSON.stringify(value));
+}
+
 const localeText = (iso: string) => new Date(iso).toLocaleString(undefined, { timeZoneName: "short" });
 const message = "You've hit your 5-hour limit · resets 3:20pm (Europe/Paris) Resets at 12/10/2026, 3:20:00 PM GMT+1.";
 
-test("a Claude usage limit resumes the failed session a minute after the reset", async () => {
-  const { prompts, fail, dispose } = await fixture();
+test("a Claude usage limit makes T3 continue the thread a minute after the reset", async () => {
+  const { fail, dispose } = await fixture();
   // 15:20 GMT+1 is 14:20Z, 80 minutes after now.
   await fail(message);
-  expect(await pending()).toEqual({ ses_1: { resetAt: Date.parse("2026-12-10T14:20:00.000Z"), failedAt: now, t3: t3Id } });
+  await logged(/Will resume thread thread_1/);
+  expect(await pending()).toEqual(entry({ resetAt: Date.parse("2026-12-10T14:20:00.000Z"), failedAt: now }));
+  expect(await calls()).toEqual([`thread show thread_1 --messages 0 --json --base-dir ${base}`]);
 
   await advance(80 * 60_000);
-  expect(prompts).toEqual([]);
+  expect(await sends()).toEqual([]);
   await advance(60_000);
-  expect(prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
-  expect(await pending()).toEqual({});
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send()]);
+  expect(await files()).toEqual([]);
   dispose();
 });
 
 test("the reset comes from Claude's zoned text, then its locale-formatted one, and must be plausible", async () => {
-  for (const [text, resetAt] of [
+  for (const [text, resetAt, clock] of [
     ["You've hit your weekly limit · resets Dec 14, 9pm (Europe/Paris)", "2026-12-14T20:00:00.000Z"],
     // A time-only reset already past today means tomorrow.
     ["You've hit your 5-hour limit · resets 9am (Europe/Paris)", "2026-12-11T08:00:00.000Z"],
+    // One that passed within the hour means the limit outlasted it a little: try again in 15 minutes.
+    ["You've hit your 5-hour limit · resets 1:30pm (Europe/Paris)", "2026-12-10T13:15:00.000Z"],
+    // Also when it passed yesterday, just before midnight.
+    ["You've hit your 5-hour limit · resets 11:30pm (Europe/Paris)", "2026-12-10T23:25:00.000Z", "2026-12-10T23:10:00.000Z"],
     // Day-first locales would otherwise read this as October 12.
     ["You've hit your 5-hour limit · resets 3:20pm (Europe/Paris) Resets at 10/12/2026 15:20:00.", "2026-12-10T14:20:00.000Z"],
     // Without the zoned text, the exact time counts only in this process's own format.
     [`Claude Code subscription limit reached. Resets at ${localeText("2026-12-10T14:20:00.000Z")}.`, "2026-12-10T14:20:00.000Z"],
     ["Claude Code subscription limit reached. Resets at 2026-12-10T14:20:00.000Z.", undefined],
     [`Claude Code subscription limit reached. Resets at ${localeText("2025-12-10T14:20:00.000Z")}.`, undefined],
-  ] as const) {
+  ] as [string, string | undefined, string?][]) {
+    setSystemTime(new Date(clock ?? now));
+    delete (globalThis as Record<symbol, unknown>)[sharedKey];
+    logs = [];
     await rm(stateFile(), { force: true });
     const { fail, dispose } = await fixture();
     await fail(text);
-    expect((await pending().catch(() => ({}))).ses_1?.resetAt).toBe(resetAt && Date.parse(resetAt));
+    await logged(/Will resume|No usable reset/);
+    expect((await pending().catch(() => ({}))).resetAt).toBe(resetAt && Date.parse(resetAt));
     dispose();
   }
 });
@@ -161,48 +235,54 @@ test("a typed quota failure resumes at its retryAfterMs, whatever its text says"
     // Without it, the text still gives the reset.
     [message, undefined, Date.parse("2026-12-10T14:20:00.000Z")],
   ] as const) {
-    await rm(stateFile(), { force: true });
+    delete (globalThis as Record<symbol, unknown>)[sharedKey];
+    logs = [];
     const { fail, dispose } = await fixture();
     await fail(text, now, { type: "provider.quota", status: 429, ...(retryAfterMs && { retryAfterMs }) });
-    expect((await pending()).ses_1.resetAt).toBe(resetAt);
+    await logged(/Will resume/);
+    expect((await pending()).resetAt).toBe(resetAt);
     dispose();
   }
 });
 
 test("a resume due while the machine slept runs soon after it wakes", async () => {
-  const { prompts, fail, dispose } = await fixture();
+  const { fail, dispose } = await fixture();
   await fail(message);
+  await logged(/Will resume/);
   // Timers stop while suspended: the wall clock jumps past the reset while they barely move.
   setSystemTime(new Date(now + 3 * 3_600_000));
   await advance(60_000);
-  expect(prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send()]);
   dispose();
 });
 
-test("a prompt sent after the failure cancels the resume", async () => {
-  const { prompts, fail, enqueue, dispose } = await fixture();
-  await fail(message);
-  // Neither an earlier prompt nor OpenCode's own synthetic items count as someone continuing it.
-  await enqueue("user", now - 1);
-  await enqueue("synthetic", now + 1);
-  expect(Object.keys(await pending())).toEqual(["ses_1"]);
-  await enqueue("user", now + 1);
-  expect(await pending()).toEqual({});
-  await advance(82 * 60_000);
-  expect(prompts).toEqual([]);
-  dispose();
+test("a thread continued, archived, settled or waiting on a question since its limit is not resumed", async () => {
+  for (const thread of [
+    // Someone continued it, or T3 recovered it itself, and the new run is still going or done.
+    { status: "running", latestRunId: "run_2", activeRunId: "run_2" },
+    { status: "completed", latestRunId: "run_2", activeRunId: null },
+    // The new run hit the limit again; its own failure schedules its own resume.
+    { status: "failed", latestRunId: "run_2", activeRunId: null },
+    { status: "failed", latestRunId: "run_1", activeRunId: null, archived: true },
+    { status: "failed", latestRunId: "run_1", activeRunId: null, settled: true },
+    // T3 would take the message as the answer.
+    { status: "failed", latestRunId: "run_1", activeRunId: null, pendingRequestCount: 1 },
+  ]) {
+    logs = [];
+    await answer({ status: "failed", latestRunId: "run_1", activeRunId: null });
+    await save("ses_1.json", entry());
+    const { dispose } = await fixture();
+    await answer(thread);
+    await advance(30_000);
+    await logged(/Skipped resuming thread thread_1/);
+    expect(await sends()).toEqual([]);
+    expect(await files()).toEqual([]);
+    dispose();
+  }
 });
 
-test("an empty turn OpenCode runs right after the failure does not cancel the resume", async () => {
-  const { info, prompts, fail, dispose } = await fixture();
-  await fail(message);
-  Object.assign(info, { outcome: "succeeded", time: { busy: now + 5, idle: now + 7 } });
-  await advance(81 * 60_000);
-  expect(prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
-  dispose();
-});
-
-test("other failures, subagents and other providers are ignored", async () => {
+test("other failures, subagents, other providers and sessions no thread shows are ignored", async () => {
   for (const [session, text, error] of [
     [{}, "Provider returned 500", {}],
     // An empty balance is quota too, but it never resets.
@@ -210,20 +290,29 @@ test("other failures, subagents and other providers are ignored", async () => {
     [{ parentID: "ses_0" }, message, {}],
     [{ model: { providerID: "anthropic", id: "opus" } }, message, {}],
     [{ model: undefined }, message, {}],
+    // T3 runs sessions of its own, such as for titles.
+    [{ id: "ses_2" }, message, {}],
+    // Which of two threads to continue is a guess.
+    [{ id: "ses_4" }, message, {}],
   ] as const) {
     const { fail, dispose } = await fixture(session);
     await fail(text, Date.now(), error);
-    await expect(pending()).rejects.toThrow();
+    expect(await files()).toEqual([]);
+    expect(await calls()).toEqual([]);
     dispose();
   }
+  expect(logs).toEqual([]);
 });
 
 test("a failure seen by several OpenCode instances is resumed once", async () => {
   const a = await fixture();
   const b = await fixture();
   await Promise.all([a.fail(message, now), b.fail(message, now)]);
+  await logged(/Will resume/);
   await advance(81 * 60_000);
-  expect([...a.prompts, ...b.prompts]).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
+  await logged(/Resumed thread thread_1/);
+  await settle();
+  expect(await calls()).toEqual([`thread show thread_1 --messages 0 --json --base-dir ${base}`, `thread show thread_1 --messages 0 --json --base-dir ${base}`, send()]);
   a.dispose();
   b.dispose();
 });
@@ -232,60 +321,142 @@ test("another instance resumes a failure after the instance that saw it is dispo
   const a = await fixture();
   const b = await fixture();
   await a.fail(message, now);
+  await logged(/Will resume/);
   a.dispose();
   await advance(81 * 60_000);
-  expect(b.prompts).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send()]);
   b.dispose();
 });
 
-const saved = (t3 = t3Id) => ({ ses_1: { resetAt: now - 3_600_000, failedAt: now - 7_200_000, t3 } });
-
-async function save(entries: object, server = self) {
-  await mkdir(join(state, "opencode-limit-resume"), { recursive: true });
-  await writeFile(stateFile(server), JSON.stringify(entries));
-}
-
-test("pending resumes survive a plugin reload and run once across instances", async () => {
-  await save(saved());
+test("a later OpenCode server resumes what earlier ones saved or left half done", async () => {
+  // A dead server's claim goes back and is resumed; its partial write is removed.
+  const dead = `${process.pid}-1`;
+  await save("ses_1.json", entry());
+  await save(`ses_3.json.${dead}.0123abcd.claim`, entry({ thread: "thread_3" }));
+  await save(`ses_3.json.${dead}.0123abcd.tmp`, entry({ thread: "thread_3" }));
   const a = await fixture();
   const b = await fixture();
   await advance(29_000);
-  expect([...a.prompts, ...b.prompts]).toEqual([]);
+  expect(await sends()).toEqual([]);
   await advance(1_000);
-  expect([...a.prompts, ...b.prompts]).toEqual([{ sessionID: "ses_1", text: "Continue where you left off." }]);
-  expect(await pending()).toEqual({});
+  // The fake CLI records a send before the plugin removes its claim, so wait for the plugin's own word.
+  await until(async () => logs.filter((line) => /Resumed thread/.test(line)).length === 2);
+  await settle();
+  expect((await sends()).sort()).toEqual([send(), send("thread_3")]);
+  expect(await files()).toEqual([]);
   a.dispose();
   b.dispose();
 });
 
-test("resumes from an OpenCode server that exited are dropped", async () => {
-  // The PID is live but started at another time, as after PID reuse.
-  await save(saved(), `${process.pid}-1`);
-  await writeFile(`${stateFile(`${process.pid}-1`)}.tmp`, "{");
-  const { prompts, dispose } = await fixture();
+test("claims of a live OpenCode server are left to it", async () => {
+  const live = await processId(launcher);
+  await save(`ses_1.json.${live}.0123abcd.claim`, entry());
+  const { dispose } = await fixture();
   await advance(60_000);
-  expect(prompts).toEqual([]);
-  await expect(pending(`${process.pid}-1`)).rejects.toThrow();
-  await expect(stat(`${stateFile(`${process.pid}-1`)}.tmp`)).rejects.toThrow();
+  expect(await calls()).toEqual([]);
+  expect(await files()).toEqual([`ses_1.json.${live}.0123abcd.claim`]);
   dispose();
 });
 
-test("resumes owned by another running OpenCode server are left to it", async () => {
-  const other = await processId(launcher);
-  await save(saved(), other);
-  const { prompts, dispose } = await fixture();
+test("a failed T3 CLI call is retried, then dropped", async () => {
+  await writeFile(join(fake, "send-status"), "1");
+  await save("ses_1.json", entry());
+  const { dispose } = await fixture();
+  await advance(30_000);
+  await logged(/Could not resume thread thread_1; retrying in 5 minutes/);
+  expect((await pending()).attempts).toBe(1);
+
+  await writeFile(join(fake, "send-status"), "0");
+  await advance(5 * 60_000);
+  await logged(/Resumed thread thread_1/);
+  expect(await files()).toEqual([]);
+  dispose();
+
+  logs = [];
+  await writeFile(join(fake, "send-status"), "1");
+  await save("ses_1.json", entry({ attempts: 11 }));
+  const again = await fixture();
+  await advance(30_000);
+  await logged(/Dropped the resume for thread thread_1 after 12 failed attempts/);
+  expect(await files()).toEqual([]);
+  again.dispose();
+});
+
+test("a T3 CLI call that hangs is stopped with what it started, then retried", async () => {
+  await writeFile(join(fake, "send-hang"), "");
+  await save("ses_1.json", entry());
+  const { dispose } = await fixture();
+  await advance(30_000);
+  // Hanging, with what it started running and the marker that makes it hang consumed.
+  await until(async () => !(await exists(join(fake, "send-hang"))));
   await advance(60_000);
-  expect(prompts).toEqual([]);
-  expect(await pending(other)).toEqual(saved());
+  await logged(/Could not resume thread thread_1; retrying in 5 minutes/);
+  await advance(5 * 60_000);
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send(), send()]);
+  const pid = async (name: string) => Number(await readFile(join(fake, name), "utf8"));
+  const alive = (pid: number) => existsSync(`/proc/${pid}`) && !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+  // What stayed in the group is stopped; what left it no longer holds the call up.
+  expect(alive(await pid("grouped"))).toBe(false);
+  process.kill(await pid("escaped"), "SIGKILL");
   dispose();
 });
 
-test("a resume is dropped once the T3 server that saw the failure is gone", async () => {
-  await save(saved(`${t3.pid}-1`));
-  const { prompts, dispose } = await fixture();
+test("finding the thread of a limited session is retried", async () => {
+  await writeFile(join(fake, "show-fail"), "");
+  const { fail, dispose } = await fixture();
+  await fail(message);
+  // The retry's timer starts once the failed call returns; step the clock until it has run.
+  await until(() => {
+    jest.advanceTimersByTime(1_000);
+    return logs.some((line) => /Will resume thread thread_1/.test(line));
+  });
+  expect(Date.now() - now).toBeGreaterThanOrEqual(10_000);
+  expect((await pending()).run).toBe("run_1");
+  dispose();
+});
+
+test("unreadable and long-overdue saved resumes are cleared", async () => {
+  await mkdir(dir(), { recursive: true });
+  await writeFile(stateFile(), "{");
+  await save("ses_3.json", entry({ thread: "thread_3", baseDir: join(root, "gone-t3"), resetAt: now - 46 * 24 * 3_600_000 }));
+  const { dispose } = await fixture();
+  await logged(/Dropped the resume for thread thread_3: it was due long ago/);
+  await logged(/Set aside .*ses_1\.json, which holds no resume/);
   await advance(60_000);
-  expect(prompts).toEqual([]);
-  expect(await pending()).toEqual({});
+  expect(await calls()).toEqual([]);
+  expect(await files()).toEqual(["ses_1.json.corrupt"]);
+  dispose();
+});
+
+test("a resume replaced by a later failure waits for the later reset", async () => {
+  const { fail, dispose } = await fixture();
+  await fail(message);
+  await logged(/Will resume/);
+  // Another OpenCode server saw the thread hit its limit again, with a later reset.
+  const later = Date.parse("2026-12-10T16:00:00.000Z");
+  await save("ses_1.json", entry({ run: "run_2", resetAt: later, failedAt: now + 1 }));
+  await advance(81 * 60_000);
+  await settle();
+  expect(await sends()).toEqual([]);
+  expect((await pending()).resetAt).toBe(later);
+
+  await answer({ status: "failed", latestRunId: "run_2", activeRunId: null });
+  setSystemTime(new Date(later + 60_000));
+  await advance(60_000);
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send()]);
+  dispose();
+});
+
+test("resumes for another T3's threads are left to it", async () => {
+  await save("ses_1.json", entry({ baseDir: join(root, "other-t3") }));
+  const { dispose } = await fixture();
+  await advance(60_000);
+  await settle();
+  expect(await calls()).toEqual([]);
+  expect(await pending()).toEqual(entry({ baseDir: join(root, "other-t3") }));
   dispose();
 });
 
@@ -293,21 +464,24 @@ test("an OpenCode server T3 does not run never resumes", async () => {
   // Started directly by another process, by a launcher that is not T3's, or left by a crashed T3 server.
   for (const parent of [process.pid, otherLauncher, impostorLauncher, orphan.pid!]) {
     setParent(parent);
-    await save(saved());
-    const { prompts, fail, dispose } = await fixture();
+    await save("ses_1.json", entry());
+    const { fail, dispose } = await fixture();
     await fail(message);
     await advance(82 * 60_000);
-    expect(prompts).toEqual([]);
-    expect(await pending()).toEqual(saved());
+    expect(await calls()).toEqual([]);
+    expect(await pending()).toEqual(entry());
     expect(dispose).toBeUndefined();
   }
 });
 
-test("a server T3 stops running before the reset does not resume", async () => {
-  const { prompts, fail, dispose } = await fixture();
+test("a server T3 stops running before the reset leaves the resume to the next one", async () => {
+  const { fail, dispose } = await fixture();
   await fail(message);
+  await logged(/Will resume/);
   setParent(orphan.pid!);
   await advance(81 * 60_000);
-  expect(prompts).toEqual([]);
+  await settle();
+  expect(await sends()).toEqual([]);
+  expect((await pending()).thread).toBe("thread_1");
   dispose();
 });

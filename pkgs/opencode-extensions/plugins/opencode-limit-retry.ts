@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { link, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -15,23 +16,40 @@ const resettableLimits = new Set([
 
 // The claude-agent driver fails a spent Claude plan as provider.quota, with the reset in retryAfterMs when Claude
 // Code reported one, and Claude Code's own limit text. T3 shows the failed turn as usage-limited but cannot read
-// the reset, so this plugin resumes it instead. An empty balance is quota too, answered with 402; it never resets.
+// the reset, so this plugin asks T3 to continue the thread then. An empty balance is quota too, answered with
+// 402; it never resets.
 const claudeUsageLimit = /You've hit your [^\n]*limit|Claude Code subscription limit reached/;
 const resumeText = "Continue where you left off.";
 const resumeGraceMs = 60_000;
-// Give T3 time to attach to the session after OpenCode starts before an overdue resume runs.
+// Give a T3 server that just started OpenCode time to settle before an overdue resume runs.
 const minimumDelayMs = 30_000;
 // Timers run on a clock that stops while the machine sleeps, so a long wait is checked against the wall
 // clock at least this often.
 const checkMs = 60_000;
+// A T3 CLI call that fails is retried this often, this many times, before the resume is dropped.
+const retryMs = 5 * 60_000;
+const maxAttempts = 12;
+const cliTimeoutMs = 60_000;
+// Finding the thread of a limited session is retried this many times, this often.
+const lookupAttempts = 3;
+const lookupRetryMs = 10_000;
+// A reset Claude names that passed this recently means the limit outlasted it a little; it is retried in
+// justPassedRetryMs rather than read as the same time tomorrow. Each retry that fails again is a failed turn
+// in the thread, so they are spaced out.
+const justPassedMs = 60 * 60_000;
+const justPassedRetryMs = 15 * 60_000;
 const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-// Pending resumes live in one file per OpenCode server, named by its process identity. `t3` identifies
-// the T3 server that started it.
-type Pending = { resetAt: number; failedAt: number; t3: string };
+// One file per limited session, in a durable per-user directory, so a resume survives T3 and OpenCode
+// restarts and reboots. `run` is the T3 run that hit the limit: the resume runs only while T3 still shows
+// the thread failed on that run, so a thread continued any other way is never resumed twice.
+type Pending = { thread: string; run: string; baseDir: string; resetAt: number; failedAt: number; attempts?: number };
 type Arm = (sessionID: string, entry: Pending) => void;
-type Shared = { claims: Map<string, symbol>; lock: Promise<unknown>; instances: Set<Arm> };
-const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v2");
+// `queues` runs one session's tracking in order, so an older failure never overwrites a newer one.
+type Shared = { tracked: Set<string>; instances: Set<Arm>; queues: Map<string, Promise<unknown>> };
+const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v3");
+// An entry, or a claim or partial write of it by the OpenCode server `<pid>-<start time>`.
+const sessionFile = /^(ses_\w+)\.json(?:\.(\d+-\d+)\.\w+\.(claim|tmp))?$/;
 
 // A PID with its start time, which a later process cannot reuse.
 async function processInfo(pid: number) {
@@ -39,22 +57,79 @@ async function processInfo(pid: number) {
     const [stat, cmdline] = await Promise.all([readFile(`/proc/${pid}/stat`, "utf8"), readFile(`/proc/${pid}/cmdline`, "utf8")]);
     // Fields after the parenthesized command name start at field 3: PPid is field 4, start time field 22.
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    return { id: `${pid}-${fields[19]}`, parent: Number(fields[1]), args: cmdline.split("\0") };
+    return { pid, id: `${pid}-${fields[19]}`, parent: Number(fields[1]), args: cmdline.split("\0").slice(0, -1) };
   } catch {
     return undefined;
   }
 }
 
-// A separately started OpenCode shares this config, but T3 would not see turns it runs. Only a server whose
-// parent is T3's `t3 __process-launcher`, itself run by a live `t3 serve`, resumes sessions. The launcher outlives a
-// crashed T3 server, and the next T3 server stops the orphaned OpenCode without attaching to it.
+const isAlive = async (id: string) => (await processInfo(Number(id.split("-")[0])))?.id === id;
+
+// A separately started OpenCode shares this config, but its sessions are not T3 threads. Only a server whose
+// parent is T3's `t3 __process-launcher`, itself run by a live `t3 serve`, resumes threads, through that T3.
+// The launcher outlives a crashed T3 server, and the next T3 server stops the orphaned OpenCode.
 async function t3Server() {
-  const runsT3 = ({ args }: { args: string[] }, command: string) => basename(args[0]) === "t3" && args.includes(command);
+  const runsT3 = ({ args }: { args: string[] }, command: string) => basename(args[0] ?? "") === "t3" && args.includes(command);
   const launcher = await processInfo(process.ppid);
   if (launcher === undefined || !runsT3(launcher, "__process-launcher")) return undefined;
   const t3 = await processInfo(launcher.parent);
-  return t3 !== undefined && runsT3(t3, "serve") ? t3.id : undefined;
+  if (t3 === undefined || !runsT3(t3, "serve") || !t3.args[0].startsWith("/")) return undefined;
+  // The CLI finds the server by its data directory: `--base-dir`, else T3CODE_HOME, else ~/.t3.
+  const flag = t3.args.findIndex((arg) => arg === "--base-dir" || arg.startsWith("--base-dir="));
+  const fromFlag = flag < 0 ? undefined : t3.args[flag].includes("=") ? t3.args[flag].slice("--base-dir=".length) : t3.args[flag + 1];
+  const environ = fromFlag ? "" : await readFile(`/proc/${t3.pid}/environ`, "utf8").catch(() => "");
+  const baseDir = fromFlag || /(?:^|\0)T3CODE_HOME=([^\0]+)/.exec(environ)?.[1] || join(homedir(), ".t3");
+  return { cli: t3.args[0], baseDir };
 }
+
+// T3 keeps which OpenCode session backs which thread only in its own state database.
+function threadOf(baseDir: string, sessionID: string) {
+  const db = new Database(join(baseDir, "userdata/statev2.sqlite"), { readonly: true });
+  try {
+    // T3 writes the database meanwhile.
+    db.run("PRAGMA busy_timeout = 5000");
+    const rows = db
+      .query(
+        "select distinct thread_id from orchestration_v2_projection_provider_threads where json_extract(payload_json, '$.nativeThreadRef.driver') = 'opencode' and json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? and thread_id is not null",
+      )
+      .all(sessionID) as { thread_id: string }[];
+    return rows.length === 1 ? rows[0].thread_id : undefined;
+  } finally {
+    db.close();
+  }
+}
+
+async function t3Cli(cli: string, baseDir: string, ...args: string[]) {
+  // In its own process group, so a timeout also stops anything it started that would hold its output open.
+  const child = Bun.spawn([cli, ...args, "--base-dir", baseDir], { env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
+  // Something that left the group can still hold the output open, so the call gives up whether or not it ends.
+  let timeout: Timer | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {}
+      reject(new Error(`t3 ${args.slice(0, 2).join(" ")} timed out after ${cliTimeoutMs} ms`));
+    }, cliTimeoutMs);
+  });
+  const [out, err, code] = await Promise.race([
+    Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]),
+    expired,
+  ]).finally(() => clearTimeout(timeout));
+  if (code !== 0) throw new Error(`t3 ${args.slice(0, 2).join(" ")} exited with ${code}: ${(err || out).trim().slice(0, 500)}`);
+  return out;
+}
+
+type ThreadState = {
+  status: string;
+  latestRunId: string | null;
+  activeRunId: string | null;
+  pendingRequestCount?: number;
+  archived?: boolean;
+  settled?: boolean;
+};
+const showThread = async (cli: string, baseDir: string, thread: string) =>
+  (JSON.parse(await t3Cli(cli, baseDir, "thread", "show", thread, "--messages", "0", "--json")) as { thread: ThreadState }).thread;
 
 function validDelay(delay: number | undefined) {
   return delay !== undefined && delay > 0 && delay <= maxResetDelayMs ? delay : 0;
@@ -95,6 +170,9 @@ function humanResetAt(message: string, now: number) {
     const month = monthName === undefined ? today.month : months.indexOf(monthName.toLowerCase());
     if (month < 0) return undefined;
     let at = zonedTime(zone, today.year, month, monthName === undefined ? today.day : Number(day), hour24, Number(minute ?? 0));
+    // A time alone may name yesterday's reset when the limit outlasted it past midnight.
+    const passed = monthName === undefined && at > now ? zonedTime(zone, today.year, month, today.day - 1, hour24, Number(minute ?? 0)) : at;
+    if (passed <= now && now - passed < justPassedMs) return now + justPassedRetryMs;
     if (at <= now && monthName === undefined) at = zonedTime(zone, today.year, month, today.day + 1, hour24, Number(minute ?? 0));
     else if (at <= now) at = zonedTime(zone, today.year + 1, month, Number(day), hour24, Number(minute ?? 0));
     return at;
@@ -134,90 +212,145 @@ export default Plugin.define({
       event.decision = { retry: true, delay: Math.max(delay, event.decision.retry ? event.decision.delay : 0) };
     }, { providerID: "opencode" });
 
-    const t3 = await t3Server();
     const self = (await processInfo(process.pid))?.id;
-    if (t3 === undefined || self === undefined) return;
+    const home = await t3Server();
+    if (home === undefined || self === undefined) return;
 
-    // A per-user directory: a shared one like /tmp would let another user plant the files written here.
-    const dir = process.env.XDG_RUNTIME_DIR
-      ? join(process.env.XDG_RUNTIME_DIR, "opencode-limit-resume")
-      : join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/limit-resume");
-    const file = join(dir, `${self}.json`);
+    const dir = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/limit-resume");
+    const path = (sessionID: string) => join(dir, `${sessionID}.json`);
     // OpenCode loads this plugin once per project instance, and every instance sees every session's events.
-    const shared = ((globalThis as Record<symbol, Shared>)[sharedKey] ??= {
-      claims: new Map(),
-      lock: Promise.resolve(),
-      instances: new Set(),
-    });
-    const token = Symbol("instance");
+    const shared = ((globalThis as Record<symbol, Shared>)[sharedKey] ??= { tracked: new Set(), instances: new Set(), queues: new Map() });
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const controller = new AbortController();
+    const due = (entry: Pending) => entry.resetAt + resumeGraceMs <= Date.now();
+    const unique = () => `${self}.${crypto.randomUUID().replaceAll("-", "")}`;
 
-    const read = async (path = file): Promise<Record<string, Pending>> => {
+    // Written whole and renamed into place, so a reader never sees a partial entry.
+    // Named after the entry, so the next server removes it if this one exits mid-write.
+    const write = async (sessionID: string, file: string, entry: Pending) => {
+      const temporary = `${path(sessionID)}.${unique()}.tmp`;
+      await writeFile(temporary, JSON.stringify(entry, null, 2));
+      await rename(temporary, file);
+    };
+
+    // Undefined once another instance took the file. A file no entry parses from is set aside once.
+    const read = async (file: string) => {
+      let text: string;
       try {
-        return JSON.parse(await readFile(path, "utf8"));
+        text = await readFile(file, "utf8");
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
         throw error;
       }
+      try {
+        return JSON.parse(text) as Pending;
+      } catch (error) {
+        await rename(file, `${file}.corrupt`).then(
+          () => console.error(`[limit-retry] Set aside ${file}, which holds no resume`, error),
+          (error) => {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          },
+        );
+        return undefined;
+      }
     };
 
-    // Only this server writes its file; the lock orders its plugin instances. `change` reports whether it
-    // changed anything, and the file is written only then.
-    const update = (change: (all: Record<string, Pending>) => boolean) => {
-      const run = shared.lock.then(async () => {
-        const all = await read();
-        if (!change(all)) return false;
-        await mkdir(dir, { recursive: true });
-        await writeFile(`${file}.tmp`, JSON.stringify(all, null, 2));
-        await rename(`${file}.tmp`, file);
-        return true;
+    const armAll = (sessionID: string, entry: Pending) => {
+      for (const armIn of shared.instances) armIn(sessionID, entry);
+    };
+
+    // Puts a claimed entry back unless a newer failure has already saved one, and arms whichever is saved.
+    const release = async (claim: string, sessionID: string) => {
+      await link(claim, path(sessionID)).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       });
-      shared.lock = run.catch(() => {});
-      return run;
+      await unlink(claim);
+      const entry = await read(path(sessionID));
+      if (entry?.baseDir === home.baseDir) armAll(sessionID, entry);
     };
 
-    const resume = async (sessionID: string, entry: Pending) => {
+    const resume = async (sessionID: string) => {
       timers.delete(sessionID);
-      // Every instance arms the entry; the first one to remove it does the resume.
-      const owned = await update((all) => {
-        // An instance disposed while it waited for the lock leaves the resume to a live one.
-        if (controller.signal.aborted || all[sessionID]?.failedAt !== entry.failedAt) return false;
-        delete all[sessionID];
-        return true;
-      });
-      if (!owned) return;
-      if ((await t3Server()) !== entry.t3) {
-        console.warn(`[limit-retry] Skipped resuming ${sessionID}: T3 no longer runs this OpenCode server`);
+      if (controller.signal.aborted) return;
+      const t3 = await t3Server();
+      const seen = await read(path(sessionID));
+      // Another T3's entry, or any entry once T3 stopped running this server, stays as it is for its owner.
+      if (seen === undefined || t3 === undefined || t3.baseDir !== seen.baseDir) return;
+      // A newer failure replaced the entry this timer was armed for.
+      if (!due(seen)) return arm(sessionID, seen);
+      // Every instance of the server arms the entry; the one whose rename succeeds owns it.
+      const claim = `${path(sessionID)}.${unique()}.claim`;
+      try {
+        await rename(path(sessionID), claim);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      const entry = await read(claim);
+      if (entry === undefined) return;
+      if (!due(entry) || entry.baseDir !== t3.baseDir) return release(claim, sessionID);
+      let resumed: boolean;
+      try {
+        const thread = await showThread(t3.cli, t3.baseDir, entry.thread);
+        resumed =
+          thread.status === "failed" &&
+          thread.latestRunId === entry.run &&
+          // T3 would take the message as the answer to a question the thread is waiting on.
+          !thread.pendingRequestCount &&
+          !thread.archived &&
+          !thread.settled;
+        // A send that timed out after T3 took it started a new run, so its retry finds the thread continued.
+        if (resumed) await t3Cli(t3.cli, t3.baseDir, "thread", "send", entry.thread, resumeText);
+      } catch (error) {
+        const attempts = (entry.attempts ?? 0) + 1;
+        if (attempts >= maxAttempts) {
+          await unlink(claim);
+          console.error(`[limit-retry] Dropped the resume for thread ${entry.thread} after ${attempts} failed attempts`, error);
+          return;
+        }
+        // Retried as if the limit reset then.
+        await write(sessionID, claim, { ...entry, attempts, resetAt: Math.max(entry.resetAt, Date.now() + retryMs - resumeGraceMs) });
+        await release(claim, sessionID);
+        console.error(`[limit-retry] Could not resume thread ${entry.thread}; retrying in ${retryMs / 60_000} minutes`, error);
         return;
       }
-      // A prompt sent after the failure already cancelled the entry. The session's outcome is no signal:
-      // OpenCode can run an empty, "succeeded" turn right after the failure.
-      if ((await ctx.session.get({ sessionID }).catch(() => undefined)) === undefined) {
-        console.warn(`[limit-retry] Skipped resuming ${sessionID}: it no longer exists`);
-        return;
-      }
-      await ctx.session.prompt({ sessionID, text: resumeText });
-      console.warn(`[limit-retry] Resumed ${sessionID} after its Claude usage limit reset`);
+      await unlink(claim);
+      console.warn(
+        resumed
+          ? `[limit-retry] Resumed thread ${entry.thread} after its Claude usage limit reset`
+          : `[limit-retry] Skipped resuming thread ${entry.thread}: it was continued, archived, settled or is waiting on a question`,
+      );
     };
 
     const arm: Arm = (sessionID, entry) => {
+      // A resume that awaited past this instance's dispose must not leave a timer behind.
+      if (controller.signal.aborted) return;
       clearTimeout(timers.get(sessionID));
-      const due = Math.max(entry.resetAt + resumeGraceMs, Date.now() + minimumDelayMs);
+      const at = Math.max(entry.resetAt + resumeGraceMs, Date.now() + minimumDelayMs);
       const wait = () => {
-        const left = due - Date.now();
+        const left = at - Date.now();
         if (left > 0) return void timers.set(sessionID, setTimeout(wait, Math.min(left, checkMs)));
-        resume(sessionID, entry).catch((error) => console.error(`[limit-retry] Could not resume ${sessionID}`, error));
+        resume(sessionID).catch((error) => console.error(`[limit-retry] Could not resume ${sessionID}`, error));
       };
       wait();
     };
 
+    // T3 may be busy writing its database or slow to answer; a lookup that keeps failing loses the resume.
+    const lookup = async (t3: { cli: string; baseDir: string }, sessionID: string) => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const thread = threadOf(t3.baseDir, sessionID);
+          return thread === undefined ? undefined : { thread, state: await showThread(t3.cli, t3.baseDir, thread) };
+        } catch (error) {
+          if (attempt === lookupAttempts) throw error;
+          await new Promise((resolve) => setTimeout(resolve, lookupRetryMs));
+        }
+      }
+    };
+
     const track = async (sessionID: string, error: { message: string; retryAfterMs?: number }, failedAt: number) => {
-      const claim = `${sessionID}:${failedAt}`;
-      if (shared.claims.has(claim)) return;
-      shared.claims.set(claim, token);
       const session = await ctx.session.get({ sessionID });
-      // A subagent's failure belongs to its parent turn, which T3 resumes as a whole.
+      // A subagent's failure belongs to its parent turn, which is resumed as a whole.
       if (session.parentID !== undefined) return;
       if (session.model?.providerID !== "claude-agent") return;
       const resetAt = claudeResetAt(error.message, failedAt, error.retryAfterMs, Date.now());
@@ -225,62 +358,70 @@ export default Plugin.define({
         console.warn(`[limit-retry] No usable reset time in Claude's usage-limit failure for ${sessionID}; not resuming it: ${error.message}`);
         return;
       }
-      const entry = { resetAt, failedAt, t3 };
-      await update((all) => {
-        all[sessionID] = entry;
-        return true;
-      });
+      const t3 = await t3Server();
+      if (t3 === undefined) return;
+      // T3 also runs OpenCode sessions of its own, such as for titles, that no thread shows.
+      const found = await lookup(t3, sessionID);
+      if (found === undefined) return;
+      const run = found.state.activeRunId ?? found.state.latestRunId;
+      if (run === null) throw new Error(`thread ${found.thread} has no run`);
+      const entry = { thread: found.thread, run, baseDir: t3.baseDir, resetAt, failedAt };
+      await mkdir(dir, { recursive: true });
+      await write(sessionID, path(sessionID), entry);
       // Any surviving instance can resume it if OpenCode disposes this one.
-      for (const armIn of shared.instances) armIn(sessionID, entry);
-      console.warn(`[limit-retry] Will resume ${sessionID} after ${new Date(resetAt).toISOString()}`);
+      armAll(sessionID, entry);
+      console.warn(`[limit-retry] Will resume thread ${found.thread} after ${new Date(resetAt).toISOString()}`);
+    };
+
+    // Once per failure across instances, and one failure of a session at a time, so the newest is saved last.
+    const trackOnce = (sessionID: string, error: { message: string; retryAfterMs?: number }, failedAt: number) => {
+      const key = `${sessionID}:${failedAt}`;
+      if (shared.tracked.has(key)) return;
+      shared.tracked.add(key);
+      const tracking = (shared.queues.get(sessionID) ?? Promise.resolve())
+        .then(() => track(sessionID, error, failedAt))
+        .catch((error) => console.error(`[limit-retry] Could not schedule a resume for ${sessionID}`, error))
+        .finally(() => {
+          if (shared.queues.get(sessionID) === tracking) shared.queues.delete(sessionID);
+        });
+      shared.queues.set(sessionID, tracking);
     };
 
     shared.instances.add(arm);
-    // A plugin reload keeps this server's resumes. A server that exited took T3's attachment with it.
-    try {
-      for (const [sessionID, entry] of Object.entries(await read())) arm(sessionID, entry);
-    } catch (error) {
-      console.error("[limit-retry] Could not read pending resumes", error);
-    }
-    // Under the lock, so only the first instance finds and reports each dead server's file.
-    await (shared.lock = shared.lock.then(async () => {
-      for (const name of await readdir(dir).catch(() => [])) {
-        const id = /^(\d+-\d+)\.json(\.tmp)?$/.exec(name)?.[1];
-        if (id === undefined || id === self || (await processInfo(Number(id.split("-")[0])))?.id === id) continue;
-        const path = join(dir, name);
-        try {
-          if (!name.endsWith(".tmp")) {
-            for (const sessionID of Object.keys(await read(path))) {
-              console.warn(`[limit-retry] Dropped the resume for ${sessionID}: the OpenCode server that saw its usage limit exited`);
-            }
-          }
-        } catch (error) {
-          console.error(`[limit-retry] Could not read ${path}`, error);
+    // Resumes saved before this load, by this or an earlier OpenCode server. Claims and partial writes of a
+    // server that exited go back or away, and entries no T3 resumed within the longest reset expire.
+    for (const name of await readdir(dir).catch(() => [])) {
+      const [, sessionID, owner, kind] = sessionFile.exec(name) ?? [];
+      if (sessionID === undefined) continue;
+      const file = join(dir, name);
+      try {
+        if (owner !== undefined) {
+          if (owner === self || (await isAlive(owner))) continue;
+          if (kind === "claim") await release(file, sessionID);
+          else await rm(file, { force: true });
+          continue;
         }
-        await rm(path, { force: true });
+        const entry = await read(file);
+        if (entry === undefined) continue;
+        if (entry.resetAt + maxResetDelayMs < Date.now()) {
+          await rm(file, { force: true });
+          console.warn(`[limit-retry] Dropped the resume for thread ${entry.thread}: it was due long ago`);
+        } else if (entry.baseDir === home.baseDir) arm(sessionID, entry);
+      } catch (error) {
+        // Several instances clean up at once; the others find the file already gone.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[limit-retry] Could not load ${name}`, error);
       }
-    }).catch((error) => console.error("[limit-retry] Could not remove dead servers' resumes", error)));
+    }
 
-    // Older failures replayed by the subscription predate this plugin, or are already in the state file.
+    // Older failures replayed by the subscription predate this plugin, or are already saved.
     const loadedAt = Date.now();
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-        // Someone, or T3 itself, continued the session after the failure, so it needs no resume from here.
-        if (event.type === "session.inbox.enqueued" && event.data.item.type === "user") {
-          const { sessionID } = event.data;
-          await update((all) => {
-            if (!(all[sessionID]?.failedAt < event.created)) return false;
-            delete all[sessionID];
-            return true;
-          }).catch((error) => console.error(`[limit-retry] Could not cancel the resume for ${sessionID}`, error));
-          continue;
-        }
         if (event.type !== "session.execution.failed" || event.created < loadedAt - minimumDelayMs) continue;
         const { error } = event.data;
         if (!(error.type === "provider.quota" && error.status !== 402) && !claudeUsageLimit.test(error.message)) continue;
-        await track(event.data.sessionID, error, event.created).catch((error) =>
-          console.error(`[limit-retry] Could not schedule a resume for ${event.data.sessionID}`, error),
-        );
+        // Not awaited: the T3 CLI call would hold up every later event.
+        trackOnce(event.data.sessionID, error, event.created);
       }
     })().catch((error) => {
       if (!controller.signal.aborted) console.error("[limit-retry] Event subscription failed", error);
@@ -291,7 +432,6 @@ export default Plugin.define({
       shared.instances.delete(arm);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
-      for (const [claim, owner] of shared.claims) if (owner === token) shared.claims.delete(claim);
     };
   },
 });
