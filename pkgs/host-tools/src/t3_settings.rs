@@ -962,6 +962,76 @@ fn warn_live_unknown_fields(
     Ok(())
 }
 
+/// Managed client and server keys, as `section.key`, that the installed T3
+/// build never references. T3 stops writing a retired setting, but older
+/// bundles and hosts still carry it; dropping it here lets capture remove it
+/// from the bundle and apply remove it from live files instead of keeping it
+/// alive forever. Without an installed runtime nothing counts as retired.
+fn retired_fields(policy: &Policy, base_dir: &Path) -> Result<BTreeSet<String>> {
+    let Some(version) = read_server_runtime(&base_dir.join("userdata/server-runtime.json"))?
+        .and_then(|runtime| runtime["serverVersion"].as_str().map(str::to_owned))
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let root = base_dir.join("runtime/versions").join(&version);
+    let mut sources = vec![root.join("t3")];
+    if let Ok(entries) = fs::read_dir(root.join("client/assets")) {
+        sources.extend(
+            entries
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "js")),
+        );
+    }
+    if !sources[0].is_file() || sources.len() == 1 {
+        eprintln!(
+            "warning: T3 {version} runtime code is missing under {}; cannot detect retired settings",
+            root.display()
+        );
+        return Ok(BTreeSet::new());
+    }
+    let mut managed = BTreeSet::new();
+    for section in ["client", "server"] {
+        for (key, rule) in policy.0[section].as_object().into_iter().flatten() {
+            if key != "*" && rule != &Value::Bool(false) {
+                managed.insert(key.as_str());
+            }
+        }
+    }
+    let pattern = managed
+        .iter()
+        .map(|key| regex::escape(key))
+        .collect::<Vec<_>>()
+        .join("|");
+    let pattern = regex::bytes::Regex::new(&format!(r"(?-u)\b(?:{pattern})\b"))?;
+    let mut referenced = BTreeSet::new();
+    for source in &sources {
+        let code = fs::read(source).with_context(|| format!("Reading {}", source.display()))?;
+        for found in pattern.find_iter(&code) {
+            referenced.insert(found.as_bytes().to_vec());
+        }
+    }
+    let mut retired = BTreeSet::new();
+    for section in ["client", "server"] {
+        for (key, rule) in policy.0[section].as_object().into_iter().flatten() {
+            if key != "*" && rule != &Value::Bool(false) && !referenced.contains(key.as_bytes()) {
+                eprintln!(
+                    "warning: T3 {version} no longer uses \"{section}.{key}\"; dropped from sync. Remove it from t3-settings-allowlist.json"
+                );
+                retired.insert(format!("{section}.{key}"));
+            }
+        }
+    }
+    Ok(retired)
+}
+
+fn drop_retired(retired: &BTreeSet<String>, client: &mut Value, server: &mut Value) {
+    for (section, value) in [("client", client), ("server", server)] {
+        if let Some(values) = value.as_object_mut() {
+            values.retain(|key, _| !retired.contains(&format!("{section}.{key}")));
+        }
+    }
+}
+
 // Legacy v1 comparison only. V2 snapshots retain every persisted value, and
 // reset absent managed keys on apply instead of guessing another build's defaults.
 fn prune_defaults(value: &mut Value, defaults: &Value) {
@@ -1017,6 +1087,7 @@ fn capture(
         &SettingsFile::read(dir.join("keybindings.json"), json!([]))?.value,
         "keybindings",
     )?;
+    drop_retired(&retired_fields(policy, base_dir)?, &mut client, &mut server);
     if version == 1
         && let Some(defaults) = defaults
     {
@@ -1496,6 +1567,7 @@ fn apply(
         &desktop.value,
         &keybindings.value,
     )?;
+    let retired = retired_fields(policy, base_dir)?;
     let mut left_absent =
         merge_client_settings(policy, &mut client.value, &bundle.client, remove_absent);
     left_absent |= policy.merge_section_with(
@@ -1513,6 +1585,7 @@ fn apply(
     let ids = restore_projects(&session, &bundle, home, dry_run)?;
     server = SettingsFile::read(dir.join("settings.json"), object())?;
     left_absent |= restore_server(policy, &mut server.value, &bundle, &ids, remove_absent)?;
+    drop_retired(&retired, &mut client.value, &mut server.value);
     configure_native_opencode(&mut server.value, home)?;
     if left_absent {
         eprintln!(
@@ -3155,6 +3228,60 @@ mod tests {
             ),
             Decision::ApplyBundle
         );
+    }
+
+    #[test]
+    fn settings_the_installed_t3_never_references_are_retired() {
+        let policy = Policy::new();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("userdata")).unwrap();
+        assert!(retired_fields(&policy, dir.path()).unwrap().is_empty());
+
+        fs::write(
+            dir.path().join("userdata/server-runtime.json"),
+            json!({"serverVersion": "1.0"}).to_string(),
+        )
+        .unwrap();
+        let root = dir.path().join("runtime/versions/1.0");
+        fs::create_dir_all(root.join("client/assets")).unwrap();
+        let keys = |section: &str| -> Vec<String> {
+            policy.0[section]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(key, rule)| *key != "*" && **rule != Value::Bool(false))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let client: Vec<_> = keys("client")
+            .into_iter()
+            .filter(|key| key != "sideThreadOpenTarget")
+            .collect();
+        let server: Vec<_> = keys("server")
+            .into_iter()
+            .filter(|key| key != "guestSharingEnabled")
+            .collect();
+        // A longer identifier does not keep a retired key alive.
+        fs::write(
+            root.join("client/assets/main.js"),
+            format!("{}:1,sideThreadOpenTargetLegacy:1", client.join(":1,")),
+        )
+        .unwrap();
+        fs::write(root.join("t3"), server.join("\0")).unwrap();
+
+        let retired = retired_fields(&policy, dir.path()).unwrap();
+        assert_eq!(
+            retired,
+            BTreeSet::from([
+                "client.sideThreadOpenTarget".to_owned(),
+                "server.guestSharingEnabled".to_owned()
+            ])
+        );
+        let mut client = json!({"sideThreadOpenTarget": "panel", "wordWrap": true});
+        let mut server = json!({"guestSharingEnabled": true, "addProjectBaseDirectory": "~"});
+        drop_retired(&retired, &mut client, &mut server);
+        assert_eq!(client, json!({"wordWrap": true}));
+        assert_eq!(server, json!({"addProjectBaseDirectory": "~"}));
     }
 
     #[test]

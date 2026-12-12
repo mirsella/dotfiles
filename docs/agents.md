@@ -93,6 +93,10 @@ agent-provider logins remain device-local.
 Capture and apply report unknown field paths without printing their values.
 Add a field to the allowlist to capture it, or set its rule to `false` to
 explicitly ignore it. Known exclusions do not produce warnings.
+A managed client or server key that the running T3 version's server binary
+and client assets never mention is retired. Capture leaves it out of the
+bundle, apply deletes it from live settings, and both warn so the entry can be
+removed from the allowlist.
 When a repository update adds new portable fields, rebuild the `t3-settings`
 helper before running `chezmoi apply` with the updated bundle.
 
