@@ -157,7 +157,6 @@
     "githubStarPromptDismissed": true,
     "guestSharingEnabled": true,
     "idleCompaction": "beforeCacheExpires",
-    "linkedEnvironmentsEnabled": true,
     "providerModelPreferences": {
       "acpRegistry_opencode": {
         "hiddenModels": [
