@@ -15,32 +15,38 @@ const ROOTS: [&str; 3] = ["hermes", "camofox", "hermes-browser-control"];
 pub(super) fn write(root: &Path, file: &mut fs::File) -> Result<()> {
     file.rewind()?;
     file.set_len(0)?;
-    ensure!(
-        Command::new("tar")
-            .args([
-                "--create",
-                "--gzip",
-                "--xattrs",
-                "--acls",
-                "--hard-dereference",
-                "--file=-",
-                "--directory",
-            ])
-            .arg(root)
-            .args([
-                "--exclude=hermes/.hermes/cache",
-                "--exclude=camofox/cache",
-                // Nix reinstalls these store symlinks after restore. Keep the
-                // validator strict for every owner-managed file and link.
-                "--exclude=hermes/.hermes/plugins/nix-managed-*",
-            ])
-            .args(ROOTS)
-            .stdout(Stdio::from(file.try_clone()?))
-            .status()?
-            .success(),
-        "Backup archive creation failed"
-    );
-    Ok(())
+    let status = Command::new("tar")
+        .args([
+            "--create",
+            "--gzip",
+            "--xattrs",
+            "--acls",
+            "--hard-dereference",
+            "--file=-",
+            "--directory",
+        ])
+        .arg(root)
+        .args([
+            "--exclude=hermes/.hermes/cache",
+            "--exclude=camofox/cache",
+            // Nix reinstalls these store symlinks after restore. Keep the
+            // validator strict for every owner-managed file and link.
+            "--exclude=hermes/.hermes/plugins/nix-managed-*",
+        ])
+        .args(ROOTS)
+        .stdout(Stdio::from(file.try_clone()?))
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(()),
+        // GNU tar exits 1 only when an entry changed while it was read, such as
+        // a directory listing Hermes touches during a deploy. The archive is
+        // still complete, and the caller validates it before publishing.
+        Some(1) => {
+            eprintln!("host-tools: tar saw files change during the backup; validating the archive");
+            Ok(())
+        }
+        _ => bail!("Backup archive creation failed: tar {status}"),
+    }
 }
 
 fn private_directory(root: &Path, prefix: &str) -> Result<tempfile::TempDir> {
