@@ -24,6 +24,8 @@
     };
   };
   programs.git.settings.user.signingkey = "E88ECCA3AA187BC1";
+  # 150 GiB evicted little here; the margin holds cached executables.
+  workstation.kache.maxSize = "200GiB";
 
   desktop.plasma = {
     screen = {

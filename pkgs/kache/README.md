@@ -56,8 +56,11 @@ emission class, and drops the capped lint levels as for stable units. Either
 half alone, loud `unused-externs`, or any other forced lint still keys every
 flag.
 
-Both hosts keep 150 GiB, executable caching off, and no remote. There is no
-local shadow eviction policy. Compare same-host build lanes with matched
+Main keeps 300 GiB and the laptop 200 GiB, both with executable caching on and
+no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
+evicted entries and the laptop under 1k; executables and build scripts that
+skipped the cache cost main 13k elapsed seconds. There is no local shadow
+eviction policy. Compare same-host build lanes with matched
 inputs; distinguish Cargo freshness, cache restores, compiler work and waits.
 Compiler-time sums are not build wall time.
 
@@ -115,8 +118,9 @@ retire older records so they cannot bypass the new input checks. Existing
 target-local launchers can still pin an older engine until Cargo rebuilds them.
 Rotation archives add optional history which the
 older binary will not read; rollback does not require deleting the cache.
-The live limit remains 150 GiB while collecting a fixed-configuration baseline;
-100 GiB is a later measured trial, not an assumption from survivor statistics.
+The 150 GiB fixed-configuration baseline ended on Dec 12, 2026; compare later
+windows against Dec 8-11. A smaller limit is a measured trial, not an
+assumption from survivor statistics.
 
 Upstream issues and PRs must not be posted without explicit approval. Recheck
 upstream fixes and refresh this patch before changing the pinned source version.
