@@ -2820,7 +2820,6 @@ mod tests {
                 "server",
                 json!({
                     "fallbackModelSelection": {"instanceId": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
-                    "linkedEnvironmentsEnabled": true,
                     "simlockDeviceHostsEnabled": true,
                     "snoozePresets": [
                         {"kind": "after", "minutes": 60},

@@ -150,7 +150,6 @@
     "simlockDeviceHostsEnabled": true,
     "enableProviderUpdateChecks": true,
     "guestSharingEnabled": true,
-    "linkedEnvironmentsEnabled": true,
     "newWorktreesStartFromOrigin": true,
     "addProjectBaseDirectory": true,
     "textGenerationModelSelection": "$model",
