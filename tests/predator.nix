@@ -272,7 +272,8 @@ assert lib.assertMsg (
   && lib.toList server.systemd.timers.ente-db-backup.timerConfig.OnCalendar == [ "23:05" ]
   && server.systemd.services.db-backup.requires == [ "postgresql.service" "podman-immich_postgres.service" ]
   && server.systemd.services.ente-db-backup.wants == [ "podman-ente_postgres.service" ]
-  && server.systemd.services.ente-db-backup.unitConfig.OnFailure == [ "ente-db-backup-alert.service" ]
+  && server.systemd.services.ente-db-backup.unitConfig.OnFailure == [ "failure-alert@%n.service" ]
+  && server.systemd.services."failure-alert@".scriptArgs == "%i"
   && builtins.elem "ente-db-backup.service" server.systemd.services.sanoid.after
   && server.fileSystems."/srv/backup/recovery".device == "backups/data/recovery"
   && layout.disko.devices.zpool.backups.datasets."data/recovery".mountpoint == "/srv/backup/recovery"

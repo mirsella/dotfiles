@@ -82,6 +82,22 @@ in
       RestartSec = "1min";
     };
   };
+  # Add "failure-alert@%n.service" to a unit's OnFailure to email its recent log.
+  systemd.services."failure-alert@" = {
+    description = "Email the failure of %i";
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" "sops-install-secrets.service" ];
+    path = [ config.systemd.package ];
+    serviceConfig.Type = "oneshot";
+    scriptArgs = "%i";
+    script = ''
+      {
+        echo "$1 failed on Predator. Recent log:"
+        echo
+        journalctl --unit="$1" --lines=40 --no-pager --output=short-iso
+      } | ${lib.getExe mail} "Predator: $1 failed"
+    '';
+  };
   systemd.services.zfs-capacity-alerts = {
     description = "Email root filesystem and ZFS pool capacity warnings";
     wants = [ "network-online.target" ];

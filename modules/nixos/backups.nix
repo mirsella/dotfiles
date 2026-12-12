@@ -46,7 +46,7 @@ let
       startAt = "23:05";
       out = "${mountpoint}/ente";
       wants = [ "podman-ente_postgres.service" ];
-      notification.OnFailure = [ "ente-db-backup-alert.service" ];
+      notification.OnFailure = [ "failure-alert@%n.service" ];
       directories = [ ];
       commands = [
         {
@@ -129,17 +129,6 @@ in
     } // job.serviceConfig or { };
   }) jobs // {
     sanoid.after = [ "ente-db-backup.service" ];
-    ente-db-backup-alert = {
-      description = "Email Ente database backup failures";
-      wants = [ "network-online.target" ];
-      after = [ "network-online.target" "sops-install-secrets.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        StandardInput = "text";
-        StandardInputText = "The Ente database backup failed on Predator. See journalctl -u ente-db-backup.service.";
-        ExecStart = ''${pkgs.host-tools}/bin/host-tools storage-mail ${config.sops.secrets.cloudflare-email.path} mirsella@protonmail.com "Predator: Ente database backup failed"'';
-      };
-    };
   };
   systemd.timers = lib.mapAttrs (_: _: { timerConfig.Persistent = true; }) jobs;
 }
