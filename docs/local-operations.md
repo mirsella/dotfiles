@@ -174,19 +174,21 @@ unnecessary for WebDAV browsing.
 
 ## SSH keys and recovery
 
-| SSH alias | Address | Role |
-| --- | --- | --- |
-| `rpi` / `rpi-wan` | `192.168.1.166` / `mirsella.mooo.com:222` | Raspberry Pi 4, Debian; PC power control |
-| `laptop` | `192.168.1.61` | Framework 13, Arch Linux |
-| `main` | `mirsella.mooo.com:2222` (LAN `.131`) | Desktop tower, Arch Linux |
-| `predator` | `mirsella.mooo.com:22` (LAN `.19`) | NixOS home server |
+| SSH alias | Address | Role | Accepts logins from |
+| --- | --- | --- | --- |
+| `rpi` / `rpi-wan` | `192.168.1.166` / `mirsella.mooo.com:222` | Raspberry Pi 4, Debian; PC power control | `main`, `laptop`, phone |
+| `laptop` | `192.168.1.61` | Framework 13, Arch Linux | `main`, phone |
+| `main` | `mirsella.mooo.com:2222` (LAN `.131`) | Desktop tower, Arch Linux | `laptop`, phone |
+| `predator` | `mirsella.mooo.com:22` (LAN `.19`) | NixOS home server | `main`, `laptop`, phone |
 
-`main` and `laptop` can log into each other and Predator with their own
-`~/.ssh/id_mldsa44_ed25519` login keys. Each of the three servers has a separate
-`/etc/ssh/ssh_host_mldsa44_ed25519_key` for server identity. When setting up a
-new client, verify the server's public host key over a trusted connection,
-then pin it under the address and port used by the alias in
-`~/.ssh/known_hosts`.
+`main`, `laptop`, and the phone's Termux log into the desktops and Predator with
+their own `~/.ssh/id_mldsa44_ed25519` login keys. Predator authorizes them via
+`modules/nixos/ssh/*.pub`; the desktops' and the Pi's `~/.ssh/authorized_keys`
+are unmanaged. Predator's initrd recovery SSH accepts only the desktop keys.
+Each of the three servers has a separate `/etc/ssh/ssh_host_mldsa44_ed25519_key`
+for server identity. When setting up a new client, verify the server's public
+host key over a trusted connection, then pin it under the address and port used
+by the alias in `~/.ssh/known_hosts`.
 
 Home Manager selects `~/.ssh/id_ed25519_rpi` for Pi access from the desktops
 and `~/.ssh/id_ed25519_github` for GitHub on each of `main`, `laptop`, and
@@ -207,3 +209,25 @@ of the desktop identity for recovery if both workstations are lost. Restore
 and SOPS; it is the old Ed25519 key kept for decryption. Keep both identity
 files at mode `0600`. Chezmoi restores the active login keys for that
 hostname.
+
+### Phone (Termux)
+
+Termux comes from Obtainium, with Termux:API. Its keys are generated on the
+phone and have no backup: `id_mldsa44_ed25519` (`mirsella@phone`) and
+`id_ed25519_rpi` (`mirsella@phone-rpi`). If the phone is lost, remove
+`modules/nixos/ssh/phone.pub`, deploy Predator, and delete both keys from the
+desktops' and the Pi's `authorized_keys`. `~/.ssh/config` is unmanaged; it
+copies the aliases from `modules/home/workstation/ssh.nix`. `known_hosts` pins
+the servers' host keys, verified from a desktop, under the alias addresses.
+
+On Android, Chezmoi applies only the Nushell config and `starship.toml`
+(see the allowlist at the top of `.chezmoiignore`). It has no age identity and
+no Chezmoi config file, and it doesn't push:
+
+```sh
+pkg install nushell starship atuin zoxide jujutsu chezmoi git openssh
+chezmoi init --apply https://github.com/mirsella/dotfiles
+chsh -s nu
+```
+
+Update with `chezmoi update`. Atuin keeps local history only; it has no sync key.
