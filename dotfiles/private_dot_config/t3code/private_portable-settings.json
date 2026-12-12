@@ -52,9 +52,9 @@
     "language": "en",
     "loadBalancingEnabled": true,
     "loadBalancingWeights": {
-      "020898b6-4a15-44cb-ae04-0ef53d75919f": 100,
+      "020898b6-4a15-44cb-ae04-0ef53d75919f": 50,
       "1dcfc905-4f7e-4119-a60d-c27753b77241": 0,
-      "e2c18a66-a4ec-4001-be1e-f9c643cb17ba": 50
+      "e2c18a66-a4ec-4001-be1e-f9c643cb17ba": 100
     },
     "mathRenderingEnabled": true,
     "notificationMode": "notifications",
@@ -114,14 +114,17 @@
     },
     "threadDetailsOrder": [],
     "threadDetailsUsageEnabled": false,
+    "threadPopoutWindowsEnabled": true,
     "timestampFormat": "24-hour",
     "toolCallVisibility": "showAll",
+    "usageLimitsShowUsed": false,
     "voiceShortcutMode": "auto",
     "wordWrap": false
   },
   "server": {
     "addProjectBaseDirectory": "~/dev",
     "autoResumeLimitedThreads": true,
+    "backgroundCompactionEnabled": true,
     "branchNamePrefix": "",
     "compactIdleThreads": true,
     "defaultAutoPull": true,
@@ -478,6 +481,7 @@
       "instanceId": "opencode",
       "model": "claude-agent/haiku"
     },
+    "threadGroupsEnabled": true,
     "usageModelAliases": {
       "deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
       "haiku": "claude-haiku-5-5",
