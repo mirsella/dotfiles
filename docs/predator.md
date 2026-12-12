@@ -79,7 +79,8 @@ deleted blocks longer, so emptying Trash does not necessarily reclaim pool space
 bundles in the separate `backups/data/recovery` dataset at `/srv/backup/recovery/`; `latest`
 points to the newest complete bundle. Each
 contains all nine current LUKS headers and UUIDs plus `system-secrets.tar` with
-`/var/lib/predator-boot`, the SOPS SSH host identity and `/var/lib/sbctl`.
+`/var/lib/predator-boot`, the SSH host key, the sops-nix age key
+`/var/lib/sops-nix/key.txt` and `/var/lib/sbctl`.
 These archives contain private keys. Restore them as root with their original permissions.
 
 `db-backup.service` publishes Nextcloud and Immich dumps and the Nextcloud
