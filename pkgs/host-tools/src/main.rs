@@ -29,7 +29,6 @@ mod salvage;
 mod setup;
 mod sweep;
 mod t3_cleanup;
-mod t3_defaults;
 mod t3_settings;
 #[cfg(test)]
 mod test_support;

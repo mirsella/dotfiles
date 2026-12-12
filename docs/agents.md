@@ -110,12 +110,8 @@ intact. Keybindings and other lists are replaced in full.
 Snapshots do not need a desktop AppImage or extracted defaults, so capture and
 sync work without a desktop session and while the desktop and server versions differ.
 The helper still requires its runtime CLI to match the running server.
-Legacy version 1 bundles retain their sparse-merge behavior and default-pruning
-version guard; `--allow-version-mismatch` bypasses that guard without pruning,
-and `apply --remove-absent` explicitly resets their omitted managed keys.
-An existing pruned v1 baseline may need `sync --force-apply` or
-`sync --force-capture` once when adopting v2; the helper does not guess which
-previously omitted values were defaults.
+Only version 2 snapshots are accepted; recapture an older bundle with
+`t3-settings capture`.
 
 Preferences changed in the app are captured into the portable bundle when
 `chezmoi re-add` runs. Repository changes reach T3 when `chezmoi apply` (or
@@ -193,8 +189,7 @@ Apply merges allowed fields and preserves local credentials and unlisted
 settings outside lists. List settings, including keybindings, favorites,
 model options and project scripts, are replaced in full; unknown fields
 inside their items are not preserved. Version 2 snapshots reset omitted managed
-preferences to T3 defaults; legacy version 1 bundles leave them unchanged unless
-`--remove-absent` is given. Project paths under the source user's home become
+preferences to T3 defaults. Project paths under the source user's home become
 `~/...`; registration uses T3's
 project API and maps overrides to the destination IDs. Project settings use
 T3's canonical overrides; derived legacy views stay local. Missing checkouts

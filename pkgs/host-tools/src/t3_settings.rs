@@ -1,4 +1,3 @@
-use crate::t3_defaults::{Defaults, DefaultsStatus};
 use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
@@ -29,9 +28,6 @@ pub enum Operation {
         input: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
-        /// Reset missing managed keys for legacy v1 bundles (automatic for v2 snapshots).
-        #[arg(long)]
-        remove_absent: bool,
     },
     /// Reconcile live T3 settings with the portable bundle in either direction.
     ///
@@ -52,9 +48,6 @@ pub enum Operation {
         /// Overwrite the bundle with live settings to resolve a conflict (live wins).
         #[arg(long, conflicts_with = "force_apply")]
         force_capture: bool,
-        /// Sync legacy v1 bundles across desktop/server version skew without default pruning.
-        #[arg(long)]
-        allow_version_mismatch: bool,
         /// Do not write live changes into the portable bundle (for the chezmoi apply hook).
         #[arg(long, conflicts_with = "force_capture")]
         no_capture: bool,
@@ -77,12 +70,6 @@ struct Bundle {
 }
 
 const SNAPSHOT_VERSION: u32 = 2;
-
-impl Bundle {
-    fn resets_absent(&self, requested: bool) -> bool {
-        requested || self.version == SNAPSHOT_VERSION
-    }
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -221,20 +208,10 @@ impl Policy {
         Ok(())
     }
 
-    // Deletion is opt-in: an absent managed key normally means the bundle has no
-    // opinion, so a value pruned under another T3 build stays. Unknown object
-    // fields survive; lists are replaced as complete values.
-    fn merge(
-        &self,
-        current: &mut Value,
-        saved: Option<&Value>,
-        rule: &Value,
-        remove_absent: bool,
-        left_absent: &mut bool,
-    ) -> bool {
-        if saved.is_none() && !remove_absent {
-            return true;
-        }
+    // A bundle is a complete snapshot: a managed key it omits resets to T3's
+    // default by being removed. Unknown object fields survive; lists are
+    // replaced as complete values.
+    fn merge(&self, current: &mut Value, saved: Option<&Value>, rule: &Value) -> bool {
         let rule = self.rule(rule);
         if rule.is_object() && !current.is_object() && saved.is_some_and(Value::is_object) {
             *current = object();
@@ -250,12 +227,8 @@ impl Policy {
                     if rule == &Value::Bool(false) {
                         continue;
                     }
-                    if !saved.contains_key(&key) && !remove_absent {
-                        *left_absent = true;
-                        continue;
-                    }
                     let value = current.entry(key.clone()).or_insert(Value::Null);
-                    if !self.merge(value, saved.get(&key), rule, remove_absent, left_absent) {
+                    if !self.merge(value, saved.get(&key), rule) {
                         current.remove(&key);
                     }
                 }
@@ -269,18 +242,7 @@ impl Policy {
         false
     }
 
-    #[cfg(test)]
     fn merge_section(&self, name: &str, current: &mut Value, saved: &Value) {
-        self.merge_section_with(name, current, saved, false);
-    }
-
-    fn merge_section_with(
-        &self,
-        name: &str,
-        current: &mut Value,
-        saved: &Value,
-        remove_absent: bool,
-    ) -> bool {
         // A null provider config clears managed options, keeping local credentials.
         let local_config = if name == "provider" && saved.get("config").is_some_and(Value::is_null)
         {
@@ -288,26 +250,12 @@ impl Policy {
         } else {
             None
         };
-        let mut left_absent = false;
-        self.merge(
-            current,
-            Some(saved),
-            &self.0[name],
-            remove_absent,
-            &mut left_absent,
-        );
+        self.merge(current, Some(saved), &self.0[name]);
         if let Some(mut config) = local_config
-            && self.merge(
-                &mut config,
-                None,
-                &self.0["provider"]["config"],
-                true,
-                &mut left_absent,
-            )
+            && self.merge(&mut config, None, &self.0["provider"]["config"])
         {
             current["config"] = config;
         }
-        left_absent
     }
 }
 
@@ -1032,43 +980,7 @@ fn drop_retired(retired: &BTreeSet<String>, client: &mut Value, server: &mut Val
     }
 }
 
-// Legacy v1 comparison only. V2 snapshots retain every persisted value, and
-// reset absent managed keys on apply instead of guessing another build's defaults.
-fn prune_defaults(value: &mut Value, defaults: &Value) {
-    let (Some(values), Some(defaults)) = (value.as_object_mut(), defaults.as_object()) else {
-        return;
-    };
-    values.retain(|key, value| {
-        let Some(default) = defaults.get(key) else {
-            return true;
-        };
-        if value == default {
-            return false;
-        }
-        prune_defaults(value, default);
-        !value.as_object().is_some_and(Map::is_empty)
-    });
-}
-
-fn normalize_bundle_value(value: &mut Value, defaults: &crate::t3_defaults::Defaults) {
-    if value["version"] == SNAPSHOT_VERSION {
-        return;
-    }
-    if let Some(client) = value.get_mut("client") {
-        prune_defaults(client, &defaults.client);
-    }
-    if let Some(server) = value.get_mut("server") {
-        prune_defaults(server, &defaults.server);
-    }
-}
-
-fn capture(
-    policy: &Policy,
-    home: &Path,
-    base_dir: &Path,
-    defaults: Option<&Defaults>,
-    version: u32,
-) -> Result<Bundle> {
+fn capture(policy: &Policy, home: &Path, base_dir: &Path) -> Result<Bundle> {
     let dir = base_dir.join("userdata");
     let mut client = policy.capture(
         "client",
@@ -1088,12 +1000,6 @@ fn capture(
         "keybindings",
     )?;
     drop_retired(&retired_fields(policy, base_dir)?, &mut client, &mut server);
-    if version == 1
-        && let Some(defaults) = defaults
-    {
-        prune_defaults(&mut client, &defaults.client);
-        prune_defaults(&mut server, &defaults.server);
-    }
     let providers = policy.capture_entries("provider", &raw_server, "providerInstances")?;
     for provider in providers.values() {
         validate_provider(provider, None)?;
@@ -1121,7 +1027,7 @@ fn capture(
     }
     projects.sort_by(|a, b| a.workspace_root.cmp(&b.workspace_root));
     let mut bundle = Bundle {
-        version,
+        version: SNAPSHOT_VERSION,
         client,
         server,
         desktop,
@@ -1179,8 +1085,9 @@ fn transform_paths(bundle: &mut Bundle, home: &Path, capture: bool) {
 
 fn validate_bundle(policy: &Policy, bundle: &Bundle) -> Result<()> {
     ensure!(
-        matches!(bundle.version, 1 | SNAPSHOT_VERSION),
-        "Unsupported portable T3 bundle version"
+        bundle.version == SNAPSHOT_VERSION,
+        "Unsupported portable T3 bundle version {}; capture a v{SNAPSHOT_VERSION} snapshot",
+        bundle.version
     );
     for (name, value) in [
         ("client", &bundle.client),
@@ -1317,36 +1224,32 @@ fn restore_server(
     server: &mut Value,
     bundle: &Bundle,
     projects: &[(String, &PortableProject)],
-    remove_absent: bool,
-) -> Result<bool> {
+) -> Result<()> {
     ensure!(
         server.is_object(),
         "Local server settings must be an object"
     );
-    let mut left_absent =
-        policy.merge_section_with("server", server, &bundle.server, remove_absent);
+    policy.merge_section("server", server, &bundle.server);
     if !bundle.providers.is_empty() {
         let local = settings_map(server, "providerInstances")?;
         for (id, saved) in &bundle.providers {
             validate_provider(saved, local.get(id))?;
-            left_absent |= policy.merge_section_with(
+            policy.merge_section(
                 "provider",
                 local.entry(id.clone()).or_insert_with(object),
                 saved,
-                remove_absent,
             );
         }
     }
     for (id, project) in projects {
         let overrides = settings_map(server, "projectSettingsOverrides")?;
-        left_absent |= policy.merge_section_with(
+        policy.merge_section(
             "projectSettings",
             overrides.entry(id.clone()).or_insert_with(object),
             &project.settings,
-            remove_absent,
         );
     }
-    Ok(left_absent)
+    Ok(())
 }
 
 /// Apply the packaged tool filter only to OpenCode instances T3 launches.
@@ -1530,17 +1433,11 @@ const SECTIONS: [&str; 4] = ["client", "desktop", "keybindings", "server"];
 /// `environmentId` because it names a local environment. The object still
 /// requires the key, so fill the schema default after merging instead of
 /// writing a file the desktop app cannot decode.
-fn merge_client_settings(
-    policy: &Policy,
-    client: &mut Value,
-    saved: &Value,
-    remove_absent: bool,
-) -> bool {
-    let left_absent = policy.merge_section_with("client", client, saved, remove_absent);
+fn merge_client_settings(policy: &Policy, client: &mut Value, saved: &Value) {
+    policy.merge_section("client", client, saved);
     if let Some(read_aloud) = client.get_mut("readAloud").and_then(Value::as_object_mut) {
         read_aloud.entry("environmentId").or_insert(Value::Null);
     }
-    left_absent
 }
 
 fn apply(
@@ -1550,10 +1447,8 @@ fn apply(
     base_dir: &Path,
     dry_run: bool,
     record: bool,
-    remove_absent: bool,
 ) -> Result<()> {
     validate_bundle(policy, &bundle)?;
-    let remove_absent = bundle.resets_absent(remove_absent);
     transform_paths(&mut bundle, home, false);
     let dir = base_dir.join("userdata");
     let mut client = SettingsFile::read(dir.join("client-settings.json"), object())?;
@@ -1568,14 +1463,8 @@ fn apply(
         &keybindings.value,
     )?;
     let retired = retired_fields(policy, base_dir)?;
-    let mut left_absent =
-        merge_client_settings(policy, &mut client.value, &bundle.client, remove_absent);
-    left_absent |= policy.merge_section_with(
-        "desktop",
-        &mut desktop.value,
-        &bundle.desktop,
-        remove_absent,
-    );
+    merge_client_settings(policy, &mut client.value, &bundle.client);
+    policy.merge_section("desktop", &mut desktop.value, &bundle.desktop);
     keybindings.value = bundle.keybindings.clone();
     // Check driver conflicts before project mutations, then recheck the latest settings.
     for (id, provider) in &bundle.providers {
@@ -1584,14 +1473,9 @@ fn apply(
     let session = Session::open(home, base_dir, !dry_run)?;
     let ids = restore_projects(&session, &bundle, home, dry_run)?;
     server = SettingsFile::read(dir.join("settings.json"), object())?;
-    left_absent |= restore_server(policy, &mut server.value, &bundle, &ids, remove_absent)?;
+    restore_server(policy, &mut server.value, &bundle, &ids)?;
     drop_retired(&retired, &mut client.value, &mut server.value);
     configure_native_opencode(&mut server.value, home)?;
-    if left_absent {
-        eprintln!(
-            "t3-settings: kept live managed settings the bundle does not mention; use t3-settings apply --remove-absent to reset them to T3 defaults"
-        );
-    }
     if dry_run {
         println!(
             "Validated portable settings and {} existing projects; no settings or projects changed",
@@ -1960,14 +1844,12 @@ struct SyncTarget<'a> {
     policy: &'a Policy,
     home: &'a Path,
     base_dir: &'a Path,
-    defaults: Option<&'a Defaults>,
 }
 
 struct SyncFlags {
     dry_run: bool,
     force_apply: bool,
     force_capture: bool,
-    allow_version_mismatch: bool,
     no_capture: bool,
 }
 
@@ -1983,16 +1865,14 @@ fn sync_apply_and_snapshot(
         policy,
         home,
         base_dir,
-        defaults,
     } = *target;
     let before = live_val.clone().unwrap_or_else(|| json!({}));
-    let bundle_version = bundle.version;
     let shared_projects = bundle.projects.clone();
-    apply(policy, bundle, home, base_dir, false, false, false)?;
+    apply(policy, bundle, home, base_dir, false, false)?;
     // The common operation only needs the post-apply snapshot and the diff
     // against it; a failed re-read falls back to the intended bundle values
     // with unknown live content.
-    let live = match capture(policy, home, base_dir, defaults, bundle_version) {
+    let live = match capture(policy, home, base_dir) {
         Ok(mut fresh) => {
             keep_absent_projects(&mut fresh, &shared_projects, home);
             Some(bundle_value(&fresh)?)
@@ -2033,11 +1913,10 @@ fn sync(
         dry_run,
         force_apply,
         force_capture,
-        allow_version_mismatch,
         no_capture,
     } = flags;
     let bundle_path = input.unwrap_or_else(|| home.join(".config/t3code/portable-settings.json"));
-    let Some(mut bundle) = read_bundle_file(&bundle_path)? else {
+    let Some(bundle) = read_bundle_file(&bundle_path)? else {
         println!(
             "t3-settings sync: no portable bundle at {}; apply editable dotfiles to restore T3 preferences",
             bundle_path.display()
@@ -2045,36 +1924,10 @@ fn sync(
         return Ok(());
     };
     validate_bundle(policy, &bundle)?;
-    // Older bundles and sync records predate default pruning. Normalizing both
-    // sides before comparing keeps that representation change from looking like
-    // an edit on every machine that receives a pruned bundle.
-    let defaults = if bundle.version == 1 && base_dir.join("userdata").try_exists()? {
-        match crate::t3_defaults::load(home, base_dir) {
-            DefaultsStatus::Ready(defaults) => defaults,
-            DefaultsStatus::VersionMismatch { app, server } => {
-                if !allow_version_mismatch {
-                    eprintln!(
-                        "t3-settings sync: T3 app {app} and server {server} versions differ; restart T3 and run sync again. Leaving settings and sync state unchanged"
-                    );
-                    return Ok(());
-                }
-                eprintln!(
-                    "t3-settings sync: T3 app {app} and server {server} versions differ; continuing without default pruning because --allow-version-mismatch was given"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(defaults) = &defaults {
-        prune_defaults(&mut bundle.client, &defaults.client);
-        prune_defaults(&mut bundle.server, &defaults.server);
-    }
     let bundle_val = bundle_value(&bundle)?;
-    let mut load = load_state(home);
+    let load = load_state(home);
     let live_bundle = if base_dir.join("userdata").try_exists()? {
-        let mut live = capture(policy, home, base_dir, defaults.as_ref(), bundle.version)?;
+        let mut live = capture(policy, home, base_dir)?;
         keep_absent_projects(&mut live, &synced_projects(&load, &bundle), home);
         Some(live)
     } else {
@@ -2085,14 +1938,6 @@ fn sync(
         StateLoad::Present(state) => Some((state.bundle.clone(), state.live.clone())),
         _ => None,
     };
-    if let Some(defaults) = &defaults
-        && let StateLoad::Present(state) = &mut load
-    {
-        normalize_bundle_value(&mut state.bundle, defaults);
-        if let Some(live) = state.live.as_mut() {
-            normalize_bundle_value(live, defaults);
-        }
-    }
     let state_dirty = match (&raw_state, &load) {
         (Some((bundle, live)), StateLoad::Present(state)) => {
             state.bundle != *bundle || state.live != *live
@@ -2164,8 +2009,8 @@ fn sync(
                     snapshot,
                 )?;
             }
-            // Drop defaults that older bundles still spell out even when no
-            // setting changed, so every machine converges on the pruned form.
+            // Rewrite a hand-edited bundle in canonical form even when no
+            // setting changed, so every machine converges on the same bytes.
             // The apply hook must not modify its chezmoi-managed bundle.
             if !no_capture && write_bundle_file(&bundle_path, base_dir, &bundle)? {
                 println!("t3-settings sync: normalized the portable bundle");
@@ -2211,7 +2056,6 @@ fn sync(
                     policy,
                     home,
                     base_dir,
-                    defaults: defaults.as_ref(),
                 },
                 bundle,
                 bundle_val,
@@ -2295,7 +2139,6 @@ fn sync(
                     policy,
                     home,
                     base_dir,
-                    defaults: defaults.as_ref(),
                 },
                 bundle,
                 bundle_val,
@@ -2318,11 +2161,6 @@ fn sync(
                     (None, None)
                 }
             };
-            if bundle_base.is_some_and(|base| base["version"] != bundle_val["version"]) {
-                eprintln!(
-                    "t3-settings sync: bundle format changed; a pruned legacy baseline cannot prove which snapshot values changed. Resolve this format transition explicitly with --force-apply or --force-capture"
-                );
-            }
             let mut combined = vec!["live changes since last sync:".to_owned()];
             combined.extend(diff_summary(live_base.unwrap_or(&Value::Null), &live_v));
             combined.push("bundle changes since last sync:".to_owned());
@@ -2382,7 +2220,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             }
             let output = output.unwrap_or(default_bundle);
             let output = capture_destination(&output, &base_dir)?;
-            let mut bundle = capture(&policy, &home, &base_dir, None, SNAPSHOT_VERSION)?;
+            let mut bundle = capture(&policy, &home, &base_dir)?;
             let old = read_bundle_file(&output).unwrap_or_else(|error| {
                 eprintln!(
                     "warning: could not read the previous bundle ({error:#}); projects checked out only on other hosts drop out of this capture"
@@ -2415,25 +2253,13 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                 println!("Portable bundle already matches live settings; nothing to do");
             }
         }
-        Operation::Apply {
-            input,
-            dry_run,
-            remove_absent,
-        } => {
+        Operation::Apply { input, dry_run } => {
             let input = input.unwrap_or(default_bundle);
             let bundle = serde_json::from_slice(
                 &fs::read(&input).with_context(|| format!("Reading {}", input.display()))?,
             )
             .context("Parsing portable T3 bundle")?;
-            apply(
-                &policy,
-                bundle,
-                &home,
-                &base_dir,
-                dry_run,
-                true,
-                remove_absent,
-            )?;
+            apply(&policy, bundle, &home, &base_dir, dry_run, true)?;
             copy_hex_dictionary(&home, &base_dir, dry_run);
         }
         Operation::Sync {
@@ -2441,7 +2267,6 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             dry_run,
             force_apply,
             force_capture,
-            allow_version_mismatch,
             no_capture,
             if_running,
         } => {
@@ -2457,7 +2282,6 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                     dry_run,
                     force_apply,
                     force_capture,
-                    allow_version_mismatch,
                     no_capture,
                 },
             )?;
@@ -2795,7 +2619,7 @@ mod tests {
         );
 
         let mut client = devices.clone();
-        policy.merge_section_with("client", &mut client, &object(), true);
+        policy.merge_section("client", &mut client, &object());
         assert_eq!(client, devices);
     }
 
@@ -2848,7 +2672,7 @@ mod tests {
         policy.merge_section(section, &mut local, &selected);
         assert_eq!(local, saved);
 
-        policy.merge_section_with(section, &mut local, &object(), true);
+        policy.merge_section(section, &mut local, &object());
         assert_eq!(local, object());
     }
 
@@ -3004,14 +2828,14 @@ mod tests {
     }
 
     #[test]
-    fn restore_preserves_local_secrets_unknown_fields_and_absent_settings() {
+    fn restore_preserves_local_secrets_and_unknown_fields_but_resets_absent_settings() {
         let policy = Policy::new();
         let mut local = json!({"driver":"opencode", "enabled":true, "config":{"serverPassword":"keep", "futureCredential":"keep", "serverUrl":"http://old", "binaryPath":"old"}, "environment":[{"name":"KEY", "value":"keep"}]});
         let saved = json!({"driver":"opencode", "enabled":false, "config":{"serverUrl":"http://localhost:14096"}});
         policy.merge_section("provider", &mut local, &saved);
         assert_eq!(
             local["config"],
-            json!({"serverPassword":"keep", "futureCredential":"keep", "serverUrl":"http://localhost:14096", "binaryPath":"old"})
+            json!({"serverPassword":"keep", "futureCredential":"keep", "serverUrl":"http://localhost:14096"})
         );
         assert_eq!(local["environment"][0]["value"], "keep");
         policy.merge_section(
@@ -3026,11 +2850,6 @@ mod tests {
         let mut client = json!({"fontSizeCode":20, "onboardingCompletedAt":"keep", "browserDefaultViewport":{"_tag":"fixed", "width":1200, "height":800, "future":true}});
         let viewport = json!({"browserDefaultViewport":{"_tag":"fill"}});
         policy.merge_section("client", &mut client, &viewport);
-        assert_eq!(
-            client,
-            json!({"fontSizeCode":20, "onboardingCompletedAt":"keep", "browserDefaultViewport":{"_tag":"fill", "width":1200, "height":800, "future":true}})
-        );
-        policy.merge_section_with("client", &mut client, &viewport, true);
         assert_eq!(
             client,
             json!({"onboardingCompletedAt":"keep", "browserDefaultViewport":{"_tag":"fill", "future":true}})
@@ -3053,16 +2872,7 @@ mod tests {
                 policy.merge_section(name, &mut local, &saved);
                 assert_eq!(local, saved, "{name}.{key}");
                 policy.merge_section(name, &mut local, &object());
-                assert_eq!(
-                    local.get(key),
-                    Some(&Value::Null),
-                    "An absent override stays without --remove-absent"
-                );
-                policy.merge_section_with(name, &mut local, &object(), true);
-                assert!(
-                    local.get(key).is_none(),
-                    "An absent override must inherit with --remove-absent"
-                );
+                assert!(local.get(key).is_none(), "An absent override must inherit");
             }
         }
     }
@@ -3070,14 +2880,13 @@ mod tests {
     #[test]
     fn restores_project_overrides_under_destination_ids() {
         let policy = Policy::new();
-        let bundle: Bundle = serde_json::from_value(json!({"version":1,"client":{},"server":{},"desktop":{},"providers":{},"keybindings":[],"projects":[{"workspace_root":"~/dev/repo","attributes":{"title":"repo"},"settings":{"defaultThreadEnvMode":"worktree"}}]})).unwrap();
+        let bundle: Bundle = serde_json::from_value(json!({"version":2,"client":{},"server":{},"desktop":{},"providers":{},"keybindings":[],"projects":[{"workspace_root":"~/dev/repo","attributes":{"title":"repo"},"settings":{"defaultThreadEnvMode":"worktree"}}]})).unwrap();
         let mut local = json!({"providerInstances":{"local":{"driver":"custom", "config":{"password":"keep"}}},"projectSettingsOverrides":{"new-id":{"defaultThreadEnvMode":"local", "future":true},"other-id":{"defaultThreadEnvMode":"local"}},"projectScriptOverrides":{"new-id":[],"other-id":[]}});
         restore_server(
             &policy,
             &mut local,
             &bundle,
             &[("new-id".into(), &bundle.projects[0])],
-            false,
         )
         .unwrap();
         assert_eq!(
@@ -3154,17 +2963,17 @@ mod tests {
         let policy = Policy::new();
         let saved = json!({"readAloud": {"provider": "off", "model": ""}});
         let mut local = json!({"readAloud": {"provider": "system", "environmentId": "env_local"}});
-        merge_client_settings(&policy, &mut local, &saved, true);
+        merge_client_settings(&policy, &mut local, &saved);
         assert_eq!(local["readAloud"]["provider"], "off");
         assert_eq!(local["readAloud"]["model"], "");
         assert_eq!(local["readAloud"]["environmentId"], "env_local");
 
         let mut fresh = json!({});
-        merge_client_settings(&policy, &mut fresh, &saved, true);
+        merge_client_settings(&policy, &mut fresh, &saved);
         assert_eq!(fresh["readAloud"]["environmentId"], Value::Null);
 
         let mut absent = json!({"language": "en"});
-        merge_client_settings(&policy, &mut absent, &json!({}), true);
+        merge_client_settings(&policy, &mut absent, &json!({}));
         assert!(absent.get("readAloud").is_none());
     }
 
@@ -3381,7 +3190,7 @@ mod tests {
 
     fn sync_bundle(value: Value) -> Value {
         let mut bundle = value;
-        bundle["version"] = json!(1);
+        bundle["version"] = json!(SNAPSHOT_VERSION);
         bundle
     }
 
@@ -3676,79 +3485,17 @@ mod tests {
     }
 
     #[test]
-    fn capture_prunes_defaults_and_remove_absent_restores_them() {
+    fn snapshot_merge_resets_omitted_managed_keys() {
         let policy = Policy::new();
-        let defaults = json!({
-            "client": {
-                "notificationMode": "off",
-                "fontSizeCode": 13,
-                "browserDefaultViewport": {"_tag": "fill"},
-                "snapShotShortcut": {"kind": "both-shift-keys", "metaKey": false}
-            },
-            "server": {"idleCompaction": "beforeCacheExpires"}
-        });
-
-        let live = json!({
-            "notificationMode": "off",
-            "fontSizeCode": 15,
-            "browserDefaultViewport": {"_tag": "fill"},
-            "snapShotShortcut": {"kind": "both-shift-keys", "metaKey": false},
-            "wordWrap": true
-        });
-        let mut client = policy.capture("client", &live, "client").unwrap();
-        prune_defaults(&mut client, &defaults["client"]);
-        assert_eq!(client, json!({"fontSizeCode": 15, "wordWrap": true}));
-
         let mut local = json!({"notificationMode": "off", "fontSizeCode": 11, "localOnly": true});
-        policy.merge_section("client", &mut local, &client);
+        policy.merge_section(
+            "client",
+            &mut local,
+            &json!({"fontSizeCode": 15, "wordWrap": true}),
+        );
         assert_eq!(
             local,
-            json!({
-                "notificationMode": "off",
-                "fontSizeCode": 15,
-                "localOnly": true,
-                "wordWrap": true
-            })
-        );
-
-        let mut reset = json!({"notificationMode": "off", "fontSizeCode": 11, "localOnly": true});
-        assert!(!policy.merge_section_with("client", &mut reset, &client, true));
-        assert_eq!(
-            reset,
             json!({"fontSizeCode": 15, "localOnly": true, "wordWrap": true})
-        );
-
-        let mut server = policy
-            .capture(
-                "server",
-                &json!({"idleCompaction": "beforeCacheExpires", "defaultAutoPull": true}),
-                "server",
-            )
-            .unwrap();
-        prune_defaults(&mut server, &defaults["server"]);
-        assert_eq!(server, json!({"defaultAutoPull": true}));
-
-        // Sync records written before pruning must compare equal after both
-        // sides pass through the same filter. Keybindings stay untouched: T3
-        // suppresses every default rule for a command that appears in its file,
-        // so an absent binding does not mean "default".
-        let expected = crate::t3_defaults::Defaults {
-            client: defaults["client"].clone(),
-            server: defaults["server"].clone(),
-        };
-        let mut state = json!({
-            "client": {"notificationMode": "off", "fontSizeCode": 15},
-            "server": {"idleCompaction": "beforeCacheExpires", "defaultAutoPull": true},
-            "keybindings": [{"key": "mod+b", "command": "sidebar.toggle"}]
-        });
-        normalize_bundle_value(&mut state, &expected);
-        assert_eq!(
-            state,
-            json!({
-                "client": {"fontSizeCode": 15},
-                "server": {"defaultAutoPull": true},
-                "keybindings": [{"key": "mod+b", "command": "sidebar.toggle"}]
-            })
         );
     }
 
@@ -3762,36 +3509,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_retains_explicit_default_preferences() -> Result<()> {
-        let bundle = snapshot(json!({"storageCleanup": {
-            "worktreeOnDelete": false,
-            "worktreeOnMerge": false,
-            "worktreeAfterDays": null,
-            "worktreeSettledAfterDays": 4,
-            "worktreeUnchanged": false,
-            "worktreeKeepWhen": "uncommitted-changes"
-        }}));
-        validate_bundle(&Policy::new(), &bundle)?;
-        let expected = bundle_value(&bundle)?;
-        let mut normalized = expected.clone();
-        normalize_bundle_value(
-            &mut normalized,
-            &Defaults {
-                client: object(),
-                server: bundle.server.clone(),
-            },
-        );
-        assert_eq!(normalized, expected);
-        assert!(bundle.resets_absent(false));
-        Ok(())
-    }
-
-    #[test]
     fn snapshot_resets_omitted_cleanup_rules_but_preserves_local_state() -> Result<()> {
         let policy = Policy::new();
         // T3 removes default-valued keys when a toggle is turned off. A snapshot
         // must undo aggressive rules from an older bundle on the other machine.
-        let mut bundle = snapshot(json!({"storageCleanup": {"worktreeSettledAfterDays": 4}}));
+        let bundle = snapshot(json!({"storageCleanup": {"worktreeSettledAfterDays": 4}}));
         let original = json!({
             "storageCleanup": {
                 "worktreeOnDelete": true, "worktreeOnMerge": true,
@@ -3803,13 +3525,7 @@ mod tests {
             "futurePreference": true
         });
         let mut restored = original.clone();
-        restore_server(
-            &policy,
-            &mut restored,
-            &bundle,
-            &[],
-            bundle.resets_absent(false),
-        )?;
+        restore_server(&policy, &mut restored, &bundle, &[])?;
         assert_eq!(
             restored["storageCleanup"],
             json!({
@@ -3820,28 +3536,9 @@ mod tests {
             assert_eq!(restored[key], original[key], "{key}");
         }
         let once = restored.clone();
-        restore_server(
-            &policy,
-            &mut restored,
-            &bundle,
-            &[],
-            bundle.resets_absent(false),
-        )?;
+        restore_server(&policy, &mut restored, &bundle, &[])?;
         assert_eq!(restored, once);
 
-        // V1 remains a sparse merge unless the caller explicitly opts in.
-        bundle.version = 1;
-        assert!(!bundle.resets_absent(false));
-        assert!(bundle.resets_absent(true));
-        let mut legacy = original.clone();
-        restore_server(
-            &policy,
-            &mut legacy,
-            &bundle,
-            &[],
-            bundle.resets_absent(false),
-        )?;
-        assert_eq!(legacy["storageCleanup"]["worktreeOnDelete"], true);
         Ok(())
     }
 
@@ -3855,7 +3552,9 @@ mod tests {
         bundle.keybindings = Value::Null;
         assert!(validate_bundle(&policy, &bundle).is_err());
         bundle.keybindings = json!([]);
-        bundle.version = SNAPSHOT_VERSION + 1;
-        assert!(validate_bundle(&policy, &bundle).is_err());
+        for version in [1, SNAPSHOT_VERSION + 1] {
+            bundle.version = version;
+            assert!(validate_bundle(&policy, &bundle).is_err());
+        }
     }
 }
