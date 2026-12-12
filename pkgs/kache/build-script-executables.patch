@@ -30,7 +30,7 @@ index 39388750..ba8ac3f0 100644
  
  /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index f88e4d86..e8eb8ed3 100644
+index f88e4d86..b7c1c464 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
 @@ -226,9 +226,14 @@ where
@@ -40,7 +40,7 @@ index f88e4d86..e8eb8ed3 100644
 -/// no executable, so it is cached whatever `cache_executables` says.
 +/// no executable, so it is cached whatever `cache_executables` says. So is a
 +/// Cargo build script: Cargo runs it and never hands it to the user, it is
-+/// small, and it changes only with its own build dependencies.
++/// small, and only `build.rs`, its build dependencies or the toolchain change it.
  fn skips_uncached_executable(args: &RustcArgs, cache_executables: bool) -> bool {
 -    args.is_user_facing_executable() && args.emits_link() && !cache_executables
 +    args.is_user_facing_executable()
@@ -51,18 +51,23 @@ index f88e4d86..e8eb8ed3 100644
  
  /// Whether the pre-key incremental lanes may run. Never on a re-entry after a
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index 4390c703..85e34b17 100644
+index 4390c703..52171d88 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -14841,6 +14841,32 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
+@@ -14841,6 +14841,50 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
      }
  }
  
 +#[test]
 +fn a_build_script_is_cached_when_executables_are_off() {
-+    let out = "/nowhere/debug/build/pkg/0123456789abcdef/out";
-+    let rustc = |crate_name: &str| {
-+        RustcArgs::parse(
++    let mut env = crate::invocation::InvocationEnv::from_parts(
++        Vec::<(std::ffi::OsString, std::ffi::OsString)>::new(),
++        None,
++        None,
++        std::env::temp_dir(),
++    );
++    let rustc = |crate_name: &str, out: &str, env: &crate::invocation::InvocationEnv| {
++        RustcArgs::parse_for(
 +            &[
 +                "rustc",
 +                "--crate-name",
@@ -75,13 +80,26 @@ index 4390c703..85e34b17 100644
 +                out,
 +            ]
 +            .map(String::from),
++            env,
 +        )
 +        .unwrap()
 +    };
++    let new_layout = "/nowhere/debug/build/pkg/0123456789abcdef/out";
++    let old_layout = "/nowhere/debug/build/pkg-0123456789abcdef";
 +
-+    let build_script = rustc("build_script_build");
-+    assert!(!skips_uncached_executable(&build_script, false));
-+    assert!(skips_uncached_executable(&rustc("app"), false));
++    for out in [new_layout, old_layout] {
++        assert!(!skips_uncached_executable(
++            &rustc("build_script_build", out, &env),
++            false
++        ));
++        assert!(skips_uncached_executable(&rustc("app", out, &env), false));
++    }
++    // Cargo sets CARGO_BIN_NAME for a bin target, even one named like a build script.
++    env.set("CARGO_BIN_NAME", "build-script-build");
++    assert!(skips_uncached_executable(
++        &rustc("build_script_build", new_layout, &env),
++        false
++    ));
 +}
 +
  #[test]
