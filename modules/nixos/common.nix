@@ -44,6 +44,7 @@
     openssh.authorizedKeys.keyFiles = [
       ./ssh/laptop.pub
       ./ssh/main.pub
+      ./ssh/phone.pub
     ];
   };
   security.sudo.wheelNeedsPassword = false;
