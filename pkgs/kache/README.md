@@ -58,10 +58,11 @@ flag.
 
 Main keeps 300 GiB and the laptop 200 GiB, both with executable caching off and
 no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
-evicted entries and the laptop under 1k. Keep executable caching off: one
-Mighty Minions `game_sim_tests` build links 56 test executables of about 2 GB
-each, and enabling it on Dec 12 grew the laptop store by 100 GiB in one build.
-There is no local shadow eviction policy. Compare same-host build lanes with matched
+evicted entries and the laptop under 1k. Keep executable caching off: Mighty
+Minions test executables are about 2 GB each and relink after any workspace
+edit. Enabling it on Dec 12 stored 115 GB of them in one build with no hits,
+and the GC that followed evicted 70 GB of reusable entries. There is no
+local shadow eviction policy. Compare same-host build lanes with matched
 inputs; distinguish Cargo freshness, cache restores, compiler work and waits.
 Compiler-time sums are not build wall time.
 

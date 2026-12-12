@@ -347,7 +347,8 @@ Manager turns on the kernel's dynamic and periodic data reclaim for every
 mounted Btrfs (`/etc/tmpfiles.d/btrfs-reclaim.conf`), which compacts mostly
 empty block groups when unallocated space falls below about ten data chunks,
 so no scheduled balance runs.
-The workstation Home Manager profile caps the kache build cache at 150 GiB.
+Each host caps the kache build cache with `workstation.kache.maxSize`: 300 GiB
+on main and 200 GiB on the laptop (see `pkgs/kache/README.md`).
 Predator uses the equivalent Nix GC, journal and fail2ban settings from
 `modules/nixos/common.nix`.
 
