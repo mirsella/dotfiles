@@ -47,6 +47,7 @@ esac
 "#,
         );
         fixture.script("hex-settings", "exit 0\n");
+        fixture.script("pear-settings", "exit 0\n");
         let template = option_env!("HOST_TOOLS_TEST_CHEZMOI_TEMPLATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {

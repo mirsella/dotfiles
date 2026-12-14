@@ -92,6 +92,33 @@ On a new workstation, apply the portable file and chezmoi hook configuration,
 then activate Home Manager. Portal approvals and microphone selection remain
 device-local.
 
+## Pear Desktop
+
+Pear Desktop (YouTube Music, `pear-desktop-bin` from the AUR) keeps settings,
+window state and plugin credentials in `~/.config/YouTube Music/config.json`.
+Chezmoi tracks `~/.config/pear-desktop/portable-settings.json`, and
+`pear-settings` syncs it through the engine Hex also uses,
+`pkgs/host-tools/src/portable_settings.rs`. The allowlist in
+`pkgs/host-tools/src/pear-settings-allowlist.json` admits app options and
+plugin preferences, including every on/off switch Pear has stored; a plugin
+never toggled keeps each machine's default. Window geometry, the last URL, the
+saved volume, themes, the proxy, hardware acceleration, download folders,
+output devices, picture-in-picture state, API server secrets and scrobbler
+tokens stay on each device.
+
+The hooks match Hex: `re-add` captures, `apply` and `update` sync without
+capturing, and conflicting edits need `pear-settings capture` or
+`pear-settings sync --force-apply`. Pear rereads the file on every access, so
+sync works while it runs; plugin switches take effect after a restart. Keep
+Override user agent off: it reports Chrome 130 on a newer engine, and YouTube
+then stops streams after about 40 seconds
+([pear-desktop#4799](https://github.com/pear-devs/pear-desktop/issues/4799)).
+
+```sh
+chezmoi re-add ~/.config/pear-desktop/portable-settings.json
+pear-settings sync --dry-run
+```
+
 ## Workstation memory
 
 Main and laptop share `arch/maintenance/zram-generator.conf` and

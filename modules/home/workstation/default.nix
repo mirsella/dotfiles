@@ -19,6 +19,7 @@
     ./kache.nix
     ./kdeconnect-remote-commands.nix
     ./nasa-wallpaper.nix
+    ./pear-desktop.nix
     ./plasma
     ./reverse-engineering.nix
     ./secrets.nix

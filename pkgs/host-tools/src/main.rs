@@ -23,6 +23,8 @@ mod migration_backups;
 mod monitoring;
 mod nasa_wallpaper;
 mod opencode;
+mod pear_settings;
+mod portable_settings;
 mod predator_boot;
 mod predator_upgrade;
 mod salvage;
@@ -118,7 +120,12 @@ enum Commands {
     /// Capture or merge Hex's portable preferences without copying private state.
     HexSettings {
         #[command(subcommand)]
-        action: hex_settings::Operation,
+        action: portable_settings::Operation,
+    },
+    /// Capture or merge Pear Desktop's portable preferences without window state or credentials.
+    PearSettings {
+        #[command(subcommand)]
+        action: portable_settings::Operation,
     },
     /// Install the selected Hex model; exit unsuccessfully until it is ready.
     HexModel {
@@ -335,6 +342,7 @@ fn run() -> Result<()> {
         Commands::CodexPluginHash { root } => codex_plugin::run(&root),
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),
         Commands::HexSettings { action } => hex_settings::run(action),
+        Commands::PearSettings { action } => pear_settings::run(action),
         Commands::HexModel { hex } => hex_model::run(&hex),
         Commands::BootstrapAgentTools { package } => agent_tools::bootstrap(&package),
         Commands::AgentToolsBackups { action } => migration_backups::run(action),

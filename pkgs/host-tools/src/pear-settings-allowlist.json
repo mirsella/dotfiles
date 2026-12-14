@@ -1,0 +1,76 @@
+{
+  "definitions": {
+    "toggle": {"enabled": true},
+    "lyricsText": true,
+    "shortcuts": {"previous": true, "playPause": true, "next": true}
+  },
+  "settings": {
+    "options": {
+      "tray": true, "appVisible": true, "autoUpdates": true, "alwaysOnTop": true,
+      "hideMenu": true, "startAtLogin": true,
+      "removeUpgradeButton": true, "restartOnConfigChanges": true,
+      "trayClickPlayPause": true, "autoResetAppCache": true, "resumeOnStart": true,
+      "likeButtons": true, "swapLikeButtonsOrder": true, "startingPage": true,
+      "overrideUserAgent": true, "usePodcastParticipantAsArtist": true
+    },
+    "plugins": {
+      "*": "toggle",
+      "album-color-theme": {"enabled": true, "ratio": true, "enableSeekbar": true},
+      "api-server": {"enabled": true, "hostname": true, "port": true, "authStrategy": true, "useHttps": true},
+      "captions-selector": {"enabled": true, "disableCaptions": true, "autoload": true},
+      "crossfade": {
+        "enabled": true, "fadeInDuration": true, "fadeOutDuration": true,
+        "secondsBeforeEnd": true, "fadeScaling": true
+      },
+      "disable-autoplay": {"enabled": true, "applyOnce": true},
+      "discord": {
+        "enabled": true, "autoReconnect": true, "activityTimeoutEnabled": true,
+        "activityTimeoutTime": true, "playOnYouTubeMusic": true, "hideGitHubButton": true,
+        "hideDurationLeft": true, "statusDisplayType": true, "listenAlong": true
+      },
+      "do-not-track": {
+        "enabled": true, "cache": true, "blocker": true,
+        "additionalBlockLists": [true], "disableDefaultLists": true
+      },
+      "downloader": {
+        "enabled": true, "selectedPreset": true, "skipExisting": true,
+        "downloadOnFinish": {"enabled": true, "seconds": true, "percent": true, "mode": true}
+      },
+      "equalizer": {"enabled": true, "presets": {"*": true}},
+      "notifications": {
+        "enabled": true, "unpauseNotification": true, "urgency": true, "interactive": true,
+        "toastStyle": true, "refreshOnPlayPause": true, "trayControls": true,
+        "hideButtonText": true
+      },
+      "picture-in-picture": {
+        "enabled": true, "alwaysOnTop": true, "savePosition": true, "saveSize": true,
+        "hotkey": true, "useNativePiP": true
+      },
+      "precise-volume": {
+        "enabled": true, "steps": true, "arrowsShortcut": true,
+        "globalShortcuts": {"volumeUp": true, "volumeDown": true}
+      },
+      "scrobbler": {
+        "enabled": true, "scrobbleOtherMedia": true, "alternativeTitles": true,
+        "alternativeArtist": true,
+        "scrobblers": {"lastfm": "toggle", "listenbrainz": "toggle"}
+      },
+      "shortcuts": {
+        "enabled": true, "overrideMediaKeys": true,
+        "global": "shortcuts", "local": "shortcuts"
+      },
+      "skip-silences": {"enabled": true, "onlySkipBeginning": true},
+      "sponsorblock": {"enabled": true, "apiURL": true, "categories": [true]},
+      "synced-lyrics": {
+        "enabled": true, "preciseTiming": true, "showLyricsEvenIfInexact": true,
+        "showTimeCodes": true, "defaultTextString": "lyricsText", "lineEffect": true,
+        "romanization": true
+      },
+      "video-toggle": {"enabled": true, "hideVideo": true, "mode": true, "forceHide": true, "align": true},
+      "visualizer": {
+        "enabled": true, "type": true,
+        "butterchurn": {"preset": true, "blendTimeInSeconds": true}
+      }
+    }
+  }
+}

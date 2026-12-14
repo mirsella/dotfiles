@@ -1,0 +1,71 @@
+{
+  "options": {
+    "alwaysOnTop": false,
+    "appVisible": true,
+    "autoResetAppCache": false,
+    "autoUpdates": false,
+    "hideMenu": false,
+    "likeButtons": "",
+    "overrideUserAgent": false,
+    "removeUpgradeButton": true,
+    "restartOnConfigChanges": false,
+    "resumeOnStart": true,
+    "startAtLogin": false,
+    "startingPage": "",
+    "tray": true,
+    "trayClickPlayPause": true,
+    "usePodcastParticipantAsArtist": false
+  },
+  "plugins": {
+    "album-actions": {
+      "enabled": false
+    },
+    "album-color-theme": {
+      "enabled": false
+    },
+    "ambient-mode": {
+      "enabled": true
+    },
+    "amuse": {
+      "enabled": false
+    },
+    "discord": {
+      "listenAlong": true
+    },
+    "do-not-track": {
+      "enabled": true
+    },
+    "notifications": {},
+    "precise-volume": {
+      "arrowsShortcut": true,
+      "enabled": true,
+      "globalShortcuts": {
+        "volumeDown": "",
+        "volumeUp": ""
+      },
+      "steps": 1
+    },
+    "skip-disliked-songs": {
+      "enabled": true
+    },
+    "skip-silences": {
+      "enabled": false
+    },
+    "sponsorblock": {
+      "enabled": true
+    },
+    "unobtrusive-player": {
+      "enabled": false
+    },
+    "video-toggle": {
+      "align": "left",
+      "enabled": true,
+      "forceHide": true,
+      "hideVideo": true,
+      "mode": "custom"
+    },
+    "visualizer": {
+      "enabled": true
+    }
+  }
+}

@@ -1,136 +1,39 @@
 //! Hex reloads settings.json itself. Keep its private/device-local fields in place;
 //! only an explicit, recursively checked preference allowlist crosses machines.
-use crate::util;
-use anyhow::{Context, Result, bail, ensure};
-use clap::Subcommand;
+use crate::portable_settings::{self, App, Operation, Paths, xdg};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
+
+const HEX: App = App {
+    name: "Hex",
+    command: "hex-settings",
+    allowlist: include_str!("hex-settings-allowlist.json"),
+    special,
+    check,
+    export,
+    normalize: normalize_modes,
 };
 
-#[derive(Subcommand)]
-pub enum Operation {
-    /// Export current preferences; chezmoi re-add can then save the bundle.
-    Capture {
-        #[arg(long)]
-        if_present: bool,
-    },
-    /// Three-way sync. Conflicting live and repository edits require a choice.
-    Sync {
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not capture live-only edits (used by chezmoi apply and login).
-        #[arg(long)]
-        no_capture: bool,
-        /// Resolve conflicts in favor of the portable bundle; back up live data.
-        #[arg(long)]
-        force_apply: bool,
-        #[arg(long)]
-        if_present: bool,
-    },
-}
-
-struct Paths {
-    live: PathBuf,
-    bundle: PathBuf,
-    state: PathBuf,
-}
-
-fn xdg(variable: &str, fallback: PathBuf) -> PathBuf {
-    env::var_os(variable)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(fallback)
-}
-
 pub fn run(action: Operation) -> Result<()> {
-    let home = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
     let paths = Paths {
-        live: xdg("XDG_DATA_HOME", home.join(".local/share")).join("hex/settings.json"),
-        bundle: xdg("XDG_CONFIG_HOME", home.join(".config")).join("hex/portable-settings.json"),
-        state: xdg("XDG_STATE_HOME", home.join(".local/state")).join("hex-settings"),
+        live: xdg("XDG_DATA_HOME", ".local/share")?.join("hex/settings.json"),
+        bundle: xdg("XDG_CONFIG_HOME", ".config")?.join("hex/portable-settings.json"),
+        state: xdg("XDG_STATE_HOME", ".local/state")?.join("hex-settings"),
     };
-    fs::create_dir_all(&paths.state)?;
-    let lock = fs::File::create(paths.state.join("lock"))?;
-    lock.lock()?;
-    execute(&paths, action)
+    portable_settings::run(&HEX, &paths, action)
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+// An unset hotkey is null; vocabulary entries may be bare terms.
+fn special(definition: &str, value: &Value) -> Option<Value> {
+    match definition {
+        "hotkey" if value.is_null() => Some(Value::Null),
+        "vocabulary" if value.is_string() => Some(value.clone()),
+        _ => None,
     }
 }
 
-fn parse(path: &Path, bytes: &[u8]) -> Result<Value> {
-    serde_json::from_slice(bytes).with_context(|| format!("parse {}", path.display()))
-}
-
-fn write(path: &Path, value: &Value) -> Result<()> {
-    fs::create_dir_all(path.parent().context("settings path has no parent")?)?;
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
-    util::atomic_write(path, &bytes)
-}
-
-fn policy() -> Value {
-    serde_json::from_str(include_str!("hex-settings-allowlist.json"))
-        .expect("embedded Hex allowlist")
-}
-
-fn select(value: &Value, rule: &Value, definitions: &Value, path: &str) -> Result<Value> {
-    if let Some(name) = rule.as_str() {
-        if name == "hotkey" && value.is_null() {
-            return Ok(Value::Null);
-        }
-        if name == "vocabulary" && value.is_string() {
-            return Ok(value.clone());
-        }
-        return select(value, &definitions[name], definitions, path);
-    }
-    match (value, rule) {
-        (Value::Object(values), Value::Object(rules)) => {
-            let mut result = serde_json::Map::new();
-            for (key, child) in values {
-                if let Some(rule) = rules.get(key) {
-                    result.insert(
-                        key.clone(),
-                        select(child, rule, definitions, &format!("{path}.{key}"))?,
-                    );
-                }
-            }
-            Ok(Value::Object(result))
-        }
-        (Value::Array(values), Value::Array(rules)) if rules.len() == 1 => {
-            let result = Value::Array(
-                values
-                    .iter()
-                    .map(|v| select(v, &rules[0], definitions, path))
-                    .collect::<Result<_>>()?,
-            );
-            // Arrays are replaced, not recursively merged. Never erase private or
-            // newly introduced fields inside an array element as a side effect.
-            ensure!(&result == value, "unreviewed fields in Hex array {path}");
-            Ok(result)
-        }
-        (_, Value::Bool(true)) if !value.is_object() && !value.is_array() => Ok(value.clone()),
-        _ => bail!("unexpected Hex setting structure at {path}"),
-    }
-}
-
-fn portable(value: &Value) -> Result<Value> {
-    ensure!(value.is_object(), "Hex settings must be an object");
-    let policy = policy();
-    let result = select(
-        value,
-        &policy["settings"],
-        &policy["definitions"],
-        "settings",
-    )?;
-    if let Some(model) = result
+fn check(selected: &Value) -> Result<()> {
+    if let Some(model) = selected
         .pointer("/transcription/model")
         .and_then(Value::as_str)
     {
@@ -139,7 +42,7 @@ fn portable(value: &Value) -> Result<Value> {
             "local model paths are not portable"
         );
     }
-    Ok(result)
+    Ok(())
 }
 
 fn explicit_vocabulary(value: &mut Value) {
@@ -163,157 +66,29 @@ fn normalize_modes(value: &mut Value) {
     }
 }
 
-fn live_preferences(value: &Value) -> Result<Value> {
-    let mut selected = portable(value)?;
-    // Hex omits empty vocabulary on save. Export it explicitly so removing the
-    // last term propagates, and a subsequent Hex save still compares equal.
-    explicit_vocabulary(&mut selected);
+// Hex omits empty vocabulary on save. Export it explicitly so removing the
+// last term propagates, and a subsequent Hex save still compares equal.
+fn export(selected: &mut Value) {
+    explicit_vocabulary(selected);
     if let Some(mode) = selected.pointer_mut("/dictation_processing/default_mode") {
         explicit_vocabulary(mode);
     }
-    normalize_modes(&mut selected);
-    Ok(selected)
-}
-
-fn merge(target: &mut Value, source: &Value) {
-    if let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) {
-        for (key, value) in source {
-            merge(target.entry(key).or_insert(Value::Null), value);
-        }
-    } else {
-        *target = source.clone();
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Plan {
-    Equal,
-    Capture,
-    Preserve,
-    Apply,
-}
-
-// Compare only managed keys, without allocating filtered copies of either tree.
-fn same_managed(left: &Value, right: &Value, template: &Value) -> bool {
-    match (left, right, template) {
-        (Value::Object(left), Value::Object(right), Value::Object(template)) => template
-            .iter()
-            .all(|(key, rule)| match (left.get(key), right.get(key)) {
-                (Some(left), Some(right)) => same_managed(left, right, rule),
-                (None, None) => true,
-                _ => false,
-            }),
-        _ => left == right,
-    }
-}
-
-fn plan(
-    live: &Value,
-    wanted: &Value,
-    base: Option<&Value>,
-    no_capture: bool,
-    force: bool,
-) -> Result<Plan> {
-    if same_managed(live, wanted, wanted) {
-        return Ok(Plan::Equal);
-    }
-    if force || base.is_none_or(|base| same_managed(base, live, wanted)) {
-        return Ok(Plan::Apply);
-    }
-    if base.is_some_and(|base| same_managed(base, wanted, wanted)) {
-        return Ok(if no_capture {
-            Plan::Preserve
-        } else {
-            Plan::Capture
-        });
-    }
-    bail!(
-        "Hex preferences changed both locally and in the bundle; use hex-settings capture for live-wins, or sync --force-apply for bundle-wins"
-    )
-}
-
-fn execute(paths: &Paths, action: Operation) -> Result<()> {
-    let (required, if_present) = match &action {
-        Operation::Capture { if_present } => (&paths.live, *if_present),
-        Operation::Sync { if_present, .. } => (&paths.bundle, *if_present),
-    };
-    let Some(input) = read_optional(required)? else {
-        ensure!(
-            if_present,
-            "missing Hex settings file {}",
-            required.display()
-        );
-        return Ok(());
-    };
-    let input = parse(required, &input)?;
-    let checkpoint = paths.state.join("baseline.json");
-    match action {
-        Operation::Capture { .. } => {
-            let live = live_preferences(&input)?;
-            eprintln!("hex-settings: Capture");
-            write(&paths.bundle, &live)?;
-            write(&checkpoint, &live)
-        }
-        Operation::Sync {
-            dry_run,
-            no_capture,
-            force_apply,
-            ..
-        } => {
-            let mut wanted = input;
-            ensure!(
-                portable(&wanted)? == wanted,
-                "Hex portable bundle contains unapproved fields"
-            );
-            normalize_modes(&mut wanted);
-            let original = read_optional(&paths.live)?;
-            let mut raw = original
-                .as_deref()
-                .map(|bytes| parse(&paths.live, bytes))
-                .transpose()?
-                .unwrap_or_else(|| json!({}));
-            let mut live = live_preferences(&raw)?;
-            let base = read_optional(&checkpoint)?
-                .map(|bytes| live_preferences(&parse(&checkpoint, &bytes)?))
-                .transpose()?;
-            let decision = plan(&live, &wanted, base.as_ref(), no_capture, force_apply)?;
-            eprintln!(
-                "hex-settings: {decision:?}{}",
-                if dry_run { " (dry run)" } else { "" }
-            );
-            if dry_run || decision == Plan::Preserve {
-                return Ok(());
-            }
-            match decision {
-                Plan::Apply => {
-                    merge(&mut raw, &wanted);
-                    // Hex also saves settings: reject a stale snapshot before writing.
-                    ensure!(
-                        read_optional(&paths.live)? == original,
-                        "Hex settings changed during sync; retry"
-                    );
-                    if let Some(bytes) = original {
-                        util::atomic_write(&paths.state.join("before-apply.json"), &bytes)?;
-                    }
-                    write(&paths.live, &raw)?;
-                    merge(&mut live, &wanted);
-                }
-                Plan::Capture => write(&paths.bundle, &live)?,
-                Plan::Equal => {}
-                Plan::Preserve => unreachable!(),
-            }
-            if base.as_ref() != Some(&live) {
-                write(&checkpoint, &live)?;
-            }
-            Ok(())
-        }
-    }
+    normalize_modes(selected);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use crate::portable_settings::{Plan, parse, read_optional, same_managed, write};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+    };
+
+    fn execute(paths: &Paths, action: Operation) -> Result<()> {
+        portable_settings::execute(&HEX, paths, action)
+    }
 
     fn read(path: &Path) -> Result<Value> {
         parse(path, &fs::read(path)?)
@@ -326,21 +101,32 @@ mod tests {
             "capture":{"routing":{"jevApiKey":"secret"},"enabled":true},
             "labs":{"live_text":true,"future_secret":"secret"}});
         assert_eq!(
-            portable(&value)?,
+            HEX.portable(&value)?,
             json!({"ui_language":"en", "meetings":{"enabled":false,"calendar":{"remind":true}},
             "capture":{"enabled":true},"labs":{"live_text":true}})
         );
-        assert!(portable(&json!({"transcription":{"model":"/private/model"}})).is_err());
-        assert!(portable(&json!({"labs":{"live_text":{"secret":"x"}}})).is_err());
-        assert!(portable(&json!({"capture":null})).is_err());
-        assert!(portable(&json!({"meetings":{"calendar":null}})).is_err());
+        assert!(
+            HEX.portable(&json!({"transcription":{"model":"/private/model"}}))
+                .is_err()
+        );
+        assert!(
+            HEX.portable(&json!({"labs":{"live_text":{"secret":"x"}}}))
+                .is_err()
+        );
+        assert!(HEX.portable(&json!({"capture":null})).is_err());
+        assert!(
+            HEX.portable(&json!({"meetings":{"calendar":null}}))
+                .is_err()
+        );
         assert_eq!(
-            portable(&json!({"raw_dictation_hotkey":null}))?,
+            HEX.portable(&json!({"raw_dictation_hotkey":null}))?,
             json!({"raw_dictation_hotkey":null})
         );
         assert!(
-            portable(&json!({"dictation_processing":{"modes":[{"name":"x","api_key":"secret"}]}}))
-                .is_err()
+            HEX.portable(
+                &json!({"dictation_processing":{"modes":[{"name":"x","api_key":"secret"}]}})
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -351,19 +137,31 @@ mod tests {
         let local = json!({"sound_effects":false});
         let remote = json!({"sound_effects":true,"ui_language":"en"});
         assert_eq!(
-            plan(&local, &base, Some(&base), true, false)?,
+            HEX.plan(&local, &base, Some(&base), true, false)?,
             Plan::Preserve
         );
         assert_eq!(
-            plan(&local, &base, Some(&base), false, false)?,
+            HEX.plan(&local, &base, Some(&base), false, false)?,
             Plan::Capture
         );
-        assert_eq!(plan(&base, &remote, Some(&base), true, false)?, Plan::Apply);
-        assert!(plan(&local, &remote, Some(&base), false, false).is_err());
-        assert_eq!(plan(&local, &remote, Some(&base), true, true)?, Plan::Apply);
-        assert_eq!(plan(&local, &local, Some(&base), true, false)?, Plan::Equal);
         assert_eq!(
-            plan(&remote, &base, Some(&remote), true, false)?,
+            HEX.plan(&base, &remote, Some(&base), true, false)?,
+            Plan::Apply
+        );
+        assert!(
+            HEX.plan(&local, &remote, Some(&base), false, false)
+                .is_err()
+        );
+        assert_eq!(
+            HEX.plan(&local, &remote, Some(&base), true, true)?,
+            Plan::Apply
+        );
+        assert_eq!(
+            HEX.plan(&local, &local, Some(&base), true, false)?,
+            Plan::Equal
+        );
+        assert_eq!(
+            HEX.plan(&remote, &base, Some(&remote), true, false)?,
             Plan::Equal
         );
         let template = json!({"labs":{"live_text":true},"vocabulary":["Hex"]});
@@ -396,8 +194,8 @@ mod tests {
         let checkpoint = paths.state.join("baseline.json");
         fs::write(&checkpoint, b"corrupt")?;
         execute(&paths, Operation::Capture { if_present: false })?;
-        assert_eq!(read(&paths.bundle)?, live_preferences(&live)?);
-        assert_eq!(read(&checkpoint)?, live_preferences(&live)?);
+        assert_eq!(read(&paths.bundle)?, HEX.live_preferences(&live)?);
+        assert_eq!(read(&checkpoint)?, HEX.live_preferences(&live)?);
         assert!(read_optional(root.path()).is_err());
         Ok(())
     }
@@ -464,7 +262,7 @@ mod tests {
         // Another machine still has the old vocabulary and its old baseline.
         write(&paths.live, &original)?;
         let checkpoint = paths.state.join("baseline.json");
-        write(&checkpoint, &live_preferences(&original)?)?;
+        write(&checkpoint, &HEX.live_preferences(&original)?)?;
         let sync = || Operation::Sync {
             dry_run: false,
             no_capture: true,
