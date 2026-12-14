@@ -149,7 +149,6 @@ let
   '';
   parakeet = pkgs.callPackage ../../../pkgs/hermes-parakeet/default.nix { ffmpeg = pkgs.ffmpeg-headless; };
   parakeetModel = pkgs.fetchurl {
-    # The exact Q8_0 GGUF that Hex uses on main and laptop.
     url = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/85ac09ea12fc4b1112fa76810059364bc6adc9de/parakeet-tdt-0.6b-v3-Q8_0.gguf";
     hash = "sha256-WFn3eUTvzY6vojpjUHMZYLK1WyID31HzGWZcgH2ALMc=";
   };

@@ -63,10 +63,14 @@ Chezmoi tracks `~/.config/hex/portable-settings.json`, captured from the current
 preferences with `hex-settings capture`. The bundle selects Cohere Transcribe,
 English transcription and UI, Meta+Space dictation, Ctrl+Alt+V paste-last,
 toggle recording, the current Labs switches and five-minute idle unloading.
-T3's portable settings also select Cohere and English. Both applications use the
-same checksum-verified Q8_0 model: Home Manager links T3's model cache entry to
-Hex's downloaded file. There is one 2.41 GB download per machine, outside Git and
-the Nix store. Loading it in both apps can still use separate RAM/GPU memory.
+
+Cohere can't use vocabulary hints during recognition. Hex applies Global
+replacements after transcription. T3 uses Parakeet v3 in English and passes
+vocabulary hints to the model. `t3-settings sync` imports both the vocabulary
+and Global replacements from the Hex bundle into T3's dictionary. Keep aliases
+specific: `new shell output` can map to `Nushell output` without changing
+`open a new shell`.
+
 The allowlist in `pkgs/host-tools/src/hex-settings-allowlist.json` includes
 shortcuts, output modes, rewrite prompts and vocabulary. Review personal text
 in those preferences before saving it to Git.

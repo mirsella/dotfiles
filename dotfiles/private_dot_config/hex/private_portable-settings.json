@@ -128,6 +128,34 @@
         {
           "matched_phrase": "voxricom",
           "output": "voxride.com"
+        },
+        {
+          "matched_phrase": "test flight",
+          "output": "TestFlight"
+        },
+        {
+          "matched_phrase": "frame itches",
+          "output": "frame hitches"
+        },
+        {
+          "matched_phrase": "new shell output",
+          "output": "Nushell output"
+        },
+        {
+          "matched_phrase": "mini tier down",
+          "output": "menu teardown"
+        },
+        {
+          "matched_phrase": "baby game theory skill",
+          "output": "bevy-game-verification skill"
+        },
+        {
+          "matched_phrase": "open code execute",
+          "output": "OpenCode execute"
+        },
+        {
+          "matched_phrase": "2FR codes",
+          "output": "2FA codes"
         }
       ],
       "transformations": [],
@@ -219,7 +247,7 @@
   "sound_theme": "signature",
   "transcription": {
     "language": "en",
-    "model": "parakeet_v3"
+    "model": "cohere_transcribe"
   },
   "transcription_device": "auto",
   "ui_language": "en",
@@ -289,8 +317,7 @@
     },
     {
       "sounds_like": [
-        "CloudCode",
-        "cloud code"
+        "CloudCode"
       ],
       "term": "Claude Code"
     },
@@ -345,13 +372,7 @@
       ],
       "term": "AGENTS.md"
     },
-    {
-      "sounds_like": [
-        "IDB",
-        "CDB"
-      ],
-      "term": "ADB"
-    },
+    "ADB",
     {
       "sounds_like": [
         "end-off"
@@ -361,12 +382,7 @@
     "cloudflare",
     "wasm",
     "vercel",
-    {
-      "sounds_like": [
-        "sparing"
-      ],
-      "term": "spine"
-    },
+    "spine",
     "cargo",
     "rust",
     "leptos",
@@ -447,12 +463,7 @@
       ],
       "term": "Mushroom Mage"
     },
-    {
-      "sounds_like": [
-        "puffing"
-      ],
-      "term": "pathing"
-    },
+    "pathing",
     {
       "sounds_like": [
         "toogle",
@@ -470,12 +481,7 @@
     "transactional",
     "spritesheets",
     "biasing",
-    {
-      "sounds_like": [
-        "APE"
-      ],
-      "term": "API"
-    }
+    "API"
   ],
   "vocabulary_boost": "normal"
 }

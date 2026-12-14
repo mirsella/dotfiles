@@ -1,6 +1,6 @@
 { lib, rustPlatform, fetchFromGitHub, cmake, ffmpeg }:
 let
-  # Match Hex's engine as well as its model, including its Parakeet vocabulary extension.
+  # Use Hex's transcription engine for its Parakeet vocabulary extension.
   transcribe = fetchFromGitHub {
     owner = "anomalyco";
     repo = "transcribe.cpp";
