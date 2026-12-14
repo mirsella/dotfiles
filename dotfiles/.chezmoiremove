@@ -70,7 +70,7 @@
 # Nushell generates Atuin's integration in its user autoload directory now.
 .local/share/nushell/vendor/autoload/atuin.nu
 
-# GPT Sol review loop retired with the OpenAI subscription.
+# Astra replaces the old Sol reviewer.
 .config/opencode/skills/sol-loop
 
 # `sweep --json | from json` replaced the Nushell sweep wrapper.

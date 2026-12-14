@@ -34,23 +34,14 @@ $ARGUMENTS
    been examined, justified improvements applied and the resulting diff checked.
    Carry its scope, improvements and verification evidence into the next stage.
    No edits needed is a valid result; an abbreviated inspection is not.
-3. **Review and fix.** Read the reviews skill and review the completed change,
-   then fix findings under its rules. Give the reviewer the requirements, owned
-   diff and verification results; let it inspect the code rather than relying on
-   the cleanup summary. Keep the reviewed code stable while review runs.
-
-4. **Repeat only when warranted.** Apply cleancode to each batch of fixes that
-   adds or materially restructures code, including affected callers. If the
-   fixes changed behavior in a non-trivial way, have those changes reviewed
-   once more.
-
-   Review material changes since the last round. Do not restart full cleanup
-   over unchanged code or re-review cosmetic edits.
-
-   If a delegated review leaves a small, well-understood fix and no further
-   round is warranted or available, apply it, clean it up as needed, review the
-   final diff yourself, and run the affected checks. Say what you reviewed
-   yourself. Leave the work unlanded if correctness is still uncertain.
+3. **Review and fix.** Follow the reviews skill with its default Astra High
+   reviewer unless the user specifies another. Pass through any override.
+   Give the reviewer the requirements, owned diff and verification results.
+   Have it inspect the code rather than relying on the cleanup summary.
+4. **Recheck within the same loop.** Before each recheck, apply cleancode to
+   fixes that add or materially restructure code, including affected callers.
+   Keep one `astra-loop` budget across all stages, including later changes
+   during verification or landing. Never substitute self-review for approval.
 5. **Verify the final state.** Run only the remaining checks needed after the
    preceding stages. Reuse earlier results that later edits did not invalidate.
    This does not postpone checks needed during cleanup or review to establish
@@ -64,9 +55,9 @@ $ARGUMENTS
 ## Landing and settling
 
 After the steps, follow the land skill even if optional follow-ups are left.
-If cleanup is incomplete, a correctness finding remains unresolved, or a
-required check failed or could not run, leave the work unlanded and report the
-blocker under **Left to do**.
+Leave the work unlanded and report the blocker under **Left to do** if the
+reviewer has not approved the current behavior, cleanup is incomplete, a
+correctness finding remains open or a required check failed or could not run.
 
 If committing or rebasing requires material edits, cover the affected changes
 with cleanup, review and necessary checks before merging or pushing. Reuse

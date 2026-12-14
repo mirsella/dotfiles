@@ -8,12 +8,12 @@ changes and work you delegated. Focus on concrete defects introduced by this
 work that are worth fixing before merge, not style preferences, speculative
 hardening, or pre-existing issues.
 Other agents may be working in the same worktree — only review your own changes, never theirs. If ownership of a hunk is shared or uncertain, exclude it. Formatting is fine.
-Delegate the read-only review to one native subagent for fresh context.
 
-Give the reviewer the owned diff, relevant context, and existing verification
-results. It should report concrete defects and verification gaps without editing
-files or running builds, linters, or tests. The parent agent owns fixes and any
-needed verification.
+Follow `~/.config/opencode/skills/astra-loop/SKILL.md` for the whole review,
+including rechecks. Use only GPT-6.3 Astra High on the ChatGPT login unless
+the user specifies a different reviewer. Carry any override through every round.
+
+The reviewer is read-only. The parent owns fixes and verification.
 
 $ARGUMENTS
 

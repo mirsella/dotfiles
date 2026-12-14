@@ -10,13 +10,17 @@ relevant checks. Give council the updated implementation; do not defer known
 fixes until reviews return. If the user wants to discard the implementation
 and explore new ideas, skip fixes to code being replaced.
 
-Bring in a delegate to help with the user's request, usually for review or
-feedback. By default, council is one native subagent on your own model at high
-reasoning effort. If the user's instructions name council members, use those
-instead: in T3 Code, resolve them with `orchestrator_capabilities` and start
-one `delegate_task` per member in parallel; elsewhere, start one subagent per
-member on that model, in parallel. If a named member is unavailable,
-report it instead of substituting.
+By default, ask both of these OpenCode reviewers in parallel at High:
+
+- GPT-6.3 Astra: `openai/gpt-6.3-astra` with ChatGPT login, never an API key.
+- Claude Opus 5.5: `anthropic-grant/claude-opus-5-5` on Claude Platform credit.
+
+Use the user's roster instead if specified. In T3 Code, resolve the targets
+with `orchestrator_capabilities`. Start a fresh `delegate_task` per member
+each round. For the defaults set `target.providerInstanceId` to `opencode`
+and `target.options` to `{"variant":"high"}`. Elsewhere, use a subagent per member
+with the same model, effort and credentials. Report unavailable members
+instead of substituting another model or billing route.
 
 Give each delegate the request and relevant context. For review or feedback,
 keep their work read-only. Collect their responses and summarize the useful
@@ -42,7 +46,8 @@ Rounds: 2
 
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
-| <model the delegate ran on> | 7/10 | 9/10 |
+| GPT-6.3 Astra | 7/10 | 9/10 |
+| Claude Opus 5.5 | 8/10 | 9/10 |
 ```
 
 If a delegate gives no score, write `no score`. Do not invent one.

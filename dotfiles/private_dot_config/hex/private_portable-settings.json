@@ -98,6 +98,10 @@
           "output": "chezmoi"
         },
         {
+          "matched_phrase": "Astra loop",
+          "output": "astra-loop"
+        },
+        {
           "matched_phrase": "My T-minions",
           "output": "Mighty Minions"
         },
@@ -276,6 +280,12 @@
         "Clean coal"
       ],
       "term": "cleancode"
+    },
+    {
+      "sounds_like": [
+        "Astra loop"
+      ],
+      "term": "astra-loop"
     },
     {
       "sounds_like": [

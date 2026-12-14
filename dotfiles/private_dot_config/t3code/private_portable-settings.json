@@ -31,7 +31,7 @@
     "environmentIdentificationMode": "artwork",
     "favorites": [
       {
-        "model": "opencode-go/step-5-preview-free",
+        "model": "openai/gpt-6.3-astra",
         "provider": "opencode"
       }
     ],
@@ -61,7 +61,6 @@
     "panelAnimationDurationMs": 200,
     "persistComposerContextStrip": true,
     "proactivePanelsEnabled": false,
-    "providerModelPreferences": {},
     "pullRequestLinksOpenInApp": true,
     "readAloud": {
       "backgroundPlayback": true,
@@ -79,7 +78,6 @@
     "sideThreadOpenTarget": "panel",
     "sidebarProjectGroupingMode": "repository",
     "sidebarProjectSortOrder": "updated_at",
-    "sidebarRowLayout": {},
     "sidebarThreadSortOrder": "updated_at",
     "sidebarWorkingShelfEnabled": true,
     "snapShotAnimations": true,
@@ -130,7 +128,7 @@
     "defaultAutoPull": true,
     "defaultModelSelection": {
       "instanceId": "opencode",
-      "model": "claude-agent/opus",
+      "model": "openai/gpt-6.3-astra",
       "options": [
         {
           "id": "variant",
@@ -141,19 +139,7 @@
     "defaultThreadEnvMode": "local",
     "favorites": [
       {
-        "model": "opencode/deepseek-v4.1-flash-free",
-        "provider": "opencode"
-      },
-      {
-        "model": "claude-agent/opus",
-        "provider": "opencode"
-      },
-      {
-        "model": "claude-agent/claude-fable-5-2[1m]",
-        "provider": "opencode"
-      },
-      {
-        "model": "claude-agent/haiku",
+        "model": "openai/gpt-6.3-astra",
         "provider": "opencode"
       }
     ],
@@ -474,12 +460,12 @@
       ]
     },
     "storageCleanup": {
-      "browserArtifactsAfterDays": 8,
-      "logsAfterDays": 8
+      "browserArtifactsAfterDays": 5,
+      "logsAfterDays": 5
     },
     "textGenerationModelSelection": {
       "instanceId": "opencode",
-      "model": "claude-agent/haiku"
+      "model": "anthropic-grant/claude-haiku-5-5"
     },
     "threadGroupsEnabled": true,
     "usageModelAliases": {
@@ -516,7 +502,7 @@
         "binaryPath": "~/.local/bin/codex"
       },
       "driver": "codex",
-      "enabled": true,
+      "enabled": false,
       "usageAccess": "allowed"
     },
     "opencode": {
@@ -530,6 +516,31 @@
     }
   },
   "keybindings": [
+    {
+      "command": "thread.stop",
+      "key": "escape",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || (composerFocus && composerEmpty))"
+    },
+    {
+      "command": "composer.decreaseEffort",
+      "key": "ctrl+shift+,",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || composerFocus)"
+    },
+    {
+      "command": "composer.increaseEffort",
+      "key": "ctrl+shift+.",
+      "when": "!terminalFocus && !previewFocus && (!editableFocus || composerFocus)"
+    },
+    {
+      "command": "usage.period.month",
+      "key": "mod+alt+3",
+      "when": "usagePageOpen && isMac"
+    },
+    {
+      "command": "usage.period.quarter",
+      "key": "mod+alt+4",
+      "when": "usagePageOpen && isMac"
+    },
     {
       "command": "thread.steerQueuedMessage",
       "key": "ctrl+enter",
@@ -984,12 +995,12 @@
     {
       "command": "usage.period.month",
       "key": "mod+shift+3",
-      "when": "usagePageOpen"
+      "when": "usagePageOpen && !isMac"
     },
     {
       "command": "usage.period.quarter",
       "key": "mod+shift+4",
-      "when": "usagePageOpen"
+      "when": "usagePageOpen && !isMac"
     }
   ],
   "projects": [

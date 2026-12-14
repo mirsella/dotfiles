@@ -45,7 +45,7 @@
 {{- end -}}
 {
   "$schema": "https://opencode.ai/v2/config.json",
-  "model": "claude-agent/opus",
+  "model": "openai/gpt-6.3-astra",
   "plugins": [
 {{ if $workstation -}}
 {{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
@@ -117,10 +117,9 @@
         }
       }
     },
-    // The monthly Claude Platform promotional credit, only for sessions put on
-    // it by name. The grant rejects Claude Code traffic, so its key stays out of
-    // the environment Claude Code inherits. The built-in anthropic provider stays
-    // denied because it exposes every catalog model; Fable is left out for cost.
+    // Council and the T3 writer use Claude Platform credit. The grant rejects
+    // Claude Code traffic, so keep its key out of the environment. Allow only
+    // these models instead of the full Anthropic catalog (Fable costs more).
     "anthropic-grant": {
       "name": "Anthropic grant (promotional credit)",
       "canonical": "anthropic",
@@ -129,16 +128,20 @@
       },
       "models": {
         "claude-opus-5-5": {},
-        "claude-sonnet-5-5": {}
+        "claude-sonnet-5-5": {},
+        "claude-haiku-5-5": {}
       }
     },
     {{- end }}
-    // "Sign in with ChatGPT" mints api.openai.com tokens, which the legacy
-    // /sleev/opencode/codex route (chatgpt.com Codex backend) rejects with 401.
+    // Match Sleev to the local OAuth method. Laptop uses Codex browser;
+    // Sign in with ChatGPT uses the OpenAI API endpoint.
     "openai": {
       "settings": {
         "chunkTimeout": 180000,
-        "baseURL": "http://127.0.0.1:17321/sleev/opencode/openai"
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/{{ ternary "codex" "openai" (eq .chezmoi.hostname "laptop") }}"
+      },
+      "models": {
+        "gpt-6.3-astra": { "settings": { "reasoningEffort": "high" } }
       }
     },
     // Keep OpenCode's free models direct, without Sleev headers or baseURL

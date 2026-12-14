@@ -256,7 +256,13 @@ uses the native package updater.
 
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins`, native MCP/permission/provider shapes, and Sleev provider
-headers beside `settings.baseURL` for `openai`. The `opencode`
+headers beside `settings.baseURL` for `openai`. Match the Sleev route to
+the OpenCode login: `main` uses Sign in with ChatGPT (`/sleev/opencode/openai`),
+and `laptop` uses Codex browser (`/sleev/opencode/codex`). Update the template
+if you switch login methods. Both use the ChatGPT subscription for
+GPT-6.3 Astra High, the default for OpenCode, T3 and the review loop. Keep
+OpenAI API keys out of this route: a project spend limit cannot restrict
+charges to the subscription's promotional grant. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
 OpenCode's `claude-agent` provider uses the Claude Code login and its own
 `settings.baseURL` for Sleev. Connect `claude-agent` in OpenCode on each
@@ -265,11 +271,13 @@ Claude Platform promotional credit. Its key is the SOPS secret
 `anthropic_grant_api_key`, which Home Manager installs at
 `~/.config/opencode/anthropic-grant-key`, outside every process environment:
 the grant rejects Claude Code traffic, so Claude Code must stay on the
-subscription. The provider offers
-Opus 5.5 and Sonnet 5.5 (not Fable, for cost) for sessions you put on it by
-name, such as reviews. The built-in `anthropic` provider stays denied because
-it exposes the whole model catalog. T3 writes titles and commit messages with
-`claude-agent/haiku`. Sleev's v2 setup leaves automatic compaction at its default.
+subscription. Select `anthropic-grant` explicitly to use Opus 5.5, Sonnet 5.5
+or Haiku 5.5. We exclude Fable because of its cost. Council pairs Opus on
+this grant with Astra on ChatGPT. T3 writes titles and commit messages with
+`anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
+denied because it exposes the whole model catalog.
+
+Sleev's v2 setup leaves automatic compaction at its default.
 Terminal plugins use absolute file URLs because native CLI plugin paths resolve
 from the working directory.
 Runtime TUI preference changes write to `cli.json`; save them in its chezmoi
