@@ -31,6 +31,10 @@
     "environmentIdentificationMode": "artwork",
     "favorites": [
       {
+        "model": "opencode-go/step-5-preview-free",
+        "provider": "opencode"
+      },
+      {
         "model": "openai/gpt-6.3-astra",
         "provider": "opencode"
       }
@@ -138,6 +142,22 @@
     },
     "defaultThreadEnvMode": "local",
     "favorites": [
+      {
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "provider": "opencode"
+      },
+      {
+        "model": "claude-agent/opus",
+        "provider": "opencode"
+      },
+      {
+        "model": "claude-agent/claude-fable-5-2[1m]",
+        "provider": "opencode"
+      },
+      {
+        "model": "claude-agent/haiku",
+        "provider": "opencode"
+      },
       {
         "model": "openai/gpt-6.3-astra",
         "provider": "opencode"
