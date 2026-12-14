@@ -133,10 +133,12 @@
       }
     },
     {{- end }}
+    // "Sign in with ChatGPT" mints api.openai.com tokens, which the legacy
+    // /sleev/opencode/codex route (chatgpt.com Codex backend) rejects with 401.
     "openai": {
       "settings": {
         "chunkTimeout": 180000,
-        "baseURL": "http://127.0.0.1:17321/sleev/opencode/codex"
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/openai"
       }
     },
     // Keep OpenCode's free models direct, without Sleev headers or baseURL
