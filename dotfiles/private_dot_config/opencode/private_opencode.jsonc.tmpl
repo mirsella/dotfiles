@@ -117,9 +117,8 @@
         }
       }
     },
-    // Council and the T3 writer use Claude Platform credit. The grant rejects
-    // Claude Code traffic, so keep its key out of the environment. Allow only
-    // these models instead of the full Anthropic catalog (Fable costs more).
+    // The grant rejects Claude Code traffic. Keep its key out of the
+    // environment and exclude Fable because of its cost.
     "anthropic-grant": {
       "name": "Anthropic grant (promotional credit)",
       "canonical": "anthropic",

@@ -70,8 +70,9 @@
 # Nushell generates Atuin's integration in its user autoload directory now.
 .local/share/nushell/vendor/autoload/atuin.nu
 
-# Astra replaces the old Sol reviewer.
+# The reviews skill handles every reviewer and round count.
 .config/opencode/skills/sol-loop
+.config/opencode/skills/astra-loop
 
 # `sweep --json | from json` replaced the Nushell sweep wrapper.
 .config/nushell/sweep.nu

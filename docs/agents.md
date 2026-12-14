@@ -260,7 +260,7 @@ headers beside `settings.baseURL` for `openai`. Match the Sleev route to
 the OpenCode login: `main` uses Sign in with ChatGPT (`/sleev/opencode/openai`),
 and `laptop` uses Codex browser (`/sleev/opencode/codex`). Update the template
 if you switch login methods. Both use the ChatGPT subscription for
-GPT-6.3 Astra High, the default for OpenCode, T3 and the review loop. Keep
+GPT-6.3 Astra High, the default for OpenCode and T3. Keep
 OpenAI API keys out of this route: a project spend limit cannot restrict
 charges to the subscription's promotional grant. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
@@ -272,8 +272,8 @@ Claude Platform promotional credit. Its key is the SOPS secret
 `~/.config/opencode/anthropic-grant-key`, outside every process environment:
 the grant rejects Claude Code traffic, so Claude Code must stay on the
 subscription. Select `anthropic-grant` explicitly to use Opus 5.5, Sonnet 5.5
-or Haiku 5.5. We exclude Fable because of its cost. Council pairs Opus on
-this grant with Astra on ChatGPT. T3 writes titles and commit messages with
+or Haiku 5.5. We exclude Fable because of its cost.
+T3 writes titles and commit messages with
 `anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
 denied because it exposes the whole model catalog.
 
@@ -525,6 +525,15 @@ rollback.
 OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.md`,
 tracked under `dotfiles/private_dot_config/opencode/skills/`. Edit the live skill
 files and save them with `chezmoi re-add` after reviewing the shared repository.
+
+`reviews` defaults to GPT-6.3 Astra Medium on ChatGPT. `$reviews grant`
+selects Opus `xhigh` on `anthropic-grant`. If the grant provider fails,
+the review continues on the matching `claude-agent` model. `finish` passes
+review options through. Round limits include the first review and allow
+early stopping.
+
+`council` runs Astra `high` on ChatGPT and `claude-agent/opus` at `xhigh`
+in parallel.
 
 Home Manager links `~/.agents/skills` to the editable OpenCode skills for Codex
 and Hermes. [Codex discovers user skills through that directory](https://developers.openai.com/codex/skills).

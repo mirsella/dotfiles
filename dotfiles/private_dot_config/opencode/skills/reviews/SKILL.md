@@ -1,50 +1,50 @@
 ---
 name: reviews
-description: Review only code changed in this session by this agent and fix important defects; ask before substantial fixes. Use when the user asks to review session changes.
+description: Review and fix session changes when asked for a code review or as part of finish.
 ---
-
-Review only the code changed in this session by this agent, including committed
-changes and work you delegated. Focus on concrete defects introduced by this
-work that are worth fixing before merge, not style preferences, speculative
-hardening, or pre-existing issues.
-Other agents may be working in the same worktree — only review your own changes, never theirs. If ownership of a hunk is shared or uncertain, exclude it. Formatting is fine.
-
-Follow `~/.config/opencode/skills/astra-loop/SKILL.md` for the whole review,
-including rechecks. Use only GPT-6.3 Astra High on the ChatGPT login unless
-the user specifies a different reviewer. Carry any override through every round.
-
-The reviewer is read-only. The parent owns fixes and verification.
 
 $ARGUMENTS
 
-## Fix by default
+Review the requested scope. By default, cover only this session's changes,
+including commits and delegated work.
 
-Choose and apply the best fix without asking about routine implementation
-choices. Include related supporting code and affected callers when needed to
-fix the problem properly.
+## Review and fix
 
-Fix causes rather than layering workarounds. Prefer deletion, canonical APIs,
-and local behavior without sacrificing meaningful performance. Refactor as
-needed for the fix, not as a separate cleanup pass.
+Use a fresh read-only reviewer each round. Honor model and effort overrides.
+In T3, use `delegate_task` with role `review` and the effort in
+`target.options.variant`. Both targets below use `opencode`:
 
-## Ask before big fixes
+- Default: `openai/gpt-6.3-astra` at `medium` via ChatGPT login.
+- Only on request: `grant` selects `anthropic-grant/claude-opus-5-5` at `xhigh`.
 
-Ask before substantial fixes or consequential decisions, such as broad
-refactors, major design changes, breaking external contracts, data migrations,
-or choosing between materially different intended behaviors. Explain your
-recommendation and wait for approval, even when the best option seems clear.
+If `anthropic-grant` runs out of credit or otherwise fails, report why and
+switch to the matching `claude-agent` model (`opus`, `sonnet` or `haiku`)
+for the rest of the review. Keep the effort and retry the same round once.
+Resume the reviewer where supported. In T3, replace a failed delegate with
+a fresh `delegate_task` carrying the brief and findings so far. A wait
+timeout alone doesn't mean the delegate failed.
 
-## Verification and reporting
+Give the reviewer the intent, diff and check results. Ask them to inspect
+the code and its callers for concrete regressions. Verify findings yourself,
+fix defects at their source and skip nits. Reuse valid results and run
+focused checks for fixes plus any checks the repository requires.
 
-Review code by default; this command does not automatically run formatting,
-Clippy, builds, or tests. Reuse valid results from implementation. After fixes,
-follow repository requirements and run only the smallest checks needed for the
-affected behavior or a concrete uncertainty. Finish the fixes before checking;
-do not repeat a successful check unless later changes invalidate it. A release
-gate is not a routine review step.
-Report performed checks, reused results, or review-only verification in a single
-line: "checks: ". State any remaining verification gap.
+## Rounds
 
-Without jumping a line, briefly report improvement with one line: `diff: Total <counts> | Code <counts> | Tests <counts>`.
-Counts are `+/-net (+added/-deleted)`, with only net numbers bold. Count only your
-edits in this turn; Tests includes inline tests and fixtures, Code everything else.
+Stop when the work looks sound. A requested count is the maximum, including
+the first review. Without a limit, aim for three rounds or fewer and go up
+to six only if substantive defects keep surfacing.
+
+Decide whether to recheck without asking the user. Focus rechecks on
+behavior changes and open issues. Verify small, clear fixes yourself. Ask
+only about decisions that need the user's judgment. If correctness remains
+uncertain, explain why and leave the work unlanded.
+
+## Report
+
+`checks:` What you verified, reused or couldn't check.
+`diff: Total <counts> | Code <counts> | Tests <counts>`
+
+Keep these lines together. Count only your edits this turn, including
+inline tests and fixtures under Tests. Use `+/-net (+added/-deleted)`
+with only the net numbers bold.
