@@ -62,7 +62,9 @@ pub(super) fn cleanup(
             .candidates
             .retain(|candidate| only.contains_key(&candidate.path));
     }
-    let first = sources.first_pass(cutoff, &held);
+    // Only the timer may repair scratch repositories. Manual cleanup must
+    // match its read-only preview and the identities the user confirmed.
+    let first = sources.first_pass(cutoff, &held, !dry_run && only.is_none());
     if !dry_run && first.iter().any(|decision| matches!(decision, Ok(Ok(_)))) {
         sources.refresh();
     }
@@ -382,6 +384,7 @@ impl Sources {
         &mut self,
         cutoff: SystemTime,
         held: &(dyn Fn(&Path) -> Option<String> + Sync),
+        repair: bool,
     ) -> Vec<Decision<Fingerprint>> {
         let _memory = tree_scan::remember();
         // `list` orders the candidates that need T3 state last.
@@ -393,7 +396,7 @@ impl Sources {
             let (early, late) = this.candidates.split_at(split);
             let decisions =
                 worktree_prune::first_pass(early, cutoff, held, &|candidate, cutoff| {
-                    this.check(candidate, cutoff)
+                    this.inspect(candidate, cutoff, repair)
                 });
             let prechecks = tree_scan::parallel(late, |candidate| {
                 if held(&candidate.path).is_some() {
@@ -449,7 +452,7 @@ impl Sources {
                 &this.candidates[split..],
                 cutoff,
                 held,
-                &|candidate, cutoff| this.check(candidate, cutoff),
+                &|candidate, cutoff| this.inspect(candidate, cutoff, repair),
             ));
         }
         decisions
@@ -468,6 +471,15 @@ impl Sources {
 
     /// Every check of one candidate against `cutoff`.
     pub(crate) fn check(&self, candidate: &Candidate, cutoff: SystemTime) -> Result<Fingerprint> {
+        self.inspect(candidate, cutoff, false)
+    }
+
+    fn inspect(
+        &self,
+        candidate: &Candidate,
+        cutoff: SystemTime,
+        repair: bool,
+    ) -> Result<Fingerprint> {
         let Candidate {
             kind, path, device, ..
         } = candidate;
@@ -477,7 +489,7 @@ impl Sources {
                 if *kind == Kind::TaskScratch {
                     self.check_sessions(path, cutoff)?;
                 }
-                worktree_prune::inspect_tree(path, *device, cutoff, false)?
+                worktree_prune::inspect_scratch(path, *device, cutoff, repair)?
             }
             Kind::T3Worktree | Kind::OpenCode | Kind::Dev => {
                 // A precheck holds only for the cutoff it was made against.
@@ -612,7 +624,7 @@ pub(super) fn survey(
     let _scans = tree_scan::remember();
     let mut sources = Sources::list(home, t3_offline);
     let held = keeps.holds(&sources.candidates, now);
-    let first = sources.first_pass(cutoff, &held);
+    let first = sources.first_pass(cutoff, &held, false);
     let checked: Vec<_> = sources.candidates.iter().zip(&first).collect();
     let mut rows = tree_scan::parallel(&checked, |(candidate, decision)| {
         classify(

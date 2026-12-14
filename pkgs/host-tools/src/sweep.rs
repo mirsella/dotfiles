@@ -21,6 +21,7 @@ mod builds;
 mod caches;
 mod desktop;
 mod listing;
+mod restore;
 mod trash;
 mod workspaces;
 
@@ -505,9 +506,9 @@ pub enum Command {
     ///
     /// Git branches do not have to be merged. Sweep saves recoverable Git work
     /// locally before removing a workspace, or leaves the workspace alone if it
-    /// cannot save that work safely. Sweep does not back up plain scratch
-    /// files, Git-ignored files, or working-file edits inside a linked
-    /// worktree's root `.scratch/`.
+    /// cannot save that work safely. It saves small source files and notes at
+    /// plain scratch roots. Ignored files and working-file edits inside a
+    /// linked worktree's root `.scratch/` are disposable.
     #[command(verbatim_doc_comment)]
     Clean(Clean),
     /// Hold a workspace in place, or list current holds.
@@ -552,14 +553,23 @@ Examples:
         /// the current directory.
         path: PathBuf,
     },
-    /// List recoverable Git work saved during cleanup.
+    /// List saved work and the command to restore each workspace.
     ///
-    /// Lists local Git branches, bundles, and shallow repository archives saved
-    /// by sweep, with commands to recover them. It also drops expired copies
-    /// after 30 days. This command cannot recover ignored files or ordinary
-    /// scratch artifacts.
+    /// Lists local Git branches, bundles, repository archives and scratch
+    /// sources. Drops expired copies after 30 days.
     #[command(verbatim_doc_comment)]
     Wip,
+    /// Recover saved work into a new directory without consuming the save.
+    ///
+    /// Creates detached worktrees for saved edits, or HEAD if there are none.
+    /// Scratch sources go at the top level. See `sweep wip` for recovery IDs.
+    Restore {
+        /// Workspace name, original path, saved branch or recovery ID.
+        name: String,
+        /// New directory to create (default: ./<workspace>-restored).
+        #[arg(long)]
+        into: Option<PathBuf>,
+    },
     /// The hourly timer's run: `sweep clean --yes` that also notifies about
     /// workspaces that need attention. `--only` leaves out categories a host
     /// handles elsewhere, such as a longer Trash retention.
@@ -1030,51 +1040,52 @@ fn keep(home: &Path, path: Option<&Path>, duration: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-fn wip(home: &Path) -> Result<()> {
+fn wip(home: &Path, restore: Option<(&str, Option<PathBuf>)>) -> Result<()> {
     let now = salvage::now();
     let dir = state_dir(home);
     let _lock = lock(&dir)?;
     let file = dir.join("saved.json");
-    let saved: Vec<Saved> = load_json(&file)?;
+    let mut saved: Vec<Saved> = load_json(&file)?;
+    if let Some((name, into)) = restore {
+        saved.retain(|entry| !entry.expired(now));
+        return restore::run(home, &saved, name, into);
+    }
     let saved = salvage::expire(saved, now);
+    store_json(&file, &saved)?;
     if saved.is_empty() {
-        println!("No saved work. Removals save uncommitted changes here first.");
+        println!("No saved work.");
         return Ok(());
     }
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    for entry in &saved {
+    for entry in restore::groups(&saved) {
         let age = Duration::from_secs(now.saturating_sub(entry.at));
         let left =
             Duration::from_secs((entry.at + salvage::KEEP_SAVED_DAYS * 86_400).saturating_sub(now));
         println!(
             "{}  (saved {} ago, dropped in {})",
-            relative(&entry.workspace, home),
+            relative(entry.workspace, home),
             human_span(age),
             human_span(left)
         );
-        match &entry.place {
-            Place::Branch { repo, branch, .. } => {
-                let checkout = repo.parent().unwrap_or(repo);
-                println!("    git -C {} switch {branch}", relative(checkout, home));
-            }
-            Place::Bundle { file, links, stash } => {
-                let path = quote(&file.display().to_string());
-                println!(
-                    "    git {} {path} restored.git",
-                    salvage::MIRROR_CLONE.join(" ")
-                );
-                for args in links.commands(stash) {
-                    let args = args.into_iter().map(quote).collect::<Vec<_>>().join(" ");
-                    println!("    git -C restored.git {args}");
+        println!("    sweep restore {}", entry.id);
+        for place in entry.places {
+            match place {
+                Place::Branch { repo, branch, .. } => {
+                    println!("    {branch} in {}", relative(repo, home))
                 }
-            }
-            Place::ShallowArchive { file } => {
-                let path = quote(&file.display().to_string());
-                println!("    tar --extract --keep-old-files --file {path}");
+                Place::Bundle { file, .. } => println!("    Bundle: {}", file.display()),
+                Place::ShallowArchive { file } => {
+                    println!("    Shallow history: {}", file.display())
+                }
+                Place::PartialArchive { file } => {
+                    println!("    Partial history: {}", file.display())
+                }
+                Place::Scratch { file, count } => {
+                    println!("    Scratch files ({count}): {}", file.display())
+                }
             }
         }
     }
-    store_json(&file, &saved)
+    Ok(())
 }
 
 fn unkeep(home: &Path, path: &Path) -> Result<()> {
@@ -1104,7 +1115,8 @@ pub fn run(command: Option<Command>, list: List) -> Result<()> {
         Command::Clean(options) => clean(&home, &options),
         Command::Keep { path, duration } => keep(&home, path.as_deref(), duration.as_deref()),
         Command::Unkeep { path } => unkeep(&home, &path),
-        Command::Wip => wip(&home),
+        Command::Wip => wip(&home, None),
+        Command::Restore { name, into } => wip(&home, Some((&name, into))),
         Command::Auto(select) => auto(&home, &select),
         Command::Notify { request } => attention::wait(&request),
     }

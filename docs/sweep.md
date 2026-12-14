@@ -21,7 +21,14 @@ leave T3's worktree cleanup rules unset.
   `sweep --json | from json` gives a sortable table. `eligible_at` estimates
   when the retention is met, even if a Git dependency still blocks removal.
   `due` is the scheduled cleanup time when no blocker remains. Trash and cache
-  rows group the files that expire on the same day.
+  rows group the files that expire on the same day. For shared T3 workspaces,
+  the reason lists the threads, provider sessions and enabled schedules that
+  still need the directory. A completed run can leave a thread unsettled.
+  An idle side chat in the same checkout inherits its parent's settlement
+  unless it was reopened afterward. Recent activity, pins, snoozes and
+  pending work still protect the checkout. Sweep counts idle side chats
+  waiting on the same parent together, for example `is snoozed (3 side chats)`.
+  It lists running chats, separate holds and ordinary forks individually.
 - `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`.
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also
@@ -32,6 +39,8 @@ leave T3's worktree cleanup rules unset.
   save. After confirmation it takes the shared lock, rechecks the confirmed
   list and any new holds, and reports the space the filesystem gained. An
   hourly run skips a busy lock and tries again at its next scheduled time.
+  Previews report broken Git checkouts as they are. Only `sweep auto`
+  attempts the packed-ref repair described below.
   For explicit removal outside sweep, use the normal Git worktree or
   filesystem command after verifying the target and any unsaved changes.
 - `sweep clean --within 3d --dry-run` previews bringing forward everything in
@@ -41,7 +50,30 @@ leave T3's worktree cleanup rules unset.
   `--only` category and cannot be combined with `--within`. Ownership, lock
   and process checks still apply.
 
-## Cleanup and recovery
+## Restore saved work
+
+Run `sweep wip` on the host that removed the workspace. It lists each save,
+its remaining lifetime and a `sweep restore` command with a unique ID.
+If the workspace name is unambiguous, you can use it directly:
+
+```sh
+sweep restore curl-h2-pause
+```
+
+This creates `./curl-h2-pause-restored`. Use `--into PATH` to choose another
+new directory. Sweep refuses an existing destination. Restoring leaves the
+save intact and does not restart its 30-day lifetime.
+
+Loose notes and sources go in the new directory. Sweep opens each saved WIP
+branch in a detached worktree (`worktree`, `worktree-2`, …). If the original
+repository still exists, it owns that worktree. Otherwise Sweep rebuilds
+`restored.git` from its bundle or archive, including symbolic refs and the
+stash stack. With no WIP branch it checks out `HEAD` if available. If a
+partial clone never downloaded the files at `HEAD`, Sweep restores its refs
+and tells you how to reconnect the remote. Additional repositories go under
+`repo-2`, `repo-3`, ….
+
+## Cleanup and retention
 
 - After three idle days, sweep removes every managed workspace: scratch with
   a settled T3 owner or none (including `~/dev/scratch`), T3 workspaces whose
@@ -61,21 +93,41 @@ leave T3's worktree cleanup rules unset.
   `HEAD` go on a never-pushed `sweep/wip/<date>-<name>` branch using a
   scratch index. A nested clone with unpushed commits, a stash, or saved
   WIP, and a bare repository with refs, get standalone recovery files under
-  `$XDG_DATA_HOME/sweep/bundles`. Sweep restores and verifies each repository
+  `$XDG_DATA_HOME/sweep/bundles` (normally `~/.local/share/sweep/bundles`).
+  Sweep restores and verifies each repository
   before removing the source. It saves ordinary repositories as Git bundles
   and shallow repositories as `.tar` archives of the verified bare repository,
-  preserving the history boundaries that Git bundles cannot carry. A partial
-  clone that needs a recovery and is missing objects stays in place. Sweep
-  checks this before saving WIP and does not fetch from the remote. The same ref
-  recovery applies to Git repositories inside package caches, directories with
+  preserving the history boundaries that Git bundles cannot carry.
+  For a partial clone, Sweep can archive the available history if Git
+  identifies every missing object as a blob promised by a remote. It checks
+  that the archive lacks exactly those blobs and contains every file on
+  each WIP branch. Other gaps block cleanup. Sweep never fetches or pushes.
+  The archive omits the original remote URL. You only need it to fetch
+  missing history.
+  A Git LFS pointer cannot recover an unpublished payload. Sweep keeps
+  workspaces with LFS edits or repositories it needs to archive that have
+  local LFS objects or custom LFS storage. Restore leaves LFS pointers
+  in place without downloading their contents.
+  Sweep also saves refs from Git repositories inside package caches, directories with
   `CACHEDIR.TAG`, and a linked worktree's `.scratch/`, where working-file edits
-  are disposable. `sweep wip` lists saved work and restore steps, including
-  commands to restore symbolic refs and replay the full stash stack with its
-  original messages. Run the archive extraction in an empty directory.
-  `saved.json` tracks the 30-day retention. Move signed IPAs, APKs, and other
-  artifacts out of scratch or keep the workspace if needed. Sweep stages and
+  are disposable. `saved.json` tracks the 30-day retention. Sweep stages and
   verifies up to three Git recoveries at a time, then publishes them and
   updates `saved.json` serially.
+- In plain task and T3 scratch directories, Sweep also saves recognized
+  source files, scripts, patches and notes directly at the top level, such
+  as `repro.c`, `build.sh` and `issue.md`. It verifies the contents and
+  executable bits in a separate `.sources.tar` archive. More than 256 files
+  or 4 MiB total blocks removal. This rule skips hidden files, symlinks,
+  subdirectories and roots that are themselves Git checkouts. Keep the
+  workspace or move any other artifacts you need before cleanup.
+- For scratch checkouts missing `.git/refs`, `sweep auto` first checks
+  worktree locks and all file times, including in-place edits, because
+  Git cannot report changes yet. It then checks `HEAD`
+  and `packed-refs` against the local objects in a temporary Git directory.
+  If `HEAD` resolves and `git fsck` finds no errors or unreachable objects,
+  Sweep recreates the empty directory, logs the repair and checks every
+  checkout as usual. If verification fails, Sweep keeps the workspace and
+  reports the affected paths.
 - If a repository still owns an outside linked checkout, sweep keeps it and
   shows the checkout's path. The checkout must pass the cleanup checks for
   its own workspace first. The timer drops that exact registration when

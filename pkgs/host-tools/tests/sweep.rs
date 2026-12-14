@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -99,12 +99,10 @@ fn keeps_files_and_directories_in_place_until_released() -> Result<()> {
         .find(|row| row["path"] == "dev/scratch/job")
         .unwrap();
     assert_eq!(row["state"], "waiting");
-    assert!(
-        row["reason"]
-            .as_str()
-            .unwrap()
-            .contains("dev/scratch/job/output/report.txt until")
-    );
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("dev/scratch/job/output/report.txt until"));
 
     run(&home, &["auto"])?;
     assert_eq!(fs::read_to_string(&file)?, "result\n");
@@ -235,20 +233,18 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
     assert!(!preview.contains("dev/scratch/outside-window"));
     assert!(!preview.contains("dev/scratch/held"));
     assert!(within.is_dir());
-    assert!(
-        !sweep(&[
-            "clean",
-            "--only",
-            "workspaces",
-            "--older-than",
-            "1h",
-            "--within",
-            "3d",
-            "--dry-run"
-        ])?
-        .status
-        .success()
-    );
+    assert!(!sweep(&[
+        "clean",
+        "--only",
+        "workspaces",
+        "--older-than",
+        "1h",
+        "--within",
+        "3d",
+        "--dry-run"
+    ])?
+    .status
+    .success());
 
     run(&["clean", "--within", "1d", "--yes"])?;
     assert!(!already_due.exists());
@@ -258,8 +254,216 @@ fn forecast_cleanup_brings_forward_only_the_selected_window() -> Result<()> {
     Ok(())
 }
 
+fn recovery_command(home: &Path, args: &[&str], success: bool) -> Result<String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+        .arg("sweep")
+        .args(args)
+        .current_dir(home)
+        .isolated(home)
+        .env("STATE_DIRECTORY", home.join("state"))
+        .env("GIT_CEILING_DIRECTORIES", home)
+        .env_remove("GIT_NO_LAZY_FETCH")
+        .output()?;
+    ensure!(output.status.success() == success, "{args:?}: {output:?}");
+    Ok(String::from_utf8([output.stdout, output.stderr].concat())?)
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=sweep",
+            "-c",
+            "user.email=sweep@example.invalid",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("GIT_NO_LAZY_FETCH")
+        .output()?;
+    ensure!(output.status.success(), "{args:?}: {output:?}");
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
 #[test]
-fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() -> Result<()> {
+fn only_auto_repairs_idle_packed_refs_and_saves_linked_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let workspace = home.join("dev/scratch/probe");
+    let source = workspace.join("source");
+    let linked = workspace.join("linked");
+    fs::create_dir_all(&source)?;
+    git(&source, &["init", "-q", "--ref-format=files"])?;
+    git(&source, &["commit", "-qm", "init", "--allow-empty"])?;
+    git(
+        &source,
+        &["worktree", "add", "-b", "topic", linked.to_str().unwrap()],
+    )?;
+    fs::write(linked.join("note"), "local change")?;
+    let notes = workspace.join("notes.md");
+    fs::write(&notes, "original")?;
+    git(&source, &["pack-refs", "--all"])?;
+    let refs = source.join(".git/refs");
+    fs::remove_dir_all(&refs)?;
+    let sweep = |args: &[&str]| recovery_command(&home, args, true);
+    sweep(&["auto", "--only", "workspaces"])?;
+    assert!(!refs.exists());
+    let old = SystemTime::now() - Duration::from_secs(8 * 86400);
+    for path in [&notes, &linked.join("note")] {
+        age(&workspace, old)?;
+        fs::write(path, "local change")?;
+        let log = sweep(&["auto", "--only", "workspaces"])?;
+        assert!(!refs.exists() && workspace.exists(), "{log}");
+    }
+    let locked = source.join(".git/worktrees/linked/locked");
+    fs::write(&locked, "paused")?;
+    age(&workspace, old)?;
+    let log = sweep(&["auto", "--only", "workspaces"])?;
+    assert!(log.contains("is locked") && !refs.exists(), "{log}");
+    fs::remove_file(locked)?;
+    age(&workspace, old)?;
+    let preview = sweep(&["clean", "--dry-run", "--only", "workspaces"])?;
+    assert!(
+        preview.contains("/linked") && preview.contains("/source"),
+        "{preview}"
+    );
+    assert!(!refs.exists());
+    let log = sweep(&["auto", "--only", "workspaces"])?;
+    assert!(
+        log.contains("Restored missing") && !workspace.exists(),
+        "{log}"
+    );
+    // A configured smudge process could contact a server. Restoration must
+    // bypass it even when the user's Git config marks it required.
+    fs::create_dir_all(home.join(".config/git"))?;
+    fs::write(home.join(".config/git/attributes"), "note filter=lfs\n")?;
+    fs::write(
+        home.join(".gitconfig"),
+        "[filter \"lfs\"]\nprocess = false\nrequired = true\n",
+    )?;
+    sweep(&["restore", "probe"])?;
+    assert_eq!(
+        fs::read_to_string(home.join("probe-restored/worktree/note"))?,
+        "local change"
+    );
+    let restored = home.join("probe-restored/restored.git");
+    assert!(git(&restored, &["remote"])?.is_empty());
+    let branch = git(
+        &restored,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sweep/wip/",
+        ],
+    )?;
+    assert_eq!(
+        git(&restored, &["show", &format!("{branch}:note")])?,
+        "local change"
+    );
+    Ok(())
+}
+
+#[test]
+fn scratch_recovery_keeps_oversize_work_and_requires_an_unambiguous_destination() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let old = SystemTime::now() - Duration::from_secs(8 * 86400);
+    for path in ["dev/scratch/job", "dev/scratch/large"] {
+        let folder = home.join(path);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("notes.md"), path)?;
+        if path.ends_with("large") {
+            fs::File::create(folder.join("repro.c"))?.set_len(4 << 20)?;
+        }
+        age(&folder, old)?;
+    }
+    let sweep = |args: &[&str], success| recovery_command(&home, args, success);
+    let log = sweep(&["clean", "--only", "workspaces", "--yes"], true)?;
+    assert!(log.contains("4 MiB recovery limit"), "{log}");
+    assert!(home.join("dev/scratch/large/repro.c").exists());
+    let job = home.join("dev/scratch/job");
+    assert!(!job.exists(), "{log}");
+    fs::create_dir(&job)?;
+    fs::write(job.join("notes.md"), "second run")?;
+    age(&job, old)?;
+    sweep(&["clean", "--only", "workspaces", "--yes"], true)?;
+    let listing = sweep(&["wip"], true)?;
+    let ids = listing
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("sweep restore "))
+        .collect::<Vec<_>>();
+    let [new, old] = ids.as_slice() else {
+        panic!("{listing}")
+    };
+    let ambiguous = sweep(&["restore", "job"], false)?;
+    assert!(ambiguous.contains("ambiguous recovery"), "{ambiguous}");
+    assert!(!home.join("job-restored").exists());
+    sweep(&["restore", new], true)?;
+    sweep(&["restore", old], false)?;
+    assert_eq!(
+        fs::read_to_string(home.join("job-restored/notes.md"))?,
+        "second run"
+    );
+    sweep(&["restore", old, "--into", "other"], true)?;
+    assert_eq!(
+        fs::read_to_string(home.join("other/notes.md"))?,
+        "dev/scratch/job"
+    );
+    let index = home.join("state/saved.json");
+    let mut entries: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    entries[0]["at"] = 0.into();
+    fs::write(index, serde_json::to_vec(&entries)?)?;
+    sweep(&["restore", "job", "--into", "latest"], true)?;
+    assert_eq!(
+        fs::read_to_string(home.join("latest/notes.md"))?,
+        "second run"
+    );
+    Ok(())
+}
+
+#[test]
+fn committed_lfs_payload_in_linked_worktree_storage_blocks_removal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join("dev/scratch/lfs");
+    let repo = root.join("source");
+    let linked = root.join("linked");
+    let storage = root.join("private-lfs");
+    fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "--quiet"])?;
+    git(&repo, &["commit", "--allow-empty", "-qm", "root"])?;
+    git(&repo, &["config", "extensions.worktreeConfig", "true"])?;
+    git(
+        &repo,
+        &["worktree", "add", "-b", "local", linked.to_str().unwrap()],
+    )?;
+    git(
+        &linked,
+        &[
+            "config",
+            "--worktree",
+            "lfs.storage",
+            storage.to_str().unwrap(),
+        ],
+    )?;
+    let oid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let payload = storage.join("objects/2c/f2").join(oid);
+    fs::create_dir_all(payload.parent().unwrap())?;
+    fs::write(&payload, "hello")?;
+    fs::write(
+        linked.join("asset"),
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 5\n"),
+    )?;
+    git(&linked, &["add", "asset"])?;
+    git(&linked, &["commit", "-qm", "unpublished asset"])?;
+    age(&root, SystemTime::now() - Duration::from_secs(8 * 86400))?;
+    let log = recovery_command(&home, &["auto", "--only", "workspaces"], true)?;
+    assert!(log.contains("custom lfs.storage"), "{log}");
+    assert_eq!(fs::read_to_string(payload)?, "hello");
+    Ok(())
+}
+
+#[test]
+fn partial_recovery_saves_promised_blob_clones_but_blocks_missing_trees() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let upstream = home.join("upstream");
@@ -269,21 +473,6 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     fs::create_dir_all(&upstream)?;
     fs::create_dir_all(&workspace)?;
     fs::create_dir(&removable)?;
-    let git = |cwd: &Path, args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
-            .args([
-                "-c",
-                "user.name=sweep",
-                "-c",
-                "user.email=sweep@example.invalid",
-            ])
-            .args(args)
-            .current_dir(cwd)
-            .env_remove("GIT_NO_LAZY_FETCH")
-            .output()?;
-        ensure!(output.status.success(), "{args:?}: {output:?}");
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    };
     git(&upstream, &["init", "--quiet"])?;
     git(&upstream, &["config", "uploadpack.allowFilter", "true"])?;
     fs::write(upstream.join("file"), "historical blob\n")?;
@@ -297,29 +486,75 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
         &[
             "clone",
             "--quiet",
-            "--filter=blob:none",
+            "--filter=tree:0",
             &format!("file://{}", upstream.display()),
             "checkout",
         ],
     )?;
     fs::write(checkout.join("file"), "local edit\n")?;
+    let recoverable = removable.join("blobless");
+    git(
+        &removable,
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            &format!("file://{}", upstream.display()),
+            "blobless",
+        ],
+    )?;
+    let linked = removable.join("linked");
+    fs::write(removable.join("issue.md"), "pause on HTTP/2\n")?;
+    fs::write(removable.join("repro.c"), "int main() {}\n")?;
+    fs::write(removable.join("build.log"), "generated")?;
+    fs::write(removable.join(".private.md"), "hidden")?;
+    symlink("issue.md", removable.join("linked.md"))?;
+    git(
+        &recoverable,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    )?;
+    fs::write(linked.join("file"), "staged edit\n")?;
+    git(&linked, &["add", "file"])?;
+    // A bare partial clone has refs but never checked out even the tip's blobs.
+    git(
+        &removable,
+        &[
+            "clone",
+            "--bare",
+            "--filter=blob:none",
+            &format!("file://{}", upstream.display()),
+            "unmaterialized.git",
+        ],
+    )?;
+    fs::rename(&upstream, home.join("offline"))?;
     let now = SystemTime::now();
     let old = now - Duration::from_secs(5 * 86_400);
     age(&workspace, old)?;
     age(&removable, now - Duration::from_secs(8 * 86_400))?;
-    let run = |args: &[&str]| -> Result<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
-            .arg("sweep")
-            .args(args)
-            .current_dir(&home)
-            .isolated(&home)
-            .env("STATE_DIRECTORY", home.join("state"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env_remove("GIT_NO_LAZY_FETCH")
-            .output()?;
-        ensure!(output.status.success(), "{args:?}: {output:?}");
-        Ok(String::from_utf8(output.stdout)?)
-    };
+    let run = |args: &[&str]| recovery_command(&home, args, true);
+
+    let preview = || run(&["clean", "--only", "workspaces", "--dry-run"]);
+    git(&recoverable, &["branch", "sweep/wip/incomplete", "HEAD~1"])?;
+    age(&removable, old)?;
+    let log = preview()?;
+    assert!(log.contains("needs a missing blob"), "{log}");
+    git(&recoverable, &["branch", "-D", "sweep/wip/incomplete"])?;
+    let attributes = linked.join(".gitattributes");
+    fs::write(&attributes, "file filter=lfs\n")?;
+    age(&removable, old)?;
+    let log = preview()?;
+    assert!(log.contains("Git LFS changes"), "{log}");
+    fs::remove_file(attributes)?;
+    let objects = recoverable.join(".git/lfs/objects");
+    fs::create_dir_all(&objects)?;
+    fs::write(objects.join("payload"), "unpublished")?;
+    age(&removable, old)?;
+    let log = preview()?;
+    assert!(log.contains("local Git LFS objects"), "{log}");
+    fs::remove_file(objects.join("payload"))?;
+    age(&removable, old)?;
+    assert!(git(&recoverable, &["branch", "--list", "sweep/wip/*"])?.is_empty());
+    assert!(run(&["wip"])?.contains("No saved work"));
 
     for args in [
         &[
@@ -334,10 +569,11 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     ] {
         let preview = run(args)?;
         assert!(
-            preview.contains("partial clone cannot be saved offline"),
+            preview.contains("partial clone has a missing tree"),
             "{preview}"
         );
         assert!(preview.contains("dev/scratch/removable"));
+        assert!(preview.contains("2 scratch files"), "{preview}");
         assert!(preview.contains("Remove 1 workspace ("));
     }
     assert!(removable.is_dir());
@@ -352,8 +588,56 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     assert!(!removable.exists());
     assert_eq!(fs::read_to_string(checkout.join("file"))?, "local edit\n");
     assert!(git(&checkout, &["branch", "--list", "sweep/wip/*"])?.is_empty());
+    let wip = run(&["wip"])?;
+    assert!(wip.contains("Partial history"), "{wip}");
+    assert_eq!(wip.matches("sweep restore ").count(), 1);
+    let id = wip
+        .split_once("sweep restore ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let restored_log = run(&["restore", id, "--into", "recovered"])?;
+    assert!(
+        restored_log.contains("Restored refs only"),
+        "{restored_log}"
+    );
+    let root = home.join("recovered");
+    assert_eq!(
+        git(&root.join("repo-2/restored.git"), &["rev-parse", "HEAD"])?,
+        git(&home.join("offline"), &["rev-parse", "HEAD"])?
+    );
+    assert!(!root.join("repo-2/worktree").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("issue.md"))?,
+        "pause on HTTP/2\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("repro.c"))?, "int main() {}\n");
+    assert_eq!(
+        fs::read_to_string(root.join("worktree/file"))?,
+        "staged edit\n"
+    );
+    for path in ["build.log", ".private.md", "linked.md"] {
+        assert!(!root.join(path).exists());
+    }
+    assert!(run(&["wip"])?.contains(id));
+    let restored = root.join("restored.git");
+    let branch = git(
+        &restored,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sweep/wip/",
+        ],
+    )?;
+    assert_eq!(
+        git(&restored, &["show", &format!("{branch}:file")])?,
+        "staged edit"
+    );
+    assert_eq!(git(&restored, &["show", "HEAD:file"])?, "current blob");
     let objects = git(
-        &checkout,
+        &restored,
         &[
             "rev-list",
             "--objects",
@@ -368,7 +652,7 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
     fs::File::open(checkout.join("file"))?.set_modified(recent)?;
     let forecast = run(&["clean", "--within", "1d", "--dry-run"])?;
     assert!(
-        !forecast.contains("partial clone cannot be saved offline"),
+        !forecast.contains("partial clone has a missing tree"),
         "{forecast}"
     );
     assert!(
@@ -376,9 +660,26 @@ fn manual_cleanup_keeps_incomplete_partial_clones_and_removes_other_scratch() ->
         "{forecast}"
     );
 
+    fs::rename(home.join("offline"), &upstream)?;
+    git(
+        &restored,
+        &[
+            "config",
+            "remote.origin.url",
+            &format!("file://{}", upstream.display()),
+        ],
+    )?;
+    assert_eq!(git(&restored, &["show", "HEAD~1:file"])?, "historical blob");
+    let tree = git(&upstream, &["rev-parse", "HEAD~1^{tree}"])?;
     git(
         &checkout,
-        &["fetch", "--no-write-fetch-head", "origin", &historical],
+        &[
+            "fetch",
+            "--no-write-fetch-head",
+            "origin",
+            &tree,
+            &historical,
+        ],
     )?;
     age(&workspace, old)?;
     fs::File::open(checkout.join("file"))?.set_modified(recent)?;
@@ -459,6 +760,24 @@ fn nested_managed_worktree_saves_its_own_edits() -> Result<()> {
     age(&parent, old)?;
     run(&["clean", "--within", "3d", "--yes"])?;
     assert!(!parent.exists());
+    run(&["restore", "child"])?;
+    let recovered = home.join("child-restored/worktree");
+    assert_eq!(
+        fs::read_to_string(recovered.join("note"))?,
+        "keep this edit\n"
+    );
+    assert_eq!(git(&["show", "HEAD:note"])?, "original");
+    assert_eq!(git(&["show", &format!("{saved}:note")])?, "keep this edit");
+    assert_eq!(
+        git(&[
+            "-C",
+            recovered.to_str().unwrap(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD"
+        ])?,
+        "HEAD"
+    );
     Ok(())
 }
 
@@ -687,25 +1006,31 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
 
     let entries: Vec<Value> = serde_json::from_slice(&fs::read(home.join("state/saved.json"))?)?;
     assert_eq!(entries.len(), expected.len());
-    for entry in &entries {
+    run(Command::new(env!("CARGO_BIN_EXE_host-tools"))
+        .args(["sweep", "restore", "dev/scratch/job"])
+        .current_dir(&home)
+        .isolated(&home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("STATE_DIRECTORY", home.join("state"))
+        .env(
+            "GIT_OBJECT_DIRECTORY",
+            workspace.join("first/shallow/.git/objects"),
+        ))?;
+    for (entry, root) in entries.iter().zip(["job-restored", "job-restored/repo-2"]) {
         assert_eq!(entry["place"]["kind"], "shallow_archive");
-        let archive = entry["place"]["file"]
-            .as_str()
-            .context("saved recovery archive path")?;
-        let extraction = tempfile::tempdir_in(&home)?;
-        run(Command::new("tar").current_dir(extraction.path()).args([
-            "--extract",
-            "--keep-old-files",
-            "--file",
-            archive,
-        ]))?;
-        let restored = extraction.path().join("restored.git");
+        let restored = home.join(root).join("restored.git");
         run(Command::new("git")
             .current_dir(&restored)
             .args(["fsck", "--full", "--no-dangling"]))?;
         let head = run(Command::new("git")
             .current_dir(&restored)
             .args(["rev-parse", "HEAD"]))?;
+        assert_eq!(
+            run(Command::new("git")
+                .current_dir(home.join(root).join("worktree"))
+                .args(["rev-parse", "HEAD"]))?,
+            head
+        );
         let shallow = expected.remove(&head).context("unexpected recovery HEAD")?;
         assert_eq!(fs::read(restored.join("shallow"))?, shallow);
     }

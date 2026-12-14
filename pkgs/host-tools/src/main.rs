@@ -248,7 +248,8 @@ Examples:
   sweep clean --within 3d                 Bring forward the next 3 days of cleanup
   sweep clean --only trash --older-than 1d  Empty Trash entries older than a day
   sweep keep dev/scratch/task/out --for 2d  Hold an output for two days
-  sweep wip                               Find saved Git work"
+  sweep wip                               Find saved work and recovery IDs
+  sweep restore my-task                   Recover into ./my-task-restored"
     )]
     Sweep {
         #[command(flatten)]

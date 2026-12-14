@@ -293,12 +293,14 @@ impl Fingerprint {
 
     /// What removing it saves first, for the status listing.
     pub(crate) fn plan(&self) -> Option<String> {
-        let branches = self
-            .saves
-            .iter()
-            .filter(|save| matches!(save, Save::Wip { .. }))
-            .count();
-        let repositories = self.saves.len() - branches;
+        let (mut branches, mut repositories, mut sources) = (0, 0, 0);
+        for save in &self.saves {
+            match save {
+                Save::Wip { .. } => branches += 1,
+                Save::Repository { .. } => repositories += 1,
+                Save::Scratch(files) => sources += files.len(),
+            }
+        }
         let mut parts = Vec::new();
         if branches > 0 {
             parts.push(format!(
@@ -316,7 +318,18 @@ impl Fingerprint {
                 }
             ));
         }
-        (!parts.is_empty()).then(|| format!("saves {} first", parts.join(" and ")))
+        if sources > 0 {
+            parts.push(format!(
+                "{sources} scratch file{}",
+                if sources == 1 { "" } else { "s" }
+            ));
+        }
+        let last = parts.pop()?;
+        Some(if parts.is_empty() {
+            format!("saves {last} first")
+        } else {
+            format!("saves {} and {last} first", parts.join(", "))
+        })
     }
 }
 
@@ -358,6 +371,10 @@ fn local_mounts() -> Result<Vec<PathBuf>> {
 
 fn check_in_use(folder: &Path) -> Result<()> {
     let paths = tree_scan::processes(process_paths)?;
+    check_usage(folder, &paths)
+}
+
+fn check_usage(folder: &Path, paths: &[tree_scan::ProcessPath]) -> Result<()> {
     if let Some(process) = paths
         .iter()
         .filter(|process| process.path.starts_with(folder))
@@ -1262,16 +1279,163 @@ fn check_nested(
     Ok((nested, saves))
 }
 
-/// Walk a candidate without following symlinks: nothing modified since
-/// `cutoff` and no mount or process inside, then one filesystem, everything
-/// readable and every nested Git checkout safe to lose. A linked worktree has
-/// its own `.git` file on top. The walk finishes before anything is reported
-/// as a blocker, so only an idle candidate asks for attention.
+/// Git can't report edited paths or resolve worktree locks until the common
+/// repository works. Only for repairs, check every file's age conservatively
+/// and read worktree registrations directly before changing any repository.
+fn check_repair_idle(
+    folder: &Path,
+    device: u64,
+    cutoff: SystemTime,
+    checkouts: &[(PathBuf, bool)],
+) -> Result<()> {
+    for (checkout, _) in checkouts {
+        let dot = checkout.join(".git");
+        let admin = if dot.symlink_metadata()?.is_file() {
+            linked_admin(checkout)?
+        } else {
+            dot
+        };
+        let admin = admin.canonicalize()?;
+        keep_unless!(
+            !admin.join("locked").try_exists()?,
+            "nested {} is locked",
+            checkout.display()
+        );
+        if let Some((time, path)) = admin_activity(&admin) {
+            keep_unless!(time < cutoff, "{} changed recently", path.display());
+        }
+    }
+    let mut pending = vec![folder.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            keep_unless!(
+                meta.dev() == device,
+                "{} is on another filesystem",
+                entry.path().display()
+            );
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                keep_unless!(
+                    meta.modified()? < cutoff,
+                    "{} changed recently",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Git requires a refs directory even when every ref is packed. Prove that
+/// the packed refs alone account for the object store before recreating it.
+/// Unreachable work, missing objects or an incomplete HEAD must stop cleanup.
+fn repair_packed_refs(folder: &Path, checkout: &Path) -> Result<()> {
+    let repo = checkout.join(".git");
+    let refs = repo.join("refs");
+    ensure!(repo.symlink_metadata()?.is_dir(), "Git directory moved");
+    ensure!(repo.canonicalize()? == repo, "Git directory moved");
+    let before = identity(&repo)?;
+    let temp = tempfile::tempdir()?;
+    let probe = temp.path();
+    fs::create_dir(probe.join("refs"))?;
+    for file in ["HEAD", "packed-refs"] {
+        let source = repo.join(file);
+        ensure!(source.symlink_metadata()?.is_file(), "not a regular {file}");
+        fs::copy(source, probe.join(file))?;
+    }
+    let objects = repo.join("objects");
+    ensure!(
+        objects.symlink_metadata()?.is_dir(),
+        "missing local object store"
+    );
+    std::os::unix::fs::symlink(&objects, probe.join("objects"))?;
+    let verify = |args: &[&str]| -> Result<()> {
+        let output = salvage::repository_command(probe).args(args).output()?;
+        ensure!(
+            output.status.success() && output.stderr.is_empty() && output.stdout.is_empty(),
+            "packed refs did not pass git {} ({}): {}",
+            args[0],
+            output.status,
+            String::from_utf8_lossy(if output.stderr.is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            })
+            .lines()
+            .next()
+            .unwrap_or_default()
+        );
+        Ok(())
+    };
+    verify(&["cat-file", "-e", "HEAD^{commit}"])?;
+    verify(&[
+        "fsck",
+        "--full",
+        "--no-reflogs",
+        "--unreachable",
+        "--no-progress",
+    ])?;
+    // The shared scan predates fsck. A process could have entered since.
+    check_usage(folder, &process_paths()?)?;
+    ensure!(
+        identity(&repo)? == before && repo.canonicalize()? == repo,
+        "Git directory changed"
+    );
+    fs::create_dir(&refs)?;
+    println!(
+        "Restored missing {} after verifying packed refs",
+        refs.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect_scratch(
+    folder: &Path,
+    device: u64,
+    cutoff: SystemTime,
+    repair: bool,
+) -> Result<Fingerprint> {
+    let mut checked = inspect(folder, device, cutoff, false, repair)?;
+    // At a Git root the checkout's own ignore rules and WIP policy win.
+    if !checked.nested.iter().any(|entry| entry.path == folder)
+        && !checked.repos.iter().any(|entry| entry.repo == folder)
+    {
+        let files = salvage::scratch::inspect(folder)
+            .map_err(|error| blocked(format!("cannot save scratch sources: {error:#}")))?;
+        let newest = files.values().map(|file| file.modified).max();
+        keep_unless!(
+            newest.is_none_or(|at| at < cutoff),
+            "scratch source changed recently"
+        );
+        checked.file_activity = checked.file_activity.max(newest);
+        checked.saves.push(Save::Scratch(files));
+    }
+    Ok(checked)
+}
+
 pub(crate) fn inspect_tree(
     folder: &Path,
     device: u64,
     cutoff: SystemTime,
     linked: bool,
+) -> Result<Fingerprint> {
+    inspect(folder, device, cutoff, linked, false)
+}
+
+/// Walk a candidate without following symlinks: nothing modified since
+/// `cutoff` and no mount or process inside, then one filesystem, everything
+/// readable and every nested Git checkout safe to lose. A linked worktree has
+/// its own `.git` file on top. The walk finishes before anything is reported
+/// as a blocker, so only an idle candidate asks for attention.
+fn inspect(
+    folder: &Path,
+    device: u64,
+    cutoff: SystemTime,
+    linked: bool,
+    repair: bool,
 ) -> Result<Fingerprint> {
     let metadata = folder.symlink_metadata()?;
     keep_unless!(
@@ -1318,17 +1482,59 @@ pub(crate) fn inspect_tree(
     let removed_admin = linked.then(|| admin_dir(folder)).transpose()?;
     let mut nested = Vec::new();
     let mut saves = Vec::new();
+    let mut problems = Vec::new();
+    // A linked checkout can sort before its common repository. Repair all
+    // eligible directory shells first, then run the ordinary checks on both.
+    if repair {
+        let mut repairs = Vec::new();
+        for (checkout, _) in &scan.checkouts {
+            let repo = checkout.join(".git");
+            if repo.symlink_metadata()?.is_dir()
+                && !repo.join("refs").try_exists()?
+                && repo.join("packed-refs").try_exists()?
+            {
+                repairs.push(checkout);
+            }
+        }
+        if !repairs.is_empty() {
+            check_repair_idle(folder, device, cutoff, &scan.checkouts).map_err(|error| {
+                if error.is::<Kept>() {
+                    error
+                } else {
+                    blocked(format!(
+                        "cannot verify activity before Git repair: {error:#}"
+                    ))
+                }
+            })?;
+        }
+        for checkout in repairs {
+            if let Err(error) = repair_packed_refs(folder, checkout) {
+                if error.is::<Kept>() {
+                    return Err(error);
+                }
+                problems.push(format!("cannot repair {}: {error:#}", checkout.display()));
+            }
+        }
+    }
     for (checkout, save_changes) in &scan.checkouts {
-        let (found, save) = check_nested(
+        match decide_once(check_nested(
             folder,
             removed_admin.as_deref(),
             checkout,
             cutoff,
             *save_changes,
-        )?;
-        nested.push(found);
-        saves.extend(save);
+        ))? {
+            Ok((found, save)) => {
+                nested.push(found);
+                saves.extend(save);
+            }
+            Err(reason) if reason.blocker && reason.dependency.is_none() => {
+                problems.push(reason.reason)
+            }
+            Err(reason) => return Err(reason.into()),
+        }
     }
+    block_unless!(problems.is_empty(), "{}", problems.join("; "));
 
     for repo in &scan.bare {
         let identify = (|| {
@@ -1632,13 +1838,23 @@ pub(crate) fn check_worktree(
     })
 }
 
+fn linked_admin(worktree: &Path) -> Result<PathBuf> {
+    let pointer = fs::read(worktree.join(".git"))?;
+    let path = pointer
+        .strip_prefix(b"gitdir: ")
+        .context("invalid worktree pointer")?;
+    Ok(worktree.join(OsStr::from_bytes(path.trim_ascii_end())))
+}
+
 /// When Git last worked in a linked worktree. Its HEAD and reflog live in the
 /// repository's administrative folder, outside the tree walk. The index is
 /// left out: any `git status`, including a Git UI opened only to look,
 /// rewrites it.
 pub(crate) fn git_activity(worktree: &Path) -> Option<(SystemTime, PathBuf)> {
-    let text = fs::read_to_string(worktree.join(".git")).ok()?;
-    let admin = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
+    admin_activity(&linked_admin(worktree).ok()?)
+}
+
+fn admin_activity(admin: &Path) -> Option<(SystemTime, PathBuf)> {
     ["HEAD", "logs/HEAD"]
         .into_iter()
         .filter_map(|name| {
@@ -1895,6 +2111,15 @@ fn remove_checked_tree(
         workspace.display()
     );
     check_in_use(workspace)?;
+    for save in &checked.saves {
+        if let Save::Scratch(files) = save {
+            ensure!(
+                &salvage::scratch::inspect(workspace)? == files,
+                "scratch sources changed while sweep saved {}",
+                workspace.display()
+            );
+        }
+    }
     for lock in &stale_locks {
         lock.verify_still_stale()?;
     }
@@ -2649,6 +2874,48 @@ mod tests {
             Some(std::os::unix::process::parent_id())
         );
         assert_eq!(parent(Path::new("/proc/not-a-process")), None);
+    }
+
+    #[test]
+    fn missing_loose_commits_block_packed_ref_repair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (_, checkout) = repository(&temp.path().canonicalize()?)?;
+        run_git(&checkout, &["pack-refs", "--all"])?;
+        run_git(
+            &checkout,
+            &["commit", "-qm", "unpublished", "--allow-empty"],
+        )?;
+        let refs = checkout.join(".git/refs");
+        fs::remove_dir_all(&refs)?;
+        let error = repair_packed_refs(temp.path(), &checkout).unwrap_err();
+        assert!(
+            error.to_string().contains("unreachable commit"),
+            "{error:#}"
+        );
+        assert!(!refs.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_rechecks_processes_after_the_shared_scan() -> Result<()> {
+        let _remembering = tree_scan::remember();
+        preload()?;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let (_, checkout) = repository(&base)?;
+        run_git(&checkout, &["pack-refs", "--all"])?;
+        let refs = checkout.join(".git/refs");
+        fs::remove_dir_all(&refs)?;
+        let mut process = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .current_dir(&base)
+            .spawn()?;
+        let result = repair_packed_refs(&base, &checkout);
+        process.wait()?;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("working directory"), "{error:#}");
+        assert!(!refs.exists());
+        Ok(())
     }
 
     #[test]
@@ -3724,18 +3991,8 @@ mod tests {
         };
         fs::remove_dir_all(&source)?;
         let restored = base.join("restored.git");
-        run_git(
-            &base,
-            &[
-                "clone",
-                "--mirror",
-                file.to_str().unwrap(),
-                restored.to_str().unwrap(),
-            ],
-        )?;
-        for args in links.commands(stash) {
-            run_git(&restored, &args)?;
-        }
+        salvage::clone_bundle(file, &restored)?;
+        links.restore(&restored, stash)?;
         assert_eq!(salvage::refs(&restored)?, expected);
         assert_eq!(
             git(&restored, &["log", "-1", "--format=%s", "local"])?,

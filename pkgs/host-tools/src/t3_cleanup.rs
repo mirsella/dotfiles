@@ -8,7 +8,7 @@
 use crate::{
     t3_settings::Session,
     util,
-    worktree_prune::{Kind, keep, keep_unless},
+    worktree_prune::{Kind, decide_once, keep, keep_unless},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -46,7 +46,7 @@ const BUSY: &[&str] = &["preparing", "queued", "starting", "running", "waiting"]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CatalogEntry {
     Thread { id: String, path: PathBuf },
-    Schedule { id: String },
+    Schedule { id: String, description: String },
     Project { path: PathBuf },
     Session { id: String, path: PathBuf },
 }
@@ -57,17 +57,19 @@ enum CatalogEntry {
 /// after all its thread runtimes have closed. The thread and process checks
 /// still protect that path; the shared instance's last CWD is not another owner.
 const CATALOG: &str = "
-    SELECT 'thread' AS kind, thread_id AS id, json_extract(payload_json, '$.worktreePath') AS path
+    SELECT 'thread' AS kind, thread_id AS id, json_extract(payload_json, '$.worktreePath') AS path, NULL AS description
     FROM orchestration_v2_projection_threads
     WHERE deleted_at IS NULL AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
-    UNION ALL SELECT 'schedule', thread_id, NULL
+    UNION ALL SELECT 'schedule', thread_id, NULL,
+      title || ' (' || coalesce(json_extract(schedule_json, '$.type'), 'unknown')
+        || coalesce(', next ' || next_run_at, '') || ')'
     FROM scheduled_tasks
     WHERE enabled = 1 AND thread_id IS NOT NULL
       AND NOT (json_extract(schedule_json, '$.type') IS 'once'
                AND next_run_at IS NULL AND last_run_status IS 'succeeded')
-    UNION ALL SELECT 'project', NULL, workspace_root
+    UNION ALL SELECT 'project', NULL, workspace_root, NULL
     FROM projection_projects WHERE deleted_at IS NULL
-    UNION ALL SELECT 'session', s.provider_session_id, json_extract(s.payload_json, '$.cwd')
+    UNION ALL SELECT 'session', s.provider_session_id, json_extract(s.payload_json, '$.cwd'), NULL
     FROM orchestration_v2_projection_provider_sessions s
     WHERE s.status != 'stopped' AND json_extract(s.payload_json, '$.cwd') IS NOT NULL
       AND NOT (
@@ -209,7 +211,7 @@ pub struct State {
     base: PathBuf,
     scratch: PathBuf,
     bindings: Vec<Binding>,
-    scheduled: BTreeSet<String>,
+    scheduled: BTreeMap<String, Vec<String>>,
     projects: Vec<PathBuf>,
     sessions: Vec<(String, PathBuf)>,
     /// Thread shells by ID, or None while no T3 server runs.
@@ -262,7 +264,7 @@ impl State {
             base: base.to_owned(),
             scratch: resolve(&base.join("scratch"))?,
             bindings: Vec::new(),
-            scheduled: BTreeSet::new(),
+            scheduled: BTreeMap::new(),
             projects: Vec::new(),
             sessions: Vec::new(),
             threads: None,
@@ -304,8 +306,8 @@ impl State {
                 CatalogEntry::Thread { id, path } => {
                     bound.insert((id, path));
                 }
-                CatalogEntry::Schedule { id } => {
-                    state.scheduled.insert(id);
+                CatalogEntry::Schedule { id, description } => {
+                    state.scheduled.entry(id).or_default().push(description);
                 }
                 CatalogEntry::Project { path } => {
                     let resolved = resolve(&path)?;
@@ -343,35 +345,38 @@ impl State {
     /// the files' age.
     pub fn check(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<()> {
         let mut owners = Vec::new();
-        for (Binding { id, raw, resolved }, thread) in self.owners(folder, kind)? {
-            keep_unless!(
-                raw == resolved && raw.starts_with(folder),
-                "thread {id} uses an alias or a path above it"
-            );
+        let mut holds = Vec::new();
+        for (Binding { id, raw, resolved }, thread) in self.owners(folder, kind, &mut holds)? {
+            if raw != resolved || !raw.starts_with(folder) {
+                holds.push(format!("thread {id} uses an alias or a path above it"));
+                continue;
+            }
             let Some(thread) = thread else {
                 // T3's multi-repo workspaces bind to a checkout inside the
                 // folder. Require the shell to confirm that nested binding.
-                keep_unless!(raw == folder, "thread {id} has an unverifiable nested path");
+                if raw != folder {
+                    holds.push(format!("thread {id} has an unverifiable nested path"));
+                }
                 continue;
             };
-            keep_unless!(
-                thread["worktreePath"].as_str().map(Path::new) == Some(raw.as_path()),
-                "thread {id} moved while T3 state was read"
-            );
+            if thread["worktreePath"].as_str().map(Path::new) != Some(raw.as_path()) {
+                holds.push(format!("thread {id} moved while T3 state was read"));
+                continue;
+            }
             owners.push((id.as_str(), thread));
         }
         if let Some(threads) = &self.threads {
-            check_threads(threads, &owners, cutoff)?;
+            holds.extend(thread_holds(threads, &owners, cutoff)?);
         }
         // A task scratch owner may have a branch; Git salvage handles it.
         if kind == Kind::T3Scratch {
             for (id, thread) in owners {
-                keep_unless!(
-                    field(thread, "branch")?.is_null(),
-                    "thread {id} has a branch"
-                );
+                if !field(thread, "branch")?.is_null() {
+                    holds.push(format!("thread {id} has a branch"));
+                }
             }
         }
+        keep_unless!(holds.is_empty(), "{}", holds.join("; "));
         Ok(())
     }
 
@@ -379,7 +384,10 @@ impl State {
     /// since `cutoff`. Unlike `check`, an idle owner need not be settled:
     /// this guards build outputs, which a later build recreates.
     pub fn idle(&self, folder: &Path, cutoff: DateTime<Utc>, kind: Kind) -> Result<()> {
-        for (Binding { id, .. }, thread) in self.owners(folder, kind)? {
+        let mut holds = Vec::new();
+        let owners = self.owners(folder, kind, &mut holds)?;
+        keep_unless!(holds.is_empty(), "{}", holds.join("; "));
+        for (Binding { id, .. }, thread) in owners {
             let Some(thread) = thread else { continue };
             keep_unless!(
                 !busy(thread, cutoff).with_context(|| format!("thread {id}"))?,
@@ -395,43 +403,54 @@ impl State {
         Ok(())
     }
 
-    /// The threads bound at, inside, or (for scratch) above `folder`, once no
-    /// project, provider session or enabled schedule keeps it. A thread T3 no
-    /// longer lists has no state.
-    fn owners(&self, folder: &Path, kind: Kind) -> Result<Vec<(&Binding, Option<&Value>)>> {
+    /// Gather independent holds even when several owners share a checkout.
+    fn owners(
+        &self,
+        folder: &Path,
+        kind: Kind,
+        holds: &mut Vec<String>,
+    ) -> Result<Vec<(&Binding, Option<&Value>)>> {
         let scratch = matches!(kind, Kind::TaskScratch | Kind::T3Scratch);
         let overlaps =
             |path: &Path| path.starts_with(folder) || (scratch && folder.starts_with(path));
         keep_unless!(self.cataloged, "T3 has no state database to check");
-        keep_unless!(
-            !self.projects.iter().any(|path| overlaps(path)),
-            "overlaps a registered T3 project"
-        );
-        if let Some((id, _)) = self.sessions.iter().find(|(_, path)| overlaps(path)) {
-            return Err(keep(format!("T3 provider session {id} uses it")));
+        if self.projects.iter().any(|path| overlaps(path)) {
+            holds.push("overlaps a registered T3 project".into());
         }
-        let bindings: Vec<_> = self
+        for (id, _) in self.sessions.iter().filter(|(_, path)| overlaps(path)) {
+            holds.push(format!("T3 provider session {id} uses it"));
+        }
+        let bindings = self
             .bindings
             .iter()
-            .filter(|binding| overlaps(&binding.raw) || overlaps(&binding.resolved))
-            .collect();
-        if bindings.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(threads) = &self.threads else {
-            return Err(keep(
-                "T3 is not running, so its threads cannot be checked; \
-                 `sweep clean --t3-offline` checks them from T3's database",
-            ));
-        };
+            .filter(|binding| overlaps(&binding.raw) || overlaps(&binding.resolved));
         let mut owners = Vec::new();
+        let mut scheduled = BTreeSet::new();
         for binding in bindings {
-            keep_unless!(
-                !self.scheduled.contains(&binding.id),
-                "an enabled T3 schedule uses thread {}",
-                binding.id
+            let thread = self
+                .threads
+                .as_ref()
+                .and_then(|threads| threads.get(&binding.id));
+            if let Some(schedules) = self.scheduled.get(&binding.id)
+                && scheduled.insert(&binding.id)
+            {
+                let owner = owner_label(&binding.id, thread);
+                for schedule in schedules {
+                    holds.push(format!(
+                        "enabled T3 schedule {} uses {owner}",
+                        single_line(schedule)
+                    ));
+                }
+            }
+            owners.push((binding, thread));
+        }
+        if !owners.is_empty() && self.threads.is_none() {
+            holds.push(
+                "T3 is not running, so its threads cannot be checked; \
+                 `sweep clean --t3-offline` checks them from T3's database"
+                    .into(),
             );
-            owners.push((binding, threads.get(&binding.id)));
+            return Err(keep(holds.join("; ")));
         }
         Ok(owners)
     }
@@ -496,8 +515,22 @@ fn busy(thread: &Value, cutoff: DateTime<Utc>) -> Result<bool> {
     Ok(!idle || limited || !tasks.is_empty() || guests > 0)
 }
 
-/// When the thread settled. Like T3, a subagent inherits the settlement of an
-/// idle parent in the same project and thread tree.
+fn side_chat(thread: &Value) -> bool {
+    let lineage = &thread["lineage"];
+    lineage["relationshipToParent"] == "fork" && lineage["sideChat"] == true
+}
+
+fn shared_checkout(chat: &Value, parent: &Value) -> bool {
+    chat["worktreePath"].is_string()
+        && chat["worktreePath"] == parent["worktreePath"]
+        && chat["projectId"].is_string()
+        && chat["projectId"] == parent["projectId"]
+        && chat["lineage"]["rootThreadId"].is_string()
+        && chat["lineage"]["rootThreadId"] == parent["lineage"]["rootThreadId"]
+}
+
+/// Subagents and side chats can inherit an idle parent's settlement. T3
+/// represents side chats as forks, but ordinary forks own their work separately.
 fn settled_at(
     threads: &BTreeMap<String, Value>,
     thread: &Value,
@@ -505,13 +538,15 @@ fn settled_at(
 ) -> Result<Option<DateTime<Utc>>> {
     let mut current = thread;
     let mut seen = BTreeSet::new();
+    let mut reopened: Option<DateTime<Utc>> = None;
     loop {
         if let Some(settled) = timestamp(current, "settledAt")? {
-            let resumed = timestamp(current, "unsettledAt")?.is_some_and(|time| time >= settled);
-            return Ok((!resumed).then_some(settled));
+            let latest = reopened.max(timestamp(current, "unsettledAt")?);
+            return Ok(latest.is_none_or(|time| time < settled).then_some(settled));
         }
         let lineage = field(current, "lineage")?;
-        if lineage["relationshipToParent"].as_str() != Some("subagent")
+        let side_chat = side_chat(current);
+        if (!side_chat && lineage["relationshipToParent"] != "subagent")
             || field(current, "settledOverride")?.as_str() == Some("active")
             || !field(current, "pinnedAt")?.is_null()
         {
@@ -523,6 +558,13 @@ fn settled_at(
         else {
             return Ok(None);
         };
+        if side_chat {
+            if !shared_checkout(current, parent) {
+                return Ok(None);
+            }
+            // Reopening a side chat after its parent settled is independent work.
+            reopened = reopened.max(timestamp(current, "unsettledAt")?);
+        }
         if !seen.insert(id)
             || parent["projectId"] != thread["projectId"]
             || parent["lineage"]["rootThreadId"] != thread["lineage"]["rootThreadId"]
@@ -534,23 +576,78 @@ fn settled_at(
     }
 }
 
-fn check_threads(
+fn single_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+fn owner_label(id: &str, thread: Option<&Value>) -> String {
+    match thread.and_then(|t| t["title"].as_str()) {
+        Some(title) => format!("thread {id} ({})", single_line(title)),
+        None => format!("thread {id}"),
+    }
+}
+
+const UNSETTLED: &str = "is not settled";
+
+fn thread_holds(
     threads: &BTreeMap<String, Value>,
     owners: &[(&str, &Value)],
     cutoff: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // A previous owner may be unsettled while a different thread is currently
     // running in the same workspace. Report the live owner first.
-    for (id, thread) in owners {
-        keep_unless!(
-            !busy(thread, cutoff).with_context(|| format!("thread {id}"))?,
-            "thread {id}: is running or has pending work"
-        );
+    let mut holds = Vec::new();
+    for &(id, thread) in owners {
+        let label = || owner_label(id, Some(thread));
+        if busy(thread, cutoff).with_context(label)? {
+            holds.push((
+                id,
+                thread,
+                true,
+                "is running or has pending work".to_owned(),
+            ));
+        } else if let Err(reason) =
+            decide_once(check_idle_thread(threads, thread, cutoff)).with_context(label)?
+        {
+            holds.push((id, thread, false, reason.reason));
+        }
     }
-    for (id, thread) in owners {
-        check_idle_thread(threads, thread, cutoff).with_context(|| format!("thread {id}"))?;
+    if holds.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+
+    // Group only the inherited wait. A chat with its own hold stays visible.
+    let parents: BTreeMap<_, _> = holds
+        .iter()
+        .filter(|(_, owner, ..)| !side_chat(owner))
+        .map(|&(id, owner, ..)| (id, owner))
+        .collect();
+    let mut counts = BTreeMap::<_, usize>::new();
+    holds.retain(|(_, chat, _, reason)| {
+        if reason == UNSETTLED
+            && side_chat(chat)
+            && let Some(id) = chat["lineage"]["parentThreadId"].as_str()
+            && let Some((&parent_id, parent)) = parents.get_key_value(id)
+            && shared_checkout(chat, parent)
+            && parent["settledAt"].is_null()
+        {
+            *counts.entry(parent_id).or_default() += 1;
+            return false;
+        }
+        true
+    });
+    holds.sort_by_key(|(_, _, running, _)| !running);
+    Ok(holds
+        .into_iter()
+        .map(|(id, thread, _, reason)| {
+            let suffix = match counts.get(id) {
+                None => String::new(),
+                Some(1) => " (1 side chat)".to_owned(),
+                Some(n) => format!(" ({n} side chats)"),
+            };
+            format!("{}: {reason}{suffix}", owner_label(id, Some(thread)))
+        })
+        .collect())
 }
 
 fn check_idle_thread(
@@ -571,7 +668,7 @@ fn check_idle_thread(
         timestamp(thread, "snoozedUntil")?.is_none_or(|until| until < cutoff),
         "is snoozed"
     );
-    let settled = settled_at(threads, thread, cutoff)?.ok_or_else(|| keep("is not settled"))?;
+    let settled = settled_at(threads, thread, cutoff)?.ok_or_else(|| keep(UNSETTLED))?;
     keep_unless!(settled < cutoff, "settled within the retention period");
     for &key in ACTIVITY {
         let time = timestamp(thread, key)?;
@@ -722,7 +819,9 @@ mod tests {
         thread: &Value,
         cutoff: DateTime<Utc>,
     ) -> Result<()> {
-        check_threads(threads, &[(thread["id"].as_str().unwrap(), thread)], cutoff)
+        let holds = thread_holds(threads, &[(thread["id"].as_str().unwrap(), thread)], cutoff)?;
+        keep_unless!(holds.is_empty(), "{}", holds.join("; "));
+        Ok(())
     }
 
     /// Whether a check kept the folder; any other failure fails the test.
@@ -888,10 +987,42 @@ mod tests {
         let state = State::new(base.path(), Some(catalog.clone()), Some(live.clone()))?;
         assert!(!kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         let mut scheduled = catalog.clone();
-        scheduled.push(CatalogEntry::Schedule { id: "b".into() });
+        scheduled.push(CatalogEntry::Schedule {
+            id: "b".into(),
+            description: "audit".into(),
+        });
         let state = State::new(base.path(), Some(scheduled), Some(live.clone()))?;
         assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         live["archivedThreads"][0]["settledAt"] = Value::Null;
+        live["archivedThreads"][0]["title"] = json!("review\nfork");
+        let mut shared = catalog.clone();
+        shared.push(bound("gone", &folder.join("missing")));
+        shared.push(bound("a", &folder.join("old")));
+        shared.push(CatalogEntry::Session {
+            id: "busy".into(),
+            path: folder.clone(),
+        });
+        for description in ["comments (webhook)", "follow-up (once, next 2026-12-19)"] {
+            shared.push(CatalogEntry::Schedule {
+                id: "a".into(),
+                description: description.into(),
+            });
+        }
+        let state = State::new(base.path(), Some(shared), Some(live.clone()))?;
+        let reason = state
+            .check(&folder, cutoff(), Kind::T3Scratch)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "session busy",
+            "thread gone has an unverifiable nested path",
+            "thread a moved while T3 state was read",
+            "comments (webhook)",
+            "follow-up (once, next 2026-12-19)",
+            "thread b (review fork): is not settled",
+        ] {
+            assert_eq!(reason.matches(expected).count(), 1, "{reason}");
+        }
         let state = State::new(base.path(), Some(catalog), Some(live))?;
         assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
         Ok(())
@@ -922,7 +1053,7 @@ mod tests {
         let result = state.check(&folder, cutoff(), Kind::T3Worktree);
         assert_eq!(
             format!("{:#}", result.as_ref().unwrap_err()),
-            "thread b: is running or has pending work"
+            "thread b: is running or has pending work; thread a: is not settled"
         );
         assert!(kept(result));
         assert!(kept(state.check(&folder, cutoff(), Kind::TaskScratch)));
@@ -973,6 +1104,7 @@ mod tests {
         let mut scheduled = catalog;
         scheduled.push(CatalogEntry::Schedule {
             id: "deleted".into(),
+            description: "review".into(),
         });
         let state = State::new(base.path(), Some(scheduled), Some(live.clone()))?;
         assert!(kept(state.check(&folder, cutoff(), Kind::T3Scratch)));
@@ -1012,7 +1144,7 @@ mod tests {
         };
         sql(
             "CREATE TABLE orchestration_v2_projection_threads (thread_id, deleted_at, payload_json);
-            CREATE TABLE scheduled_tasks (thread_id, enabled, schedule_json, next_run_at, last_run_status);
+            CREATE TABLE scheduled_tasks (thread_id, enabled, schedule_json, next_run_at, last_run_status, title);
             CREATE TABLE projection_projects (workspace_root, deleted_at);
             CREATE TABLE orchestration_v2_projection_provider_sessions
               (provider_session_id, thread_id, driver, provider_instance_id, status, payload_json);
@@ -1090,6 +1222,78 @@ mod tests {
         let mut entry = entry;
         entry.as_object_mut().unwrap().remove("activeRunId");
         assert!(check_thread(&threads, &entry, cutoff()).is_err());
+    }
+
+    #[test]
+    fn groups_unsettled_side_chats_but_reports_independent_holds() -> Result<()> {
+        let (base, folder) = fixture()?;
+        let mut parent = thread(&folder, "parent");
+        parent["settledAt"] = Value::Null;
+        parent["snoozedUntil"] = json!("9999-12-31T23:59:59Z");
+        let chat = |id| {
+            let mut t = thread(&folder, id);
+            t["lineage"] = json!({"parentThreadId":"parent", "relationshipToParent":"fork",
+                "rootThreadId":"parent", "sideChat":true});
+            t["settledAt"] = Value::Null;
+            t
+        };
+        let mut busy = chat("busy");
+        busy["status"] = json!("running");
+        let mut pinned = chat("pinned");
+        pinned["pinnedAt"] = json!("2026-01-02T00:00:00Z");
+        let live = shell(vec![parent, chat("first"), chat("second"), busy, pinned]);
+        let state = State::new(base.path(), Some(vec![]), Some(live))?;
+        let reason = decide_once(state.check(&folder, cutoff(), Kind::T3Worktree))?
+            .unwrap_err()
+            .reason;
+        assert!(
+            reason.contains("thread parent: is snoozed (2 side chats)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("thread busy: is running")
+                && reason.contains("thread pinned: is pinned")
+        );
+        assert!(!reason.contains(UNSETTLED));
+        Ok(())
+    }
+
+    #[test]
+    fn only_idle_side_chats_in_the_same_checkout_follow_settlement() -> Result<()> {
+        let (base, folder) = fixture()?;
+        let parent = thread(&folder, "parent");
+        let mut chat = thread(&folder, "chat");
+        chat["lineage"] = json!({
+            "parentThreadId": "parent", "relationshipToParent": "fork",
+            "rootThreadId": "parent", "sideChat": true,
+        });
+        chat["settledAt"] = Value::Null;
+        chat["unsettledAt"] = json!("2026-01-01T10:00:00Z");
+        let check = |parent: Value, chat: Value| {
+            let live = shell(vec![parent, chat]);
+            let state = State::new(base.path(), Some(vec![]), Some(live))?;
+            state.check(&folder, cutoff(), Kind::T3Worktree)
+        };
+        check(parent.clone(), chat.clone())?;
+        for (key, value) in [
+            ("status", json!("running")),
+            ("pendingRuntimeRequest", json!({})),
+            ("pinnedAt", json!("2026-01-01T10:00:00Z")),
+            ("settledOverride", json!("active")),
+            ("latestRunCompletedAt", json!("2026-01-06T00:00:00Z")),
+            ("unsettledAt", json!("2026-01-03T00:00:00Z")),
+            ("projectId", json!("another")),
+        ] {
+            let mut changed = chat.clone();
+            changed[key] = value;
+            assert!(kept(check(parent.clone(), changed)), "{key}");
+        }
+        let mut moved = parent.clone();
+        moved["worktreePath"] = json!(folder.with_file_name("other"));
+        assert!(kept(check(moved, chat.clone())));
+        chat["lineage"]["sideChat"] = json!(false);
+        assert!(kept(check(parent, chat)));
+        Ok(())
     }
 
     #[test]
