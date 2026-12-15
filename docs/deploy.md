@@ -50,6 +50,12 @@ Hosts with no target are skipped. Say which ones and why.
 
 - **Home Manager (main, laptop):**
   `out=$(nix build .#homeConfigurations.$(hostname).activationPackage --no-link --print-out-paths) && "$out/activate"`
+- **Local model server (main, laptop):** the switch leaves a running
+  `llama-server` on its old binary and models so it cannot drop a model in
+  the middle of a request. After a Home Manager switch, run
+  `systemctl --user restart llama-server`. If
+  `curl -s 127.0.0.1:8080/models | jq -r '.data[] | select(.status.value == "loaded" or .status.value == "loading") | .id'`
+  prints a model, a local session may be using it; ask before restarting.
 - **Chezmoi:** `chezmoi apply`. Its hooks sync T3 and Hex settings; a T3 or
   Hex settings conflict stops the hook. Report it rather than forcing a side.
 - **Arch root maintenance:** from the checkout root,
