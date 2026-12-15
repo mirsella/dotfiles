@@ -11,8 +11,10 @@ average, and the number can go higher. This is not CPU utilization or memory
 usage: Linux load also includes tasks in uninterruptible waits, such as disk I/O.
 
 The **Computer Load** desktop widget shows all three machines and a rolling
-30-minute chart. It reads the local load directly and uses the existing SSH
-aliases and noninteractive login for the other two. **Keyboard Battery** shows
+30-minute load chart. The bar under each host shows current RAM usage:
+total memory minus Linux's `MemAvailable`, as a percentage of total memory.
+`peer-load --json` reads both metrics locally and over one SSH connection
+per remote host. **Keyboard Battery** shows
 charge for both ZMK halves and keeps 14 days of history on each workstation,
 including across Plasma restarts. After the first one-point drop, each half
 shows a remaining-time range. A detected recharge starts a new estimate. The
@@ -22,24 +24,70 @@ estimate includes elapsed idle and sleep time. Both widgets refresh every
 30 seconds and leave gaps when readings are missing. The load chart starts
 fresh when Plasma restarts.
 
-## CodexBar
+## Pace
 
-The widget shows Codex and Claude subscription usage and the Claude Platform
-promotional credit. `secrets/codexbar.yaml` holds the shared CodexBar config
+The panel shows a shared forecast, then two rows: Claude in peach above
+OpenAI in blue. Each row gives the weekly percentage left and that
+provider's pace. Click for **All**, **Claude** or **OpenAI**.
+Each weekly balance counts in proportion to the plan's monthly list price. This
+estimates subscription value, not interchangeable tokens.
+
+The desktop widget sits beside **Network** and **Disk I/O**. Its numbered
+rows and the popup's **Weekly resets** list show how each subscription is
+doing independently. **Solo pace** subtracts projected use until that
+account's reset from its own remaining balance. **Provider pace** uses the
+combined weekly allowance and includes earlier refills. For example, an
+empty Max account that resets before Ultra can give Claude extra room
+even when Ultra alone is barely on pace.
+
+The popup's **Claude** row sets the preference for new sessions on this
+machine. **Auto** (default) prefers Howard (Max) unless Voxride (Ultra)
+resets first and has 24 hours or less left. **Soonest reset** always prefers
+the earlier weekly reset. **Max first** and **Ultra first** prefer that plan
+whenever available. Changing the preference doesn't move a session off a
+ready account.
+
+Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The graph
+projects an even 1/7 of each provider's quota per day using the selected
+Claude policy. The numbers mark refills in local time. A refill replaces
+unused balance. Five-hour and model limits appear separately. An empty
+weekly balance hides that account's five-hour limit.
+Both widgets share a reading for up to four minutes. The popup's refresh
+button always requests a fresh reading.
+
+Positive numbers show extra room. The popup distinguishes quota expected
+to expire unused at a reset from a buffer you can use without causing a
+gap. Negative numbers show the first projected shortfall. Differences
+below one point stay neutral because the OpenAI meter rounds to a whole percent.
+
+Both percentages use the provider's full weekly quota as the denominator.
+For example, `71% +6%` means 71% left and six percentage points of extra
+room. Peach dots mark Claude resets, blue dots mark OpenAI resets. Each daily
+budget is the highest steady percentage that avoids a gap over seven days.
+The spare amount is the smallest projected balance before any refill or
+at the end of the week. For a spare balance the countdown is to the next
+reset, not an expiry for the entire buffer. Once there is a day of
+local history, click the rate above the chart to project recent use instead.
+Missing data around a reset can delay that option. Samples stay in
+`~/.cliproxy-rs/pace-history.json`.
+
+The Claude Platform grant is separate. Its signed pace compares the remaining
+credit with even spending over the calendar month ending at the UTC expiry.
+CodexBar doesn't report the start date, so this is an estimate. Hover over the
+percentage for the remaining daily dollar budget. `secrets/codexbar.yaml` holds the shared CodexBar config
 snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
 of `~/.config/codexbar/config.json`.
 
-Home Manager installs the patched Plasma widget, and the widget's
-`~/.local/bin/codexbar` launcher runs the pinned Nix CLI (0.85.0 crashes on the
+Home Manager installs Pace and the `~/.local/bin/codexbar` launcher for
+the pinned Nix CLI (0.85.0 crashes on the
 Claude Platform probe). A pacman `codexbar-cli` is optional. Activate Home
 Manager:
 
 ```sh
 home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
 "$home_profile/activate"
-codexbar config enable --provider codex
-codexbar usage --provider codex --format json
-codexbar usage --provider claude --format json
+host-tools pace
+~/.local/bin/codexbar usage --provider claudeplatform --json
 ```
 
 After pulling dotfiles updates on another workstation, repeat the activation.

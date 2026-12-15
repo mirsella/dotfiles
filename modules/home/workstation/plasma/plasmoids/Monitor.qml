@@ -17,14 +17,14 @@ Item {
     required property var series
     property var batteryHistory: null
     readonly property bool battery: batteryHistory !== null
-    readonly property color textColor: palette.windowText
+    readonly property color textColor: systemColors.windowText
     readonly property bool dark: textColor.hslLightness > 0.5
     readonly property int pollMs: 30000
     readonly property int smallTextSize: Math.max(10, Math.round(textMetrics.height * 0.72))
 
     // Avoid the Plasma Kirigami style's attached theme objects here.
     // Their palette updates have crashed plasmashell during window attachment.
-    SystemPalette { id: palette }
+    SystemPalette { id: systemColors }
     FontMetrics { id: textMetrics }
 
     component MonitorLabel: Text {
@@ -38,6 +38,7 @@ Item {
         : loadHistory
     property var previousZeroes: []
     property var current: ({})
+    property var memory: ({})
     property string status: "Collecting…"
     property bool running: false
     property double now: Date.now()
@@ -59,6 +60,7 @@ Item {
 
     function accept(data) {
         let values = {};
+        let ram = {};
         try {
             if (data["exit code"] !== 0 || data["exit status"] !== 0)
                 throw new Error(data["stderr"] || "Sampler failed");
@@ -74,6 +76,13 @@ Item {
                     if (!Number.isFinite(value) || value < 0 || (battery && value > 100))
                         throw new Error("Invalid sample: " + item.key);
                     values[item.key] = value;
+                    if (!battery && payload.ram) {
+                        const percent = payload.ram[item.key];
+                        if (Number.isFinite(percent) && percent >= 0 && percent <= 100)
+                            ram[item.key] = percent;
+                        else
+                            console.warn(root.title + ": invalid memory reading for " + item.key);
+                    }
                 }
                 status = Object.keys(values).length > 0 ? ""
                     : (battery ? "Waiting for batteries" : "No hosts reachable");
@@ -82,6 +91,7 @@ Item {
             console.warn(root.title + ": " + error);
             status = "Read failed";
             values = {};
+            ram = {};
         }
         if (battery) {
             // The peripheral sometimes reports a single 0% when it wakes.
@@ -95,6 +105,7 @@ Item {
         }
         now = Date.now();
         current = values;
+        memory = ram;
         if (battery) {
             batteryHistory.record(now, values);
         } else {
@@ -171,12 +182,15 @@ Item {
             Repeater {
                 model: root.series
                 delegate: ColumnLayout {
+                    id: host
                     required property var modelData
                     readonly property var reading: root.current[modelData.key]
+                    readonly property var ram: root.memory[modelData.key]
                     readonly property var forecast: root.battery
                         ? root.batteryHistory.estimate(modelData.key, root.now, reading) : null
                     Layout.fillWidth: true
                     Layout.horizontalStretchFactor: 1
+                    Layout.preferredWidth: root.battery ? -1 : 1
                     Layout.alignment: Qt.AlignTop
                     spacing: 2
 
@@ -187,11 +201,11 @@ Item {
                             Layout.preferredWidth: 7
                             Layout.preferredHeight: 7
                             radius: 3.5
-                            color: modelData.color
+                            color: host.modelData.color
                         }
                         MonitorLabel {
                             Layout.fillWidth: true
-                            text: modelData.label
+                            text: host.modelData.label
                             elide: Text.ElideRight
                         }
                     }
@@ -206,14 +220,14 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             width: Math.max(0, Math.min(Math.ceil(implicitWidth),
                                 readingRow.width - percentage.width - readingRow.spacing))
-                            text: modelData.label
+                            text: host.modelData.label
                             elide: Text.ElideRight
                         }
                         MonitorLabel {
                             id: percentage
                             anchors.verticalCenter: parent.verticalCenter
-                            text: reading == null ? "—" : Math.round(reading) + "%"
-                            color: modelData.color
+                            text: host.reading == null ? "—" : Math.round(host.reading) + "%"
+                            color: host.modelData.color
                             font.bold: true
                             font.pixelSize: root.battery ? textMetrics.height : Math.round(textMetrics.height * 1.22)
                         }
@@ -224,20 +238,20 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             width: Math.max(0, Math.min(58, availableWidth))
                             height: 11
-                            opacity: reading == null ? 0.45 : 1
+                            opacity: host.reading == null ? 0.45 : 1
                             Rectangle {
                                 anchors.fill: parent
                                 anchors.rightMargin: 3
                                 radius: 2
-                                border.color: modelData.color
+                                border.color: host.modelData.color
                                 color: "transparent"
                                 Rectangle {
                                     x: 2
                                     y: 2
-                                    width: Math.max(0, (parent.width - 4) * ((reading ?? 0) / 100))
+                                    width: Math.max(0, (parent.width - 4) * ((host.reading ?? 0) / 100))
                                     height: parent.height - 4
                                     radius: 1
-                                    color: modelData.color
+                                    color: host.modelData.color
                                 }
                             }
                             Rectangle {
@@ -246,13 +260,36 @@ Item {
                                 width: 2
                                 height: 5
                                 radius: 1
-                                color: modelData.color
+                                color: host.modelData.color
                             }
                         }
                     }
+                    RowLayout {
+                        visible: !root.battery
+                        Layout.fillWidth: true
+                        MonitorLabel { text: "RAM"; font.pixelSize: root.smallTextSize; opacity: 0.8 }
+                        MonitorLabel {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignRight
+                            text: host.ram == null ? "—" : Math.round(host.ram) + "%"
+                            font.pixelSize: root.smallTextSize
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                    Rectangle {
+                        visible: !root.battery
+                        Layout.fillWidth: true
+                        implicitHeight: 4; radius: 2
+                        color: Qt.alpha(root.textColor, 0.12)
+                        Rectangle {
+                            height: parent.height; radius: 2
+                            width: parent.width * (host.ram ?? 0) / 100
+                            color: host.modelData.color
+                        }
+                    }
                     MonitorLabel {
-                        visible: root.battery && reading != null && reading > 0
-                        text: forecast ? root.forecastRange(forecast) + " left" : "Waiting for a drop…"
+                        visible: root.battery && host.reading != null && host.reading > 0
+                        text: host.forecast ? root.forecastRange(host.forecast) + " left" : "Waiting for a drop…"
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                         font.pixelSize: root.smallTextSize

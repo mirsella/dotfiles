@@ -1,0 +1,13 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "org.mirsella.pace",
+    "Name": "Pace",
+    "Description": "Weekly subscription headroom and the next seven days of Claude and OpenAI resets",
+    "Icon": "office-chart-line",
+    "Category": "System Information",
+    "License": "MIT",
+    "Version": "1.0"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

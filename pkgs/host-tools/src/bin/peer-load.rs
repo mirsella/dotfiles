@@ -3,8 +3,32 @@ use std::{collections::BTreeMap, fs, process::Command, thread};
 
 // Linux prints one cpuN line per online logical CPU. This counts the whole
 // host, not just the CPUs available to the SSH process.
-const SAMPLE: &str = "cat /proc/loadavg && grep -c '^cpu[0-9]' /proc/stat";
+const SAMPLE: &str = "cat /proc/loadavg && grep -c '^cpu[0-9]' /proc/stat && grep -E '^(MemTotal|MemAvailable):' /proc/meminfo";
 const HOSTS: [&str; 3] = ["main", "laptop", "predator"];
+
+struct Sample {
+    load: f64,
+    ram: f64,
+}
+
+fn ram_percent(meminfo: &str) -> Result<f64> {
+    let kib = |key| -> Result<u64> {
+        let line = meminfo
+            .lines()
+            .find_map(|s| s.strip_prefix(key))
+            .with_context(|| format!("missing {key}"))?;
+        Ok(line
+            .trim()
+            .strip_suffix(" kB")
+            .context("expected kB in meminfo")?
+            .trim()
+            .parse()?)
+    };
+    let total = kib("MemTotal:")?;
+    let available = kib("MemAvailable:")?;
+    ensure!(total > 0 && available <= total, "invalid available memory");
+    Ok(100.0 * (total - available) as f64 / total as f64)
+}
 
 fn normalized_load(loadavg: &str, cpus: usize) -> Result<f64> {
     let load: f64 = loadavg
@@ -18,30 +42,31 @@ fn normalized_load(loadavg: &str, cpus: usize) -> Result<f64> {
     Ok(load * 100.0 / cpus as f64)
 }
 
-fn parse_remote_sample(sample: &str) -> Result<f64> {
-    let mut lines = sample.lines();
-    let loadavg = lines.next().context("missing load average")?;
-    let cpus = lines
-        .next()
-        .context("missing online CPU count")?
-        .trim()
-        .parse()
-        .context("invalid online CPU count")?;
-    ensure!(lines.next().is_none(), "unexpected extra output");
-    normalized_load(loadavg, cpus)
+fn parse_remote_sample(sample: &str) -> Result<Sample> {
+    let (loadavg, rest) = sample.split_once('\n').context("missing load average")?;
+    let (count, meminfo) = rest.split_once('\n').context("missing online CPU count")?;
+    let cpus = count.trim().parse().context("invalid online CPU count")?;
+    ensure!(meminfo.lines().count() == 2, "unexpected memory output");
+    Ok(Sample {
+        load: normalized_load(loadavg, cpus)?,
+        ram: ram_percent(meminfo)?,
+    })
 }
 
-fn sample_local() -> Result<f64> {
+fn sample_local() -> Result<Sample> {
     let loadavg = fs::read_to_string("/proc/loadavg").context("read /proc/loadavg")?;
     let stat = fs::read_to_string("/proc/stat").context("read /proc/stat")?;
     let cpus = stat
         .lines()
         .filter(|line| matches!(line.as_bytes(), [b'c', b'p', b'u', b'0'..=b'9', ..]))
         .count();
-    normalized_load(&loadavg, cpus)
+    Ok(Sample {
+        load: normalized_load(&loadavg, cpus)?,
+        ram: ram_percent(&fs::read_to_string("/proc/meminfo")?)?,
+    })
 }
 
-fn sample_remote(host: &str) -> Result<f64> {
+fn sample_remote(host: &str) -> Result<Sample> {
     let output = Command::new("timeout")
         .args([
             "10s",
@@ -94,14 +119,19 @@ fn report_all(local_host: &str, json: bool) -> Result<()> {
     });
     let by_host = HOSTS.into_iter().zip(loads);
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&by_host.collect::<BTreeMap<_, _>>())?
-        );
+        // Keep the original load keys for existing widgets during upgrades.
+        let mut data = BTreeMap::new();
+        let mut ram = BTreeMap::new();
+        for (host, sample) in by_host {
+            data.insert(host, serde_json::json!(sample.as_ref().map(|s| s.load)));
+            ram.insert(host, sample.map(|s| s.ram));
+        }
+        data.insert("ram", serde_json::json!(ram));
+        println!("{}", serde_json::to_string(&data)?);
     } else {
         for (host, load) in by_host {
             match load {
-                Some(load) => println!("{host} load: {load:.0}%"),
+                Some(sample) => println!("{host} load: {:.0}%", sample.load),
                 None => println!("{host} load: unavailable"),
             }
         }
@@ -121,7 +151,7 @@ fn main() -> Result<()> {
             } else {
                 sample_remote(target)?
             };
-            println!("{load:.0}%");
+            println!("{:.0}%", load.load);
             Ok(())
         }
         _ => bail!("usage: peer-load [main|laptop|predator|--all|--json]"),
@@ -134,14 +164,14 @@ mod tests {
 
     #[test]
     fn uses_one_minute_load_per_cpu_and_can_exceed_capacity() {
-        assert_eq!(
-            parse_remote_sample("4.00 9.00 7.00 3/100 123\n8\n").unwrap(),
-            50.0
-        );
-        assert_eq!(
-            parse_remote_sample("4.00 9.00 7.00 3/100 123\n2\n").unwrap(),
-            200.0
-        );
+        let sample = parse_remote_sample(
+            "4.00 9.00 7.00 3/100 123\n8\nMemTotal:  8000 kB\nMemAvailable:  2000 kB\n",
+        )
+        .unwrap();
+        assert_eq!(sample.load, 50.0);
+        assert_eq!(sample.ram, 75.0);
+        assert_eq!(normalized_load("4.00", 2).unwrap(), 200.0);
+        assert!(ram_percent("MemTotal: 1 kB\nMemAvailable: 2 kB").is_err());
     }
 
     #[test]

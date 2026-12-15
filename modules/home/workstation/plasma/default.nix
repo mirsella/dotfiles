@@ -76,14 +76,20 @@ let
     };
   };
 
-  # Desktop widget grid on the primary screen: two halves on top, five
-  # columns below, snapped to the folder view's 16 px grid.
+  # Plasma expands each stock I/O graph to at least 192 px, pushing the
+  # last widget off the row on smaller screens. Share the rest evenly.
   snap = value: 16 * builtins.floor (value / 16.0 + 0.5);
+  ioWidth = lib.max 192 (snap (width / 10.0));
   top = snap (height * 0.46);
   bottom = snap (height * 0.222);
   desktopWidget = column: row: widget:
+    desktopSpan column row 1 widget;
+  desktopSpan = column: row: span: widget:
     let
-      columnStart = index: snap (index * width / (if row == 0 then 2.0 else 5.0));
+      columnStart = index:
+        if row == 0 then snap (index * width / 2.0)
+        else if index <= 1 then snap (index * 2 * ioWidth)
+        else 2 * ioWidth + snap ((index - 1) * (width - 2 * ioWidth) / 4.0);
     in
     widget
     // {
@@ -93,7 +99,7 @@ let
         vertical = if row == 0 then 0 else top;
       };
       size = {
-        width = columnStart (column + 1) - columnStart column;
+        width = columnStart (column + span) - columnStart column;
         height = if row == 0 then top else bottom;
       };
     };
@@ -245,7 +251,16 @@ in
         source = monitorApplet name;
         force = true;
       }
-    ) [ "computer-load" "keyboard-battery" ]) // colorThemes;
+    ) [ "computer-load" "keyboard-battery" ]) // colorThemes // {
+      "plasma/plasmoids/org.mirsella.pace".source = pkgs.runCommand "plasma-pace" {
+        nativeBuildInputs = [ pkgs.nodejs ];
+      } ''
+        node ${./plasmoids/pace.test.js} ${./plasmoids/pace/Pace.js}
+        mkdir -p "$out/contents/ui"
+        cp ${./plasmoids/pace}/metadata.json "$out/"
+        cp ${./plasmoids/pace}/*.{qml,js} "$out/contents/ui"
+      '';
+    };
 
     programs.plasma = {
       enable = true;
@@ -283,21 +298,7 @@ in
                 "applications:com.github.th-ch.youtube-music.desktop"
               ];
             }
-            {
-              name = "com.github.psimaker.codexbar";
-              config.General = {
-                cliPath = "~/.local/bin/codexbar";
-                configMigrated = true;
-                configSourcesMigrated = true;
-                enabledProviders = "codex,claude";
-                showApiCredits = true;
-                hideCritters = true;
-                panelDisplayMode = "logos";
-                panelPercentSource = "weekly";
-                separateIcons = true;
-                showPercentInPanel = true;
-              };
-            }
+            "org.mirsella.pace"
             "org.kde.plasma.marginsseparator"
             {
               systemTray.items = {
@@ -375,14 +376,26 @@ in
             rangeToY = 100;
           };
         }))
-        (desktopWidget 0 1 (systemMonitor "net" "Network Speed" {
+        (desktopSpan 0 1 0.5 (systemMonitor "net" "Network" {
           Appearance.showTitle = true;
+          SensorLabels = {
+            "network/all/download" = "Down";
+            "network/all/upload" = "Up";
+          };
           Sensors.highPrioritySensorIds = builtins.toJSON [ "network/all/download" "network/all/upload" ];
         }))
-        (desktopWidget 1 1 (systemMonitor "diskactivity" "Hard Disk Activity" {
+        (desktopSpan 0.5 1 0.5 (systemMonitor "diskactivity" "Disk I/O" {
           Appearance.showTitle = true;
+          SensorLabels = {
+            "disk/all/write" = "Write";
+            "disk/all/read" = "Read";
+          };
           Sensors.highPrioritySensorIds = builtins.toJSON [ "disk/all/write" "disk/all/read" ];
         }))
+        (desktopWidget 1 1 {
+          name = "org.mirsella.pace";
+          config.UserBackgroundHints = "StandardBackground";
+        })
         (desktopWidget 2 1 (systemMonitor "diskusage" "Disk Usage" {
           updateRateLimit = 60000;
           Appearance = {

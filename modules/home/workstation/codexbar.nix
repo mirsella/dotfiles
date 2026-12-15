@@ -5,16 +5,7 @@
   ...
 }:
 {
-  # The widget comes from Nix so the local patches apply until upstream ships them.
-  home.packages = [ pkgs.codexbar-plasmoid ];
-
-  # Plasma can search /usr/share before the Nix profile, selecting an unpatched
-  # distro copy. Its user data directory always takes precedence.
-  xdg.dataFile."plasma/plasmoids/com.github.psimaker.codexbar".source =
-    "${pkgs.codexbar-plasmoid}/share/plasma/plasmoids/com.github.psimaker.codexbar";
-
-  # The widget calls this path, so it gets the pinned Nix CLI even when pacman
-  # installs a newer /usr/bin/codexbar.
+  # Pace still reads the separate Claude Platform promotional grant.
   home.file.".local/bin/codexbar" = {
     source = lib.getExe pkgs.codexbar-cli;
     force = true;
