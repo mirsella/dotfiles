@@ -1,0 +1,33 @@
+{
+  lib,
+  rustPlatform,
+  fetchFromGitHub,
+  cmake,
+  gitMinimal,
+  perl,
+}:
+rustPlatform.buildRustPackage {
+  pname = "cliproxy";
+  version = "0.4.7";
+  src = fetchFromGitHub {
+    owner = "vayungodara";
+    repo = "cliproxy-rs";
+    # First upstream commit with the Claude 429 fix (#305), after v0.4.7.
+    rev = "943bc325b1d9044e969098051e8269f261ae9e42";
+    hash = "sha256-iaaz5875qGYg7bzFvtc7TbMQfYWighutkRLf3t6QTb0=";
+  };
+  cargoHash = "sha256-Ei8vXR8u2aQlNcQ27mIIY6SpahrnBYuk/R8p5xc3+FY=";
+  nativeBuildInputs = [ cmake gitMinimal perl rustPlatform.bindgenHook ];
+  dontUseCmakeConfigure = true;
+  cargoBuildFlags = [ "-p" "cliproxy" ];
+  cargoTestFlags = [ "-p" "cpa-server" "--test" "claude_passthrough" "--test" "scheduler_attempts" ];
+  env.CARGO_PROFILE_RELEASE_LTO = "off";
+  env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+  meta = {
+    homepage = "https://github.com/vayungodara/cliproxy-rs";
+    description = "Multi-account model gateway with a local usage dashboard";
+    mainProgram = "cliproxy";
+    platforms = [ "x86_64-linux" ];
+    license = lib.licenses.mit;
+  };
+}

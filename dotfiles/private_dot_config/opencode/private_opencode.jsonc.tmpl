@@ -133,22 +133,33 @@
       }
     },
     {{- end }}
-    // Match Sleev to the local OAuth method. Laptop uses Codex browser;
-    // Sign in with ChatGPT uses the OpenAI API endpoint.
+    {{- $codexProxy := stat (joinPath .chezmoi.homeDir ".cliproxy-rs/codex-enabled") }}
     "openai": {
+      {{- if $codexProxy }}
+      // OpenCode's OAuth login takes precedence over settings.apiKey.
+      "headers": { "x-api-key": "{file:~/.cliproxy-rs/client-key}" },
+      {{- end }}
       "settings": {
         "chunkTimeout": 180000,
+        {{- if $codexProxy }}
+        "transport": "http",
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:8317/v1"
+        {{- else }}
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/{{ ternary "codex" "openai" (eq .chezmoi.hostname "laptop") }}"
+        {{- end }}
       },
       "models": {
         "gpt-6.3-astra": { "settings": { "reasoningEffort": "high" } }
       }
     },
-    // Keep OpenCode's free models direct, without Sleev headers or baseURL
-    // overrides; Sleev support remains unverified.
     "claude-agent": {
       "settings": {
+        {{ if stat (joinPath .chezmoi.homeDir ".cliproxy-rs/claude-enabled") -}}
+        "authToken": "{file:~/.cliproxy-rs/client-key}",
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:8317"
+        {{- else -}}
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/anthropic"
+        {{- end }}
       }
     }
   }

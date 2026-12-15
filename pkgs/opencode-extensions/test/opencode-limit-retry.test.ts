@@ -9,6 +9,7 @@ import plugin from "../plugins/opencode-limit-retry";
 
 const now = Date.parse("2026-12-10T13:00:00.000Z");
 const realParent = process.ppid;
+const realHome = process.env.HOME;
 const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v3");
 let root: string;
 // T3's data directory, holding its state database.
@@ -99,6 +100,7 @@ afterAll(async () => {
 beforeEach(async () => {
   state = await mkdtemp(join(root, "state-"));
   fake = await mkdtemp(join(root, "fake-"));
+  process.env.HOME = fake;
   process.env.XDG_STATE_HOME = state;
   process.env.FAKE_T3 = fake;
   await answer({ status: "failed", latestRunId: "run_1", activeRunId: null });
@@ -110,6 +112,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  if (realHome === undefined) delete process.env.HOME;
+  else process.env.HOME = realHome;
   jest.useRealTimers();
   setSystemTime();
   jest.restoreAllMocks();
@@ -197,6 +201,26 @@ test("a Claude usage limit makes T3 continue the thread a minute after the reset
   await logged(/Resumed thread thread_1/);
   expect(await sends()).toEqual([send()]);
   expect(await files()).toEqual([]);
+  dispose();
+});
+
+test.each([true, false])("a bare CLIProxy 5h error uses the linked reset; manual resend: %s", async (manual) => {
+  await mkdir(join(fake, ".cliproxy-rs"));
+  await writeFile(join(fake, ".cliproxy-rs/claude-enabled"), "");
+  const helper = join(fake, ".nix-profile/bin/host-tools");
+  await mkdir(join(fake, ".nix-profile/bin"), { recursive: true });
+  const resetAt = now + 3 * 3_600_000;
+  await writeFile(helper, `#!${Bun.which("bash")}\n[[ $1 == cliproxy-claude-reset ]] && echo ${resetAt / 1000}\n`, { mode: 0o755 });
+  const { fail, dispose } = await fixture();
+  await fail("API Error: Request rejected (429) · 5-hour limit exceeded.");
+  await logged(/Will resume thread thread_1/);
+  expect((await pending()).resetAt).toBe(resetAt);
+  if (manual) await answer({ status: "failed", latestRunId: "run_2", activeRunId: null });
+  await advance(resetAt - now);
+  expect(await sends()).toEqual([]);
+  await advance(60_000);
+  await logged(manual ? /Skipped resuming/ : /Resumed thread/);
+  expect(await sends()).toEqual(manual ? [] : [send()]);
   dispose();
 });
 

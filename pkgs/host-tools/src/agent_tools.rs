@@ -22,7 +22,7 @@ struct Config {
     installer_path: String,
 }
 
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
     ensure!(home.is_absolute(), "HOME must be absolute");
     ensure!(

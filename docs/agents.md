@@ -255,18 +255,17 @@ The Nushell `oc`/`occ` shortcuts use that discovery; `opencode-plugin-update`
 uses the native package updater.
 
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
-uses `plugins`, native MCP/permission/provider shapes, and Sleev provider
-headers beside `settings.baseURL` for `openai`. Match the Sleev route to
-the OpenCode login: `main` uses Sign in with ChatGPT (`/sleev/opencode/openai`),
-and `laptop` uses Codex browser (`/sleev/opencode/codex`). Update the template
-if you switch login methods. Both use the ChatGPT subscription for
-GPT-6.3 Astra High, the default for OpenCode and T3. Keep
-OpenAI API keys out of this route: a project spend limit cannot restrict
+uses `plugins` and native MCP, permission and provider settings. OpenCode
+and T3 default to GPT-6.3 Astra High on the ChatGPT subscription through
+Sleev and [CLIProxy](#cliproxy). Without the `codex-enabled` marker, Sleev
+matches the local login: Sign in with ChatGPT on `main` and Codex browser
+on `laptop`.
+Keep OpenAI API keys out of this route: a project spend limit cannot restrict
 charges to the subscription's promotional grant. The `opencode`
 provider connects directly because its free tier rejects gateway traffic.
-OpenCode's `claude-agent` provider uses the Claude Code login and its own
-`settings.baseURL` for Sleev. Connect `claude-agent` in OpenCode on each
-machine. On workstations, the `anthropic-grant` provider spends the monthly
+Connect `claude-agent` in OpenCode on each machine. It uses Sleev with
+either the local Claude Code login or the [CLIProxy accounts](#cliproxy).
+On workstations, the `anthropic-grant` provider spends the monthly
 Claude Platform promotional credit. Its key is the SOPS secret
 `anthropic_grant_api_key`, which Home Manager installs at
 `~/.config/opencode/anthropic-grant-key`, outside every process environment:
@@ -490,6 +489,99 @@ Google's [Workspace MCP security requirements](https://developers.google.com/wor
 include screening requests and responses for prompt injection. The launchers
 do not configure Model Armor or a separate screening service. Some Workspace
 write tools also require interactive approval from the MCP client.
+
+### CLIProxy
+
+On main and laptop, `cliproxy.service` starts at login. Open
+[Machine Room](http://localhost/) or the [dashboard](http://localhost/cliproxy/)
+on that workstation. Proton Pass stores the dashboard password under
+`CLIProxy – main & laptop`. Each machine has its own client key, OAuth
+sessions and routing state in `~/.cliproxy-rs`. The service creates keys and
+`config.yaml` on first start, then preserves dashboard edits.
+
+To link an existing Claude Code login, run
+`host-tools cliproxy-sync-claude --link howard` once per machine.
+`cliproxy-claude.timer` copies the access token every two minutes if it
+changed. Claude Code owns the refresh token. Remove `auth/claude-native.json`
+from the CLIProxy directory to unlink it before changing the native login.
+Use **Connect account** for additional subscriptions on each machine. Set
+the credential note to the name you want in [Pace](workstation.md#pace).
+
+Check `host-tools pace` for each account's limits. T3 reads
+the same gateway through its local CLIProxy usage source. Its management
+key stays out of portable settings. To enable Claude routing after sign-in:
+
+```sh
+touch ~/.cliproxy-rs/claude-enabled
+chezmoi apply ~/.claude/settings.json ~/.config/opencode/opencode.jsonc
+```
+
+Restart running Claude sessions. Claude Code's hosted claude.ai connectors
+are unavailable when it uses the gateway token.
+
+To link Codex CLI and OpenCode to the same ChatGPT subscription on each
+machine, sign into Codex with ChatGPT first, then run:
+
+```sh
+host-tools cliproxy-sync-codex --link
+touch ~/.cliproxy-rs/codex-enabled
+chezmoi apply ~/.codex/config.toml ~/.config/opencode/opencode.jsonc
+```
+
+`cliproxy-codex.timer` checks the native login every five minutes and asks
+Codex to renew it within 12 hours of expiry. Only Codex holds the refresh
+token. Remove `~/.cliproxy-rs/auth/codex-native.json` before changing accounts.
+Both clients use streaming HTTP Responses through Sleev. OpenCode keeps its
+OAuth login for model discovery and sends the local client key in `x-api-key`.
+To return either provider to the original Sleev route, remove its `-enabled`
+marker and repeat the corresponding `chezmoi apply` command.
+
+Both Claude clients send requests through Sleev to an explicit CLIProxy URL.
+Sleev's named Anthropic route adds `thinking.block_binding`, which failed
+Sonnet 5.5 token counts through CLIProxy. The explicit route preserves
+one-hour cache markers. Claude Code requests that TTL directly. The named
+route can instead shorten it to five minutes and warm up to eight times at
+275-second intervals, covering about 42 minutes. Neither case needs more
+than an hour of idle affinity. CLIProxy keeps sessions and subagents on the
+same ready account. For new conversations, choose a Claude policy in the
+[Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
+with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
+effect immediately and persists per machine in `~/.cliproxy-rs/claude-routing.json`.
+
+`cliproxy-route-claude.timer` checks each minute. With no argument, the command
+reapplies the saved policy. `soonest-reset` gives both accounts equal priority
+so CLIProxy picks the earliest reset. Other modes adjust only Howard's priority
+(+1 or −1 relative to Voxride's 0) based on available quota. They use Pace's
+snapshot and CLIProxy's rate-limit headers, querying Claude if the weekly window
+is missing. OpenAI keeps its own routing.
+
+The linked native Claude account uses a `request_scoped_errors` rule with
+`action: stop-and-cooldown` for HTTP 429 bodies that name a five-hour or
+session limit. The current request stops and releases its binding. A manual
+resend or new conversation can use the other ready account during cooldown.
+CLIProxy trusts advertised cooldowns up to five hours. Weekly limits and
+ambiguous 429s still allow immediate failover. Removing the rule from
+`claude-native.json` restores normal failover; token refreshes preserve edits.
+
+The Nix package pins upstream's [merged #305](https://github.com/vayungodara/cliproxy-rs/pull/305).
+Final Claude 429 responses carry `Retry-After` when the error has a reset
+hint, including jitter, independent of scheduler backoff and probe windows.
+Claude Code and OpenCode's `claude-agent` use normal SDK retries. A short
+cooldown can be retried after it expires. For longer waits, the T3
+limit-retry plugin continues an untouched failed
+top-level thread one minute after reset. For an explicit five-hour error
+without a reset time, `host-tools cliproxy-claude-reset` requires an exhausted
+five-hour window on the linked Max account, confirmed by CLIProxy or Claude's
+usage endpoint. Ultra has no five-hour window. A later turn
+supersedes the scheduled run. The resume uses normal routing at that time;
+it does not reserve a particular credential. Standalone clients need a resend.
+
+The shipped gateway exposes `GET` and `PUT` on
+`/__sleev_local/settings/experimental/cache-warming` with the local management
+bearer token. `PUT` with `{"enabled":true}` opts eligible OpenCode Messages
+requests into five-minute caching and periodic replays. We use `false` to
+preserve the one-hour markers. Claude Code ignores that toggle: its named
+Anthropic route warms shortened prompts, its explicit CLIProxy route does not.
 
 ### Workstation-local Sleev control service
 

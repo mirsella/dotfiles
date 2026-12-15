@@ -1,7 +1,21 @@
 model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 service_tier = "default"
+{{ if stat (joinPath .chezmoi.homeDir ".cliproxy-rs/codex-enabled") -}}
+model_provider = "cliproxy"
+
+[model_providers.cliproxy]
+name = "CLIProxy"
+base_url = "http://127.0.0.1:17321/sleev/chatgpt/http://127.0.0.1:8317/v1"
+wire_api = "responses"
+supports_websockets = false
+
+[model_providers.cliproxy.auth]
+command = "/usr/bin/cat"
+args = [{{ joinPath .chezmoi.homeDir ".cliproxy-rs/client-key" | toJson }}]
+{{- else -}}
 openai_base_url = "http://127.0.0.1:17321/sleev/chatgpt/codex/v1"
+{{- end }}
 
 [projects."/home/mirsella/dev/mightyminions/main"]
 trust_level = "trusted"

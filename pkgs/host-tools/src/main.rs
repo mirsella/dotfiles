@@ -8,6 +8,7 @@ mod boot_keys;
 mod browser;
 mod browser_secret;
 mod claude_hook;
+mod cliproxy;
 mod codex_plugin;
 mod deploy_plan;
 mod fan_control;
@@ -57,6 +58,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Prepare local CLIProxy credentials and the T3 usage source.
+    CliproxyInit,
+    /// Print the linked Claude account's five-hour reset as Unix seconds.
+    CliproxyClaudeReset,
+    /// Set Claude's policy for new sessions, or reconcile the saved choice.
+    CliproxyRouteClaude {
+        #[arg(value_enum)]
+        mode: Option<cliproxy::pace::Routing>,
+    },
+    /// Mirror the local Claude Code access token. Pass an alias only on first link.
+    CliproxySyncClaude {
+        #[arg(long)]
+        link: Option<String>,
+    },
+    /// Mirror the native Codex ChatGPT session. Use --link only on first import.
+    CliproxySyncCodex {
+        #[arg(long)]
+        link: bool,
+    },
+    /// Fetch subscription windows and recent usage for Plasma.
+    Pace {
+        /// Share recent quota readings across desktop and panel timers.
+        #[arg(long)]
+        cached: bool,
+    },
     /// Plan a deploy (docs/deploy.md): which hosts need which steps, and what
     /// blocks syncing them. Read-only.
     DeployPlan {
@@ -333,6 +359,12 @@ fn run() -> Result<()> {
         ),
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
         Commands::DeployPlan { flake } => deploy_plan::run(&flake),
+        Commands::CliproxyInit => cliproxy::init(),
+        Commands::CliproxyClaudeReset => cliproxy::pace::claude_reset(),
+        Commands::CliproxyRouteClaude { mode } => cliproxy::pace::route_claude(mode),
+        Commands::CliproxySyncClaude { link } => cliproxy::sync_claude(link),
+        Commands::CliproxySyncCodex { link } => cliproxy::sync_codex(link),
+        Commands::Pace { cached } => cliproxy::pace::report(cached),
         Commands::FanControl { action } => fan_control::run(action),
         Commands::McpWithCredential {
             file,

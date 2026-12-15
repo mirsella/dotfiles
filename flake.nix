@@ -132,7 +132,7 @@
         // workstationBuilt;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
-      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "codexbar-plasmoid" ];
+      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "cliproxy" "codexbar-plasmoid" ];
       # These build from this checkout or pin their own sources; nix-update
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.

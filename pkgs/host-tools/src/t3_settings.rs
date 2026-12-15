@@ -1252,6 +1252,21 @@ fn restore_server(
     Ok(())
 }
 
+pub(crate) fn configure_cliproxy(base_dir: &Path, url: &str, key: &str) -> Result<()> {
+    let mut server = SettingsFile::read(base_dir.join("userdata/settings.json"), object())?;
+    let sources = settings_map(&mut server.value, "usageLimitSources")?;
+    let source = sources.entry("workstation-cliproxy").or_insert_with(
+        || json!({"kind":"cliproxy", "label":"CLIProxy", "url":url, "enabled":true}),
+    );
+    ensure!(
+        source["kind"] == "cliproxy" && source["url"] == url,
+        "T3 workstation-cliproxy is already assigned to a different source"
+    );
+    source["managementKey"] = json!(key);
+    server.write()?;
+    Ok(())
+}
+
 /// Apply the packaged tool filter only to OpenCode instances T3 launches.
 pub(crate) fn configure_owned_opencode(base_dir: &Path, config_path: &Path) -> Result<()> {
     let variable = json!({"name": "OPENCODE_CONFIG", "value": config_path, "sensitive": false});

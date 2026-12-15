@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { link, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -19,6 +20,25 @@ const resettableLimits = new Set([
 // the reset, so this plugin asks T3 to continue the thread then. An empty balance is quota too, answered with
 // 402; it never resets.
 const claudeUsageLimit = /You've hit your [^\n]*limit|Claude Code subscription limit reached/;
+const sessionLimit = /\b(5[ -]?h(our)?s?|five[ -]?hours?|session)[ -]+(usage[ -]+)?limit\b/i;
+const gatewayHome = () => process.env.HOME || homedir();
+const gatewayEnabled = () => existsSync(join(gatewayHome(), ".cliproxy-rs/claude-enabled"));
+
+// CLIProxy may return just "Request rejected (429) · 5-hour limit exceeded."
+// Keep the management key and the other accounts' data out of the plugin.
+async function gatewayReset() {
+  const child = Bun.spawn([join(gatewayHome(), ".nix-profile/bin/host-tools"), "cliproxy-claude-reset"], {
+    stdin: "ignore", stdout: "pipe", stderr: "inherit",
+  });
+  const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  const at = Number(out.trim()) * 1_000;
+  const delay = at - Date.now();
+  if (code !== 0 || !Number.isSafeInteger(at) || delay <= 0 || delay > 301 * 60_000) {
+    throw new Error("CLIProxy returned no current Claude session reset");
+  }
+  console.warn(`[limit-retry] Missing Claude reset in the error; using CLIProxy's ${new Date(at).toISOString()}`);
+  return at;
+}
 const resumeText = "Continue where you left off.";
 const resumeGraceMs = 60_000;
 // Give a T3 server that just started OpenCode time to settle before an overdue resume runs.
@@ -353,8 +373,8 @@ export default Plugin.define({
       // A subagent's failure belongs to its parent turn, which is resumed as a whole.
       if (session.parentID !== undefined) return;
       if (session.model?.providerID !== "claude-agent") return;
-      const resetAt = claudeResetAt(error.message, failedAt, error.retryAfterMs, Date.now());
-      if (resetAt === undefined) {
+      const reported = claudeResetAt(error.message, failedAt, error.retryAfterMs, Date.now());
+      if (reported === undefined && !(sessionLimit.test(error.message) && gatewayEnabled())) {
         console.warn(`[limit-retry] No usable reset time in Claude's usage-limit failure for ${sessionID}; not resuming it: ${error.message}`);
         return;
       }
@@ -365,6 +385,7 @@ export default Plugin.define({
       if (found === undefined) return;
       const run = found.state.activeRunId ?? found.state.latestRunId;
       if (run === null) throw new Error(`thread ${found.thread} has no run`);
+      const resetAt = reported ?? await gatewayReset();
       const entry = { thread: found.thread, run, baseDir: t3.baseDir, resetAt, failedAt };
       await mkdir(dir, { recursive: true });
       await write(sessionID, path(sessionID), entry);
@@ -419,7 +440,9 @@ export default Plugin.define({
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         if (event.type !== "session.execution.failed" || event.created < loadedAt - minimumDelayMs) continue;
         const { error } = event.data;
-        if (!(error.type === "provider.quota" && error.status !== 402) && !claudeUsageLimit.test(error.message)) continue;
+        if (error.status === 402) continue;
+        const gatewayLimit = (error.status === 429 || /\b429\b/.test(error.message)) && sessionLimit.test(error.message);
+        if (error.type !== "provider.quota" && !claudeUsageLimit.test(error.message) && !gatewayLimit) continue;
         // Not awaited: the T3 CLI call would hold up every later event.
         trackOnce(event.data.sessionID, error, event.created);
       }
