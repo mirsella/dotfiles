@@ -500,11 +500,15 @@ in {
         agent.reasoning_effort = reasoningEffort;
         # Kyllene manages the pinned Herald Push install; keep it enabled across switches.
         plugins.enabled = [ "browser-policy" "camofox" "next-prompt" "herald-push" ];
-        # Opus 5.5 on the Claude subscription; auxiliary tasks use Sonnet and Haiku.
+        # Opus 5.5 on the Claude subscription; auxiliary tasks other than /review
+        # use Sonnet and Haiku.
         model = { provider = claudeProvider; default = "opus"; base_url = ""; api_key = ""; };
         # Never spill into paid extra usage once the plan limit is reached.
         plugins.entries.${claudeProvider}.settings.extra_usage = "stop";
         auxiliary = aux // {
+          # /review uses Opus like the reviews skill. Hermes ignores this
+          # effort and gives the reviewer the session's effort.
+          review = claudeModel "opus" // { reasoning_effort = reasoningEffort; };
           openrouter_model = "";
           next_prompt = claudeModel "haiku" // { reasoning_effort = "low"; };
         };

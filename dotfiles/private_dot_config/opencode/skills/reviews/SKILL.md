@@ -11,18 +11,24 @@ including commits and delegated work.
 ## Review and fix
 
 Use a fresh read-only reviewer each round. Honor model and effort overrides.
-In T3, use `delegate_task` with role `review` and the effort in
-`target.options.variant`. Both targets below use `opencode`:
+By default, the reviewer comes from the same vendor as your own model:
 
-- Default: `openai/gpt-6.3-astra` at `medium` via ChatGPT login.
-- Only on request: `grant` selects `anthropic-grant/claude-opus-5-5` at `xhigh`.
+- Claude: Opus 5.5 at `xhigh`. In T3, use `anthropic-grant/claude-opus-5-5`.
+- GPT or any other model: GPT-6.3 Astra at `medium` with ChatGPT login. In T3,
+  use `openai/gpt-6.3-astra`.
 
-If `anthropic-grant` runs out of credit or otherwise fails, report why and
-switch to the matching `claude-agent` model (`opus`, `sonnet` or `haiku`)
-for the rest of the review. Keep the effort and retry the same round once.
-Resume the reviewer where supported. In T3, replace a failed delegate with
-a fresh `delegate_task` carrying the brief and findings so far. A wait
-timeout alone doesn't mean the delegate failed.
+`opus` or `astra` picks that reviewer whatever your own model is. In T3, use
+`delegate_task` with role `review`, `target.providerInstanceId` `opencode` and
+the effort in `target.options.variant`. Outside T3, launch the `review-opus` or
+`review-astra` subagent. OpenCode has both, Claude Code has `review-opus` and
+the Codex CLI has `review-astra`. Hermes has neither, so use its own subagent,
+which runs Opus. If an override names a subagent your harness lacks, say so
+rather than switching models.
+
+When the grant runs out of credit, OpenCode moves the reviewer to the
+matching `claude-agent` model by itself. If a grant reviewer still fails,
+report the error and rerun that round on `claude-agent/opus` at the same
+effort. A wait timeout alone doesn't mean the delegate failed.
 
 Give the reviewer the intent, diff and check results. Ask them to inspect
 the code and its callers for concrete regressions. Verify findings yourself,

@@ -173,6 +173,8 @@ update-system-backup.sh
 .config/t3code/**
 .config/opencode/opencode.jsonc
 .config/opencode/cli.json
+.config/opencode/agents/
+.config/opencode/agents/**
 .config/opencode/commands/
 .config/opencode/commands/**
 .config/opencode/themes/

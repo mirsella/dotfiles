@@ -406,7 +406,7 @@ assert lib.assertMsg (
     && lib.all (name:
       let slot = server.services.hermes-agent.settings.auxiliary.${name}; in
       slot.provider == "claude-subscription-directsdk-experimental"
-      && slot.model == (if name == "next_prompt" then "haiku" else "sonnet")
+      && slot.model == ({ next_prompt = "haiku"; review = "opus"; }.${name} or "sonnet")
       && slot.reasoning_effort == (if name == "next_prompt" then "low" else "high")
       && slot.api_key == "" && slot.base_url == ""
     ) (builtins.attrNames (builtins.removeAttrs server.services.hermes-agent.settings.auxiliary [ "openrouter_model" ]))
