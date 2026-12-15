@@ -13,7 +13,7 @@
 - Home Manager installs compiled OpenCode plugins from
   [`pkgs/opencode-extensions`](../pkgs/opencode-extensions). Chezmoi owns the
   editable JSON. Add permitted OpenCode providers to `policies`; keep
-  workstation `llama.cpp` on direct loopback to Polaris. OpenCode handles
+  workstation `llama.cpp` on direct loopback to `llama-server`. OpenCode handles
   web search separately. The shared `pkgs/idle-watchdog` builds both
   watchdogs; OpenCode monitoring requires `opencode serve` and its v2 API.
 - OpenCode's skill files are canonical. Edit `~/.config/opencode/skills`
