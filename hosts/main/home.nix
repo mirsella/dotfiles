@@ -2,17 +2,6 @@
 {
   imports = [
     ../../modules/home/workstation
-    (import ../../modules/home/workstation/llama-server.nix {
-      contextSize = 65536;
-      # IQ2_XS is the largest Qwen4 quant that stays fully on the GPU at 64K.
-      qwen4 = {
-        quant = "IQ2_XS";
-        hashes = [
-          "sha256-6orrsAOfVHO2w2GRpFtxRl32wUk1IBrqJKd6OMrFCLo="
-          "sha256-SbhXrQka3hkv7ep37/u2E4U4A+x4z+8qAh0FAhBq0Ik="
-        ];
-      };
-    })
   ];
   programs.git.settings.user.signingkey = "E53202A06B2614A4";
   # At 150 GiB, Dec 8-11 builds recompiled 27k compiler-seconds of evicted

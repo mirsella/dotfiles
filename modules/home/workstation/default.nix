@@ -19,6 +19,7 @@
     ./hex.nix
     ./kache.nix
     ./kdeconnect-remote-commands.nix
+    ./llama-server.nix
     ./nasa-wallpaper.nix
     ./pear-desktop.nix
     ./plasma
@@ -56,7 +57,7 @@
   });
 
   xdg.configFile =
-    lib.genAttrs [ "anthropic-grant-fallback" "compact-skill-catalog" "inkling-compaction" "limit-retry" "mcp-on-demand" ] (name: {
+    lib.genAttrs [ "anthropic-grant-fallback" "compact-skill-catalog" "limit-retry" "local-models" "mcp-on-demand" ] (name: {
       target = "opencode/${name}.path";
       text = "${pkgs.opencode-extensions}/share/opencode/${name}";
     })

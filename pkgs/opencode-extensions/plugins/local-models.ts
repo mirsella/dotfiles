@@ -1,38 +1,13 @@
 import { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 
-const inklingID = "inkling-2-mini-uncensored";
-// Small local models get the same narrow tool set and output excerpts.
-const localModels = new Set([inklingID, "qwen4-35b-a3b-uncensored"]);
+// Local models get a narrow tool set, no integration catalogs, and excerpts of large tool output.
 const scope = { providerID: "llama.cpp" } as const;
 const allowedTools = new Set(["read", "glob", "grep", "edit", "write", "shell", "websearch", "webfetch"]);
 const integrationInstructions = new Set(["core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
 const maxResultChars = 12_000;
+const summaryThinkingTokens = 2048;
 type ToolResult = Extract<SessionContext["messages"][number], { role: "tool" }>["content"][number];
-
-const checkpointSections = [
-  ["Objective", 160],
-  ["Requirements", 240],
-  ["Decisions", 240],
-  ["Work State", 380],
-  ["Next Move", 300],
-  ["Relevant Files", 260],
-  ["Important Context", 380],
-] as const;
-
-// Inkling generates its own message delimiters. Constrain those too, otherwise
-// the chat parser loses the boundary between thinking and the visible summary.
-const checkpointGrammar = [
-  "root ::= thinking? <|message_model|> <|content_text|> summary <|end_message|> <|content_model_end_sampling|>?",
-  "thinking ::= <|message_model|> <|content_thinking|> [^<]{0,420} <|end_message|>",
-  `summary ::= ${checkpointSections.map(([name, limit], index) =>
-    `${JSON.stringify(`${index ? "\n\n" : ""}## ${name}\n- `)} text{1,${limit}}`).join(" ")} "\\n"?`,
-  String.raw`text ::= [^\r\n<]`,
-].join("\n");
-const checkpointInstructions =
-  "\n\nUse exactly one short line per section, with no subsections. " +
-  "Replace the old checkpoint rather than copying it. Prioritize unresolved user requests, decisions, " +
-  "and exact references needed to resume. Write (none) for inapplicable sections.";
 
 function excerpt(text: string) {
   if (text.length <= maxResultChars) return text;
@@ -54,10 +29,10 @@ function trimResult(part: ToolResult): ToolResult {
   return part;
 }
 
-function shapeLocalRequest(event: SessionContext, kind: "context" | "generate" | "compaction") {
-  if (!localModels.has(event.model.id) || event.model.providerID !== scope.providerID) return;
+// Summaries get the same shape as the session so llama.cpp can reuse its prompt cache.
+async function shapeLocalRequest(event: SessionContext) {
   for (const name of Object.keys(event.tools)) {
-    if (kind === "compaction" || !allowedTools.has(name)) delete event.tools[name];
+    if (!allowedTools.has(name)) delete event.tools[name];
   }
 
   event.system = event.system.map((part) => {
@@ -73,7 +48,7 @@ function shapeLocalRequest(event: SessionContext, kind: "context" | "generate" |
   }).filter((part) => part.text.length > 0);
 
   // Replayed instruction updates can mix old catalogs with project rules and lack source keys.
-  if (kind === "context" && event.messages.some((message) => message.role === "system")) {
+  if (event.messages.some((message) => message.role === "system")) {
     event.system.push({ text: "Use only tools available in this request. Disregard older guidance for unavailable tools." });
   }
 
@@ -89,33 +64,17 @@ function shapeLocalRequest(event: SessionContext, kind: "context" | "generate" |
 }
 
 export default Plugin.define({
-  id: "local.inkling-compaction",
+  id: "local.models",
   async setup(ctx) {
     for (const kind of ["context", "generate", "compaction"] as const) {
-      await ctx.session.hook(kind, async (event) => shapeLocalRequest(event, kind), scope);
+      await ctx.session.hook(kind, shapeLocalRequest, scope);
     }
     await ctx.session.hook("http.request", async (event) => {
-      if (event.kind !== "compaction" || !localModels.has(event.model.id)) return;
+      if (event.kind !== "compaction") return;
       const request = event.request;
-      const url = new URL(request.url);
-      if (url.origin !== "http://127.0.0.1:8080" || url.pathname !== "/v1/chat/completions") return;
-
-      // Higher-effort thinking can spend the summary's whole output budget.
-      const body = { ...await request.clone().json(), reasoning_effort: "low" };
-      // The checkpoint grammar uses Inkling's message tokens; other models summarize unconstrained.
-      if (event.model.id === inklingID) {
-        // OpenCode adds its summary instructions after the context hook runs.
-        const prompt = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
-        if (prompt?.role !== "user") throw new Error("Local Inkling compaction request has no final user prompt");
-        if (typeof prompt.content === "string") {
-          prompt.content += checkpointInstructions;
-        } else if (Array.isArray(prompt.content)) {
-          prompt.content.push({ type: "text", text: checkpointInstructions });
-        } else {
-          throw new Error("Local Inkling compaction prompt must contain text or content parts");
-        }
-        body.grammar = checkpointGrammar;
-      }
+      // A high-effort session could spend the summary's output budget on thinking. The cap applies
+      // while sampling; changing reasoning_effort would change the prompt and its cached prefix.
+      const body = { ...await request.clone().json(), reasoning_budget_tokens: summaryThinkingTokens };
       const headers = new Headers(request.headers);
       headers.delete("content-length");
       event.request = new Request(request, { headers, body: JSON.stringify(body) });

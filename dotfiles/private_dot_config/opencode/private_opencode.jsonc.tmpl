@@ -49,7 +49,7 @@
   "plugins": [
 {{ if $workstation -}}
 {{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
-{{ end }}    { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
+{{ end }}    { "package": "{file:~/.config/opencode/local-models.path}" },
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
     { "package": "{file:~/.config/opencode/anthropic-grant-fallback.path}" },
 {{ end }}    "opencode-queue",
@@ -96,7 +96,6 @@
         "headerTimeout": false
       },
       "models": {
-        {{- if eq .chezmoi.hostname "main" }}
         "qwen4-35b-a3b-uncensored": {
           "name": "Qwen4 35B A3B Uncensored (local)",
           "limit": {
@@ -117,28 +116,6 @@
             ]
           }
         }
-        {{- else }}
-        "inkling-2-mini-uncensored": {
-          "name": "Inkling 2 Mini Uncensored (local)",
-          "limit": {
-            "context": 16384,
-            "output": 4096
-          },
-          "body": {
-            "reasoning_format": "deepseek"
-          },
-          "variants": [{ "id": "high", "body": { "reasoning_effort": "high" } }],
-          "capabilities": {
-            "tools": true,
-            "input": [
-              "text"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        }
-        {{- end }}
       }
     },
     // The grant rejects Claude Code traffic. Keep its key out of the

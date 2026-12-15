@@ -8,12 +8,6 @@
   imports = [
     inputs.hermes-agent.homeManagerModules.default
     ../../modules/home/workstation
-    (import ../../modules/home/workstation/llama-server.nix {
-      inkling = {
-        quant = "IQ3_S";
-        hash = "sha256-I6jmeSSBtvHQ661ROZ6e4qLCvoUlsJ7Rrmc3gRFZ+JI=";
-      };
-    })
   ];
   programs.hermes-agent.enable = true;
   services.hermes-agent = {

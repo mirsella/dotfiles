@@ -58,7 +58,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     }
     installPlugin anthropic-grant-fallback anthropic-grant-fallback
     installPlugin compact-skill-catalog compact-skill-catalog
-    installPlugin inkling-compaction inkling-compaction
+    installPlugin local-models local-models
     installPlugin mcp-on-demand mcp-on-demand
     installPlugin opencode-limit-retry limit-retry
     installPlugin t3-tool-filter t3-tool-filter

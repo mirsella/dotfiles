@@ -1,12 +1,4 @@
 {
-  contextSize ? 16384,
-  # Inkling 2 Mini Uncensored: { quant, hash }.
-  inkling ? null,
-  # Qwen4-35B-A3B Uncensored: { quant, hashes = [ shard1 shard2 ]; }.
-  qwen4 ? null,
-}:
-assert inkling != null || qwen4 != null;
-{
   lib,
   pkgs,
   ...
@@ -15,66 +7,60 @@ let
   host = "127.0.0.1";
   port = "8080";
   baseURL = "http://${host}:${port}";
+  # OpenCode's model limit in the chezmoi template must match.
+  contextSize = 65536;
   # Checksummed models belong to the Nix closure and are fetched before activation.
   huggingFace =
-    repo: rev: file: hash:
+    file: hash:
     pkgs.fetchurl {
-      url = "https://huggingface.co/AtomicChat/${repo}/resolve/${rev}/${file}";
+      url = "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/4facfd43a2c7e86ceca5197a7a20f86cee0939b5/${file}";
       inherit hash;
     };
-  inklingFile =
-    huggingFace "Inkling-2-Mini-Uncensored-GGUF" "40886ab636cabb4decf4998224f790b462ab048e"
-      "Inkling-2-Mini-Uncensored-AD-${inkling.quant}.gguf"
-      inkling.hash;
-  qwen4Rev = "4facfd43a2c7e86ceca5197a7a20f86cee0939b5";
-  qwen4Shard = index: "Qwen4-35B-A3B-Uncensored-AD-${qwen4.quant}-0000${toString index}-of-00002.gguf";
+  # IQ2_XS is the largest quant that stays fully on main's 16 GiB GPU at 64K.
+  shard = index: "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-0000${toString index}-of-00002.gguf";
   # llama.cpp finds the second shard by name next to the first.
-  qwen4Model = pkgs.linkFarm "qwen4-35b-a3b-uncensored-${qwen4.quant}" (
+  model = pkgs.linkFarm "qwen4-35b-a3b-uncensored-IQ2_XS" (
     lib.imap1 (index: hash: {
-      name = qwen4Shard index;
-      path = huggingFace "Qwen4-35B-A3B-Uncensored-GGUF" qwen4Rev (qwen4Shard index) hash;
-    }) qwen4.hashes
+      name = shard index;
+      path = huggingFace (shard index) hash;
+    }) [
+      "sha256-6orrsAOfVHO2w2GRpFtxRl32wUk1IBrqJKd6OMrFCLo="
+      "sha256-SbhXrQka3hkv7ep37/u2E4U4A+x4z+8qAh0FAhBq0Ik="
+    ]
   );
   # Atomic Chat's v6 repair adapter recovers some of the quantization loss.
-  qwen4Lora =
-    huggingFace "Qwen4-35B-A3B-Uncensored-GGUF" qwen4Rev "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"
+  lora =
+    huggingFace "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"
       "sha256-O33NRD44L4OKLjmoog1Jm+4q3y8QldHpniY5dWGPsa4=";
-  common = {
-    load-on-startup = false;
-    device = "Vulkan0";
-    # Fail visibly on insufficient GPU memory instead of spilling into CPU math.
-    n-gpu-layers = "all";
-    fit = "off";
-    ctx-size = contextSize;
-    parallel = 1;
-    flash-attn = "on";
-    cache-type-k = "q8_0";
-    cache-type-v = "q8_0";
-    jinja = true;
-    reasoning = "on";
-    reasoning-effort = "low";
-    cache-ram = 0;
-    sleep-idle-seconds = 300;
+  preset = (pkgs.formats.ini { }).generate "llama-server-models.ini" {
+    qwen4-35b-a3b-uncensored = {
+      load-on-startup = false;
+      device = "Vulkan0";
+      # Fail visibly on insufficient GPU memory instead of spilling into CPU math.
+      n-gpu-layers = "all";
+      fit = "off";
+      model = "${model}/${shard 1}";
+      lora = "${lora}";
+      # The second shard is only the per-layer n-gram table; read it from disk on demand.
+      lazy-mode = "on";
+      ctx-size = contextSize;
+      parallel = 1;
+      flash-attn = "on";
+      cache-type-k = "q8_0";
+      cache-type-v = "q8_0";
+      jinja = true;
+      reasoning = "on";
+      reasoning-effort = "low";
+      # Sampling recommended by the model card.
+      temp = 0.7;
+      top-k = 20;
+      top-p = 0.9;
+      # Keeps the session's prompt state while a short side request with a different prompt
+      # uses the single slot, so the next step resumes instead of re-reading the conversation.
+      cache-ram = 2048;
+      sleep-idle-seconds = 300;
+    };
   };
-  preset = (pkgs.formats.ini { }).generate "llama-server-models.ini" (
-    lib.optionalAttrs (inkling != null) {
-      inkling-2-mini-uncensored = common // {
-        model = "${inklingFile}";
-      };
-    }
-    // lib.optionalAttrs (qwen4 != null) {
-      qwen4-35b-a3b-uncensored = common // {
-        model = "${qwen4Model}/${qwen4Shard 1}";
-        lora = "${qwen4Lora}";
-        # The second shard is only the per-layer n-gram table; read it from disk on demand.
-        lazy-mode = "on";
-        # Sampling recommended by the model card.
-        temp = 0.7;
-        top-k = 20;
-        top-p = 0.9;
-      };
-    }
-  );
 in
 {
   # The router lists the models at login; only an inference request loads weights.
@@ -131,5 +117,4 @@ in
     };
     Install.WantedBy = [ "default.target" ];
   };
-
 }
