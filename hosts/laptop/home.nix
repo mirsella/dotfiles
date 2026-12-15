@@ -9,8 +9,10 @@
     inputs.hermes-agent.homeManagerModules.default
     ../../modules/home/workstation
     (import ../../modules/home/workstation/llama-server.nix {
-      quant = "IQ2_M";
-      hash = "sha256-/KmdSIv/XUAci8awEQxTd8dD8P+zptGcGuSjuQcfos0=";
+      inkling = {
+        quant = "IQ3_S";
+        hash = "sha256-I6jmeSSBtvHQ661ROZ6e4qLCvoUlsJ7Rrmc3gRFZ+JI=";
+      };
     })
   ];
   programs.hermes-agent.enable = true;

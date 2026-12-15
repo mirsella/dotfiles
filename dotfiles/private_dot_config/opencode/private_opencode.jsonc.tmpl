@@ -92,15 +92,16 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8080/v1",
-        // Polaris can queue a request before prefill and response headers.
+        // The router loads a model before it sends response headers.
         "headerTimeout": false
       },
       "models": {
-        "inkling-2-mini-uncensored": {
-          "name": "Inkling 2 Mini Uncensored (local)",
+        {{- if eq .chezmoi.hostname "main" }}
+        "qwen4-35b-a3b-uncensored": {
+          "name": "Qwen4 35B A3B Uncensored (local)",
           "limit": {
-            "context": {{ ternary 65536 16384 (eq .chezmoi.hostname "main") }},
-            "output": {{ ternary 8192 4096 (eq .chezmoi.hostname "main") }}
+            "context": 65536,
+            "output": 8192
           },
           "body": {
             "reasoning_format": "deepseek"
@@ -116,6 +117,28 @@
             ]
           }
         }
+        {{- else }}
+        "inkling-2-mini-uncensored": {
+          "name": "Inkling 2 Mini Uncensored (local)",
+          "limit": {
+            "context": 16384,
+            "output": 4096
+          },
+          "body": {
+            "reasoning_format": "deepseek"
+          },
+          "variants": [{ "id": "high", "body": { "reasoning_effort": "high" } }],
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        }
+        {{- end }}
       }
     },
     // The grant rejects Claude Code traffic. Keep its key out of the

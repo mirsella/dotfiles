@@ -3,12 +3,15 @@
   imports = [
     ../../modules/home/workstation
     (import ../../modules/home/workstation/llama-server.nix {
-      quant = "IQ3_S";
-      hash = "sha256-I6jmeSSBtvHQ661ROZ6e4qLCvoUlsJ7Rrmc3gRFZ+JI=";
       contextSize = 65536;
-      # Keep IQ3_S fully offloaded at 64K on the 16 GiB GPU.
-      microBatchSize = 128;
-      valueCacheType = "q4_0";
+      # IQ2_XS is the largest Qwen4 quant that stays fully on the GPU at 64K.
+      qwen4 = {
+        quant = "IQ2_XS";
+        hashes = [
+          "sha256-6orrsAOfVHO2w2GRpFtxRl32wUk1IBrqJKd6OMrFCLo="
+          "sha256-SbhXrQka3hkv7ep37/u2E4U4A+x4z+8qAh0FAhBq0Ik="
+        ];
+      };
     })
   ];
   programs.git.settings.user.signingkey = "E53202A06B2614A4";

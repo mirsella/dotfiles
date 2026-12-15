@@ -50,6 +50,15 @@ test.each(["text", "parts"] as const)("Local compaction bounds the checkpoint wi
   }
 });
 
+test("Qwen4 compaction thinks at low effort without the Inkling grammar", async () => {
+  const original = request();
+  const event = { kind: "compaction", model: { id: "qwen4-35b-a3b-uncensored" }, request: original };
+  await (await fixture())["http.request"](event);
+  expect(event.request.headers.get("content-length")).toBeNull();
+  const before = await original.json();
+  expect(await event.request.json()).toEqual({ ...before, reasoning_effort: "low" });
+});
+
 test("normal replies, other models and other endpoints keep the original request", async () => {
   const apply = (await fixture())["http.request"];
   for (const [kind, id, url] of [
@@ -65,7 +74,7 @@ test("normal replies, other models and other endpoints keep the original request
   }
 });
 
-function context() {
+function context(id = "inkling-2-mini-uncensored") {
   const sources = [
     { key: "core/codemode", text: "Code Mode catalog\n\nIncludes T3 functions" },
     { key: "core/mcp-guidance", text: "MCP instructions" },
@@ -77,15 +86,15 @@ function context() {
   const result = { type: "tool-result", id: "call_1", name: "shell",
     result: { type: "text", value: `START${"x".repeat(18_000)}END` } };
   return {
-    model: { providerID: "llama.cpp", id: "inkling-2-mini-uncensored" },
+    model: { providerID: "llama.cpp", id },
     tools: Object.fromEntries(names.map((name) => [name, { description: name, input: {} }])),
     system: [{ text: sources.map((source) => source.text).join("\n\n"), metadata: { experimental: { instructions: sources } } }],
     messages: [{ role: "tool", content: [result] }],
   };
 }
 
-test("Local keeps coding and web tools by default, project rules, and excerpts of large tool output", async () => {
-  const event = context();
+test.each(["inkling-2-mini-uncensored", "qwen4-35b-a3b-uncensored"])("%s keeps coding and web tools, project rules, and excerpts of large tool output", async (id) => {
+  const event = context(id);
   const stored = event.messages[0].content[0];
   await (await fixture()).context(event);
   expect(Object.keys(event.tools)).toEqual(["read", "glob", "grep", "edit", "write", "shell", "websearch", "webfetch"]);

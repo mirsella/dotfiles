@@ -1,7 +1,9 @@
 import { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 
-const modelID = "inkling-2-mini-uncensored";
+const inklingID = "inkling-2-mini-uncensored";
+// Small local models get the same narrow tool set and output excerpts.
+const localModels = new Set([inklingID, "qwen4-35b-a3b-uncensored"]);
 const scope = { providerID: "llama.cpp" } as const;
 const allowedTools = new Set(["read", "glob", "grep", "edit", "write", "shell", "websearch", "webfetch"]);
 const integrationInstructions = new Set(["core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
@@ -53,7 +55,7 @@ function trimResult(part: ToolResult): ToolResult {
 }
 
 function shapeLocalRequest(event: SessionContext, kind: "context" | "generate" | "compaction") {
-  if (event.model.id !== modelID || event.model.providerID !== scope.providerID) return;
+  if (!localModels.has(event.model.id) || event.model.providerID !== scope.providerID) return;
   for (const name of Object.keys(event.tools)) {
     if (kind === "compaction" || !allowedTools.has(name)) delete event.tools[name];
   }
@@ -93,28 +95,30 @@ export default Plugin.define({
       await ctx.session.hook(kind, async (event) => shapeLocalRequest(event, kind), scope);
     }
     await ctx.session.hook("http.request", async (event) => {
-      if (event.kind !== "compaction" || event.model.id !== modelID) return;
+      if (event.kind !== "compaction" || !localModels.has(event.model.id)) return;
       const request = event.request;
       const url = new URL(request.url);
       if (url.origin !== "http://127.0.0.1:8080" || url.pathname !== "/v1/chat/completions") return;
 
-      const body = await request.clone().json();
-      // OpenCode adds its summary instructions after the context hook runs.
-      const prompt = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
-      if (prompt?.role !== "user") throw new Error("Local Inkling compaction request has no final user prompt");
-      if (typeof prompt.content === "string") {
-        prompt.content += checkpointInstructions;
-      } else if (Array.isArray(prompt.content)) {
-        prompt.content.push({ type: "text", text: checkpointInstructions });
-      } else {
-        throw new Error("Local Inkling compaction prompt must contain text or content parts");
+      // Higher-effort thinking can spend the summary's whole output budget.
+      const body = { ...await request.clone().json(), reasoning_effort: "low" };
+      // The checkpoint grammar uses Inkling's message tokens; other models summarize unconstrained.
+      if (event.model.id === inklingID) {
+        // OpenCode adds its summary instructions after the context hook runs.
+        const prompt = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
+        if (prompt?.role !== "user") throw new Error("Local Inkling compaction request has no final user prompt");
+        if (typeof prompt.content === "string") {
+          prompt.content += checkpointInstructions;
+        } else if (Array.isArray(prompt.content)) {
+          prompt.content.push({ type: "text", text: checkpointInstructions });
+        } else {
+          throw new Error("Local Inkling compaction prompt must contain text or content parts");
+        }
+        body.grammar = checkpointGrammar;
       }
       const headers = new Headers(request.headers);
       headers.delete("content-length");
-      event.request = new Request(request, {
-        headers,
-        body: JSON.stringify({ ...body, reasoning_effort: "low", grammar: checkpointGrammar }),
-      });
+      event.request = new Request(request, { headers, body: JSON.stringify(body) });
     }, scope);
   },
 });
