@@ -91,17 +91,6 @@ let
     paths = with pkgs; [ bashInteractive coreutils findutils gnugrep gnused gawk git ripgrep curl jq python3 nodejs_22 cacert accountTools openssh chezmoi sudo nix sleev ];
   };
   upstreamPackage = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.messaging;
-  # Hermes patches patchelf for a 0.19.2 header bug, but nixos-unstable reverted
-  # to 0.15.2, where that patch does not apply and the nightly refreshed build
-  # fails. 0.15.2 predates the bug, so use it unpatched until nixpkgs moves on.
-  pmPatchelf =
-    if lib.versionOlder pkgs.patchelf.version "0.19" then
-      pkgs.patchelf // { overrideAttrs = _: pkgs.patchelf; }
-    else
-      pkgs.patchelf;
-  pmPackages = lib.filterAttrs (_: lib.isDerivation) (
-    pkgs.callPackage "${inputs.hermes-agent}/nix/pm-packages.nix" { patchelf = pmPatchelf; }
-  );
   releaseVersion = (import ../../../modules/hermes-release.nix { inherit inputs lib; }).version;
   camofoxPlugin = pkgs.runCommand "camofox" {
     src = pkgs.fetchFromGitHub {
@@ -183,7 +172,6 @@ let
     package = upstreamPackage;
     overrides = {
       version = releaseVersion;
-      inherit pmPackages;
       extraDependencyGroups = [ "piper" ];
     };
     patches = [ ./runtime-compat.patch ./piper-language.patch ../../../modules/hermes-lazy-mcp-cache.patch ];

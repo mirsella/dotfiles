@@ -5,6 +5,8 @@
   cmake,
   gitMinimal,
   perl,
+  pkg-config,
+  zstd,
 }:
 rustPlatform.buildRustPackage {
   pname = "cliproxy";
@@ -17,7 +19,8 @@ rustPlatform.buildRustPackage {
     hash = "sha256-iaaz5875qGYg7bzFvtc7TbMQfYWighutkRLf3t6QTb0=";
   };
   cargoHash = "sha256-Ei8vXR8u2aQlNcQ27mIIY6SpahrnBYuk/R8p5xc3+FY=";
-  nativeBuildInputs = [ cmake gitMinimal perl rustPlatform.bindgenHook ];
+  nativeBuildInputs = [ cmake gitMinimal perl pkg-config rustPlatform.bindgenHook ];
+  buildInputs = [ zstd ];
   dontUseCmakeConfigure = true;
   cargoBuildFlags = [ "-p" "cliproxy" ];
   cargoTestFlags = [ "-p" "cpa-server" "--test" "claude_passthrough" "--test" "scheduler_attempts" ];

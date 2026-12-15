@@ -3,7 +3,17 @@
 # interpreter, so the patch goes into that scope, not the workspace lock.
 { inputs, lib, pkgs }:
 { package, patches, overrides ? { } }:
+let
+  # Hermes patches a 0.19.2 header bug. On nixpkgs revisions using 0.15.2
+  # the bug is absent and the patch cannot apply. Scope this to Hermes PM.
+  pmPatchelf = if lib.versionOlder pkgs.patchelf.version "0.19" then
+    pkgs.patchelf // { overrideAttrs = _: pkgs.patchelf; }
+  else pkgs.patchelf;
+in
 package.override (overrides // {
+  pmPackages = lib.filterAttrs (_: lib.isDerivation) (
+    pkgs.callPackage "${inputs.hermes-agent}/nix/pm-packages.nix" { patchelf = pmPatchelf; }
+  );
   callPackage = file: arguments:
     if toString file == "${inputs.hermes-agent}/nix/python.nix" then
       pkgs.callPackage file (arguments // {
