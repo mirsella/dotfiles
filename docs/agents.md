@@ -546,7 +546,12 @@ than an hour of idle affinity. CLIProxy keeps sessions and subagents on the
 same ready account. For new conversations, choose a Claude policy in the
 [Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
 with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
-effect immediately and persists per machine in `~/.cliproxy-rs/claude-routing.json`.
+effect immediately and persists in `~/.cliproxy-rs/claude-routing.json`.
+By default main and laptop pull the latest choice from each other over SSH.
+`host-tools cliproxy-route-claude --export` only exposes the mode, timestamp
+and originating host. Use `--sync false` to stop both imports and exports on
+this machine, or `--sync true` to reconnect. While a peer is offline, each
+machine keeps working locally. The most recent edit wins on reconnect.
 
 `cliproxy-route-claude.timer` checks each minute. With no argument, the command
 reapplies the saved policy. `soonest-reset` gives both accounts equal priority

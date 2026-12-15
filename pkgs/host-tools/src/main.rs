@@ -66,7 +66,15 @@ enum Commands {
     CliproxyRouteClaude {
         #[arg(value_enum)]
         mode: Option<cliproxy::pace::Routing>,
+        /// Share mode changes with the other workstation.
+        #[arg(long, value_name = "true|false")]
+        sync: Option<bool>,
+        /// Read only the shareable preference, without accessing credentials.
+        #[arg(long, conflicts_with_all = ["mode", "sync"])]
+        export: bool,
     },
+    /// Aggregate Claude cache token counters from the local CLIProxy usage queue.
+    CliproxyCache,
     /// Mirror the local Claude Code access token. Pass an alias only on first link.
     CliproxySyncClaude {
         #[arg(long)]
@@ -361,7 +369,10 @@ fn run() -> Result<()> {
         Commands::DeployPlan { flake } => deploy_plan::run(&flake),
         Commands::CliproxyInit => cliproxy::init(),
         Commands::CliproxyClaudeReset => cliproxy::pace::claude_reset(),
-        Commands::CliproxyRouteClaude { mode } => cliproxy::pace::route_claude(mode),
+        Commands::CliproxyRouteClaude { mode, sync, export } => {
+            cliproxy::pace::route_claude(mode, sync, export)
+        }
+        Commands::CliproxyCache => cliproxy::cache::collect(),
         Commands::CliproxySyncClaude { link } => cliproxy::sync_claude(link),
         Commands::CliproxySyncCodex { link } => cliproxy::sync_codex(link),
         Commands::Pace { cached } => cliproxy::pace::report(cached),

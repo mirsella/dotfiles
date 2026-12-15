@@ -95,6 +95,50 @@ function countdown(days) {
     return hours ? hours + "h " + minutes%60 + "m" : minutes + "m"
 }
 
+// Show the live credential priority, not just the requested policy. The
+// one-minute reconciler and the proxy's cooldowns can override the default.
+function preference(report, now) {
+    if (!report || now - report.checked > 900) return "Waiting for Claude usage"
+    const accounts = report.accounts.filter(a => a.provider === "Claude")
+    if (!accounts.length || accounts.some(a => a.unavailable || a.limits.weekly.reset <= now))
+        return "Claude preference unavailable"
+    function blocked(a) {
+        if (a.limits.weekly.used >= 100) return "weekly limit"
+        const session = a.limits.session
+        if (session && session.reset > now && session.used >= 100) return "5h limit"
+        return a.cooling ? "unavailable" : ""
+    }
+    const available = accounts.filter(a => !blocked(a)).sort((a,b) =>
+        b.priority - a.priority || a.limits.weekly.reset - b.limits.weekly.reset)
+    if (!available.length) return "No Claude account available"
+    const first = available[0], other = accounts.find(a => a !== first)
+    const name = a => a.name[0].toUpperCase() + a.name.slice(1)
+    let reason
+    if (!other) reason = "only active account"
+    else if (blocked(other)) reason = name(other) + " " + blocked(other)
+    else if (first.priority === other.priority) {
+        if (first.limits.weekly.reset === other.limits.weekly.reset) return "Equal priority · rotating"
+        reason = "earliest reset"
+    } else if (report.routing === "auto" && first.plan === "Ultra" &&
+               first.limits.weekly.reset <= now + day && first.limits.weekly.reset < other.limits.weekly.reset)
+        reason = "resets in " + countdown((first.limits.weekly.reset - now) / day)
+    else reason = first.plan + " first"
+    return name(first) + "  ·  " + reason
+}
+
+function exhaustion(row, checked) {
+    if (row.remaining <= 0) return "Weekly limit reached"
+    if (typeof row.daily !== "number") return "Learning usage"
+    if (!row.daily) return "No recent spend"
+    const empty = checked + day * row.remaining / row.daily
+    return empty < row.limits.weekly.reset ? empty : "Lasts to reset"
+}
+
+function tokens(n) {
+    if (n < 1000) return String(n)
+    return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : (n / 1000).toFixed(1) + "k"
+}
+
 function deadline(p) {
     if (!p.at) return "Next 7 days"
     const time = countdown(p.at.time)
@@ -121,6 +165,7 @@ function summary(data, filter, now, recent) {
     for (const row of rows) {
         const rate = recent && measured ? row.daily : even
         row.delta = Math.round((row.remaining - row.time * rate) * 10) / 10
+        row.exhaustion = exhaustion(row, data.checked)
     }
     for (const provider of ["Claude", "OpenAI"]) {
         const group = rows.filter(a => a.provider === provider)

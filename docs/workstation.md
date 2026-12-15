@@ -40,12 +40,17 @@ combined weekly allowance and includes earlier refills. For example, an
 empty Max account that resets before Ultra can give Claude extra room
 even when Ultra alone is barely on pace.
 
-The popup's **Claude** row sets the preference for new sessions on this
-machine. **Auto** (default) prefers Howard (Max) unless Voxride (Ultra)
+The popup's **Claude** row sets the preference for new sessions.
+**Auto** (default) prefers Howard (Max) unless Voxride (Ultra)
 resets first and has 24 hours or less left. **Soonest reset** always prefers
 the earlier weekly reset. **Max first** and **Ultra first** prefer that plan
 whenever available. Changing the preference doesn't move a session off a
-ready account.
+ready account. **New chats** shows the likely account based on live
+priorities, cooldowns and available quota. Model-specific limits and
+CLIProxy's initial probes can still affect the actual choice.
+Click **Sync on** to keep choices local. Otherwise the two workstations
+share only the routing preference over SSH each minute. Both must have sync
+enabled. If either is offline, the newest choice wins when they reconnect.
 
 Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The graph
 projects an even 1/7 of each provider's quota per day using the selected
@@ -66,10 +71,20 @@ room. Peach dots mark Claude resets, blue dots mark OpenAI resets. Each daily
 budget is the highest steady percentage that avoids a gap over seven days.
 The spare amount is the smallest projected balance before any refill or
 at the end of the week. For a spare balance the countdown is to the next
-reset, not an expiry for the entire buffer. Once there is a day of
-local history, click the rate above the chart to project recent use instead.
-Missing data around a reset can delay that option. Samples stay in
-`~/.cliproxy-rs/pace-history.json`.
+reset, not an expiry for the entire buffer. After an hour of history each
+account shows whether it will run out before reset at its recent rate.
+Hover for the sample duration and daily usage. Click the rate above the
+chart to use recent demand for the whole forecast. Pace uses up to a day of
+samples from `~/.cliproxy-rs/pace-history.json` and starts a new baseline
+after a meter correction or a reset it missed while asleep.
+
+**Claude cache** shows the share of observed local input tokens read from
+cache over the last day. The denominator includes uncached input and cache
+writes. Write counts use Claude's reported five-minute and one-hour buckets;
+hover for unclassified writes. The 40-second collector saves only five-minute
+totals in `~/.cliproxy-rs/pace-cache.json`. CLIProxy's Live view and Pace
+consume the same short-lived queue, so either can miss requests the other
+has read. Create `~/.cliproxy-rs/cache-disabled` to leave the queue to Live.
 
 The Claude Platform grant is separate. Its signed pace compares the remaining
 credit with even spending over the calendar month ending at the UTC expiry.

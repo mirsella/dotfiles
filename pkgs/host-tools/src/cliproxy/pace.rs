@@ -1,10 +1,10 @@
-use super::{URL, home, key, util};
+use super::{URL, cache, home, key, preference::Preference, util};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 const DAY: i64 = 86400;
 
@@ -23,30 +23,31 @@ struct History {
 impl History {
     // A window can reset while the machine sleeps. Never interpret the drop
     // as negative consumption, or estimate across a long unobserved reset.
-    fn observe(&mut self, now: i64, current: Window) -> Option<f64> {
+    fn observe(&mut self, now: i64, current: Window) -> Option<(f64, i64)> {
         self.samples
             .retain(|(at, _)| *at >= now - DAY - 900 && *at < now);
         if self.samples.last().is_none_or(|(at, _)| now - at >= 120) {
             self.samples.push((now, current));
         }
-        let elapsed = now - self.samples.first()?.0;
-        if elapsed < DAY - 900 {
-            return None;
-        }
+        // Grow the rate window from one hour to a day. A relink, correction,
+        // or unobserved reset starts a new baseline, not a full day of downtime.
+        let mut start = self.samples.first()?.0;
         let mut used = 0.0;
-        for pair in self.samples.windows(2) {
-            let [(a, prev), (b, next)] = pair else {
-                unreachable!()
-            };
+        let mut previous = (now, current);
+        for &(a, prev) in self.samples.iter().rev() {
+            let (b, next) = previous;
             if (next.reset - prev.reset).abs() <= 60 && next.used >= prev.used {
                 used += next.used - prev.used;
-            } else if a < &prev.reset && b >= &prev.reset && b - a <= 900 {
+            } else if a < prev.reset && b >= prev.reset && b - a <= 900 {
                 used += next.used;
             } else {
-                return None;
+                start = b;
+                break;
             }
+            previous = (a, prev);
         }
-        Some(used * DAY as f64 / elapsed as f64)
+        let elapsed = now - start;
+        (elapsed >= 3600).then(|| (used * DAY as f64 / elapsed as f64, elapsed))
     }
 }
 
@@ -70,7 +71,7 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Routing {
     #[default]
@@ -255,8 +256,9 @@ impl Gateway {
             };
             (plan, price, codex_limits(&body)?)
         };
-        let daily = history.observe(now, limits.current_week(now)?);
-        Ok(json!({"plan":plan,"price":price,"limits":limits,"daily":daily}))
+        let rate = history.observe(now, limits.current_week(now)?);
+        Ok(json!({"plan":plan,"price":price,"limits":limits,
+            "daily":rate.map(|r| r.0), "sampleSeconds":rate.map(|r| r.1)}))
     }
 }
 
@@ -270,12 +272,7 @@ fn auth_index(file: &Value) -> Result<&str> {
 fn credentials(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>)> {
     let keys = util::read(dir.join("keys.env"))?;
     let gateway = Gateway {
-        agent: ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(8)))
-            .proxy(None)
-            .max_redirects(0)
-            .build()
-            .into(),
+        agent: super::local_agent(),
         bearer: format!("Bearer {}", key(&keys, "CLIPROXY_MANAGEMENT_KEY=")?),
     };
     #[derive(Deserialize)]
@@ -350,25 +347,35 @@ fn history_key(file: &Value) -> Option<String> {
     Some(format!("{index}:{:x}", Sha256::digest(id)))
 }
 
-pub fn route_claude(requested: Option<Routing>) -> Result<()> {
+pub fn route_claude(requested: Option<Routing>, sync: Option<bool>, export: bool) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
+    if export {
+        println!("{}", json!(Preference::read(&dir)?.shared()));
+        return Ok(());
+    }
     let _lock = super::lock_claude(&dir)?;
     let path = dir.join("claude-routing.json");
-    let mode = match requested {
-        Some(mode) => mode,
-        None => util::load_json(&path)?,
-    };
+    let old = Preference::read(&dir)?;
+    let mut pref = old.clone();
+    pref.update(requested, sync)?;
+    let mode = pref.choice.mode;
     let (gateway, files) = credentials(&dir)?;
     let active = files
         .iter()
         .filter(|f| f["provider"] == "claude" && f["disabled"] != true);
     let Some(max) = active.clone().find(|f| f["name"] == "claude-native.json") else {
-        ensure!(requested.is_none(), "no active linked Claude account");
+        ensure!(
+            requested.is_none() && sync.is_none(),
+            "no active linked Claude account"
+        );
         return Ok(());
     };
     let mut others = active.filter(|f| f["name"] != max["name"]);
     let Some(other) = others.next() else {
-        ensure!(requested.is_none(), "no active second Claude account");
+        ensure!(
+            requested.is_none() && sync.is_none(),
+            "no active second Claude account"
+        );
         return Ok(());
     };
     ensure!(
@@ -414,9 +421,14 @@ pub fn route_claude(requested: Option<Routing>) -> Result<()> {
             .send_json(json!({"name":max["name"], "priority":priority}))?;
         eprintln!("CLIProxy: changed Claude Max priority to {priority}");
     }
-    if requested.is_some() {
-        util::store_json(&path, &mode)?;
-        println!("{}", json!({"routing":mode}));
+    if pref != old {
+        util::store_json(&path, &pref)?;
+    }
+    if requested.is_some() || sync.is_some() {
+        println!(
+            "{}",
+            json!({"routing":mode, "sync":pref.sync, "priority":priority})
+        );
     }
     Ok(())
 }
@@ -437,10 +449,35 @@ fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
     Some(limits)
 }
 
-fn print_report(dir: &std::path::Path, mut report: Value) -> Result<()> {
+fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: i64) -> Result<()> {
     // A routing change must be visible even when the quota snapshot is cached.
-    let mode: Routing = util::load_json(&dir.join("claude-routing.json"))?;
-    report["routing"] = json!(mode);
+    let pref = Preference::read(dir)?;
+    report["routing"] = json!(pref.choice.mode);
+    report["sync"] = json!(pref.sync);
+    report["cache"] = cache::summary(dir, now).unwrap_or_else(|e| {
+        eprintln!("Pace: cache counters unavailable: {e:#}");
+        Value::Null
+    });
+    for (row, file) in report["accounts"]
+        .as_array_mut()
+        .context("missing accounts")?
+        .iter_mut()
+        .zip(files)
+    {
+        if file["provider"] != "claude" {
+            continue;
+        }
+        row["priority"] = json!(file["priority"].as_i64().unwrap_or_default());
+        row["cooling"] = json!(file["unavailable"] == true);
+        row["native"] = json!(file["name"] == "claude-native.json");
+        if row["unavailable"] != true {
+            for (period, name) in [("5h", "session"), ("7d", "weekly")] {
+                if let Some(w) = quota_signal(file, period, now).filter(|w| w.used >= 100.) {
+                    row["limits"][name] = json!(w);
+                }
+            }
+        }
+    }
     println!("{report}");
     Ok(())
 }
@@ -473,7 +510,7 @@ pub fn report(cached: bool) -> Result<()> {
                 })
             })
         {
-            return print_report(&dir, report.clone());
+            return print_report(&dir, report.clone(), &files, now);
         }
     }
     let path = dir.join("pace-history.json");
@@ -505,7 +542,7 @@ pub fn report(cached: bool) -> Result<()> {
     util::store_json(&path, &history)?;
     let report = json!({"checked":now,"accounts":rows});
     util::store_json(&cache, &json!({"keys":keys,"report":report}))?;
-    print_report(&dir, report)
+    print_report(&dir, report, &files, now)
 }
 
 #[cfg(test)]
@@ -600,8 +637,18 @@ mod tests {
         assert_eq!(history.observe(0, sample(70., 400)), None);
         history.observe(300, sample(74., 400));
         history.observe(600, sample(1., 605200));
-        assert_eq!(history.observe(DAY, sample(6., 605200)), Some(10.));
+        assert_eq!(history.observe(DAY, sample(6., 605200)), Some((10., DAY)));
         history.samples.remove(2);
         assert_eq!(history.observe(DAY, sample(6., 605200)), None);
+    }
+
+    #[test]
+    fn rate_warms_up_and_recovers_after_a_meter_correction() {
+        let mut h = History::default();
+        let week = |used| Window { used, reset: DAY };
+        assert_eq!(h.observe(0, week(2.)), None);
+        assert_eq!(h.observe(3600, week(4.)), Some((48., 3600)));
+        assert_eq!(h.observe(3900, week(3.)), None);
+        assert_eq!(h.observe(7500, week(4.)), Some((24., 3600)));
     }
 }

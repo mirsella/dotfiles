@@ -11,9 +11,20 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub mod cache;
 pub mod pace;
+mod preference;
 
 const URL: &str = "http://127.0.0.1:8317";
+
+fn local_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .into()
+}
 
 fn secret() -> Result<String> {
     let mut bytes = [0u8; 32];

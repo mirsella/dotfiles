@@ -13,6 +13,8 @@ Rectangle {
     required property int now
     required property string credit
     required property string reviews
+    readonly property var cache: report && report.cache
+    readonly property string syncState: report && report.sync || "pending"
     readonly property var grantPace: Pace.grantPace(credit, now * 1000)
     signal refresh()
     signal selectRoute(string mode)
@@ -32,7 +34,7 @@ Rectangle {
     implicitWidth: 468
     // Measure the tallest page, not the selected one. Plasma anchors the popup
     // to the panel, so changing height would move the tabs under the pointer.
-    implicitHeight: 128 + pages.implicitHeight
+    implicitHeight: 164 + pages.implicitHeight
 
     function date(seconds) { return Qt.formatDateTime(new Date(Math.round(seconds/60)*60000), "ddd d MMM  ·  hh:mm") }
     function details(a) {
@@ -146,7 +148,7 @@ Rectangle {
                             Accessible.name: "Claude routing: " + text
                             QQC.ToolTip.visible: hovered
                             QQC.ToolTip.delay: 350
-                            QQC.ToolTip.text: modelData.hint + "\nApplies to new sessions on this machine."
+                            QQC.ToolTip.text: modelData.hint + "\nExisting sessions keep their ready account."
                             onClicked: if (!checked || view.routeFailed) view.selectRoute(modelData.id)
                             background: Rectangle {
                                 radius: 6
@@ -162,6 +164,37 @@ Rectangle {
                             }
                         }
                     }
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+            Caption { text: "New chats" }
+            Label {
+                text: view.failed ? "Unknown" : Pace.preference(view.report, view.now)
+                Layout.fillWidth: true; font.weight: Font.DemiBold; color: view.peach
+            }
+            QQC.AbstractButton {
+                id: sync
+                enabled: !!view.report && !view.loading && !view.pendingRoute
+                implicitHeight: 24; implicitWidth: syncLabel.implicitWidth + 18
+                text: ({"connected":"Sync on", "offline":"Peer offline", "peer-off":"Peer off",
+                        "pending":"Sync pending", "off":"Sync off"})[view.syncState] || "Sync unknown"
+                Accessible.name: "Share Claude routing with the other workstation: " + text
+                onClicked: view.selectRoute("sync")
+                QQC.ToolTip.visible: hovered
+                QQC.ToolTip.text: (view.syncState === "off" ? "Enable" : "Disable") +
+                    " sharing the routing mode between main and laptop.\nLatest choice wins on reconnect. Logins stay local."
+                background: Rectangle {
+                    radius: 6; color: Qt.alpha(syncLabel.color, sync.hovered ? 0.18 : 0.09)
+                    border.color: sync.visualFocus ? view.mint : "transparent"
+                }
+                contentItem: Caption {
+                    id: syncLabel
+                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    color: view.syncState === "connected" ? view.mint : view.soft
+                    text: sync.text
                 }
             }
         }
@@ -251,10 +284,11 @@ Rectangle {
                     QQC.AbstractButton {
                         id: toggle
                         enabled: !!page.stats.measured
-                        text: view.recent && enabled ? "Last 24h rate" : "Even use  ·  14.3% / day"
+                        text: view.recent && enabled ? "Recent rate" : "Even use  ·  14.3% / day"
                         onClicked: view.recent = !view.recent
                         QQC.ToolTip.visible: hovered
-                        QQC.ToolTip.text: "Switch between even use and your last 24 hours"
+                        QQC.ToolTip.text: enabled ? "Switch between even use and recent usage (up to 24h)"
+                            : "Needs at least one hour of usage history per account"
                         contentItem: Caption { text: toggle.text + (toggle.enabled ? "  ⇄" : ""); color: toggle.enabled ? view.mint : view.soft }
                     }
                 }
@@ -326,7 +360,7 @@ Rectangle {
                                 HoverHandler { id: paceHover }
                                 QQC.ToolTip.visible: paceHover.hovered
                                 QQC.ToolTip.text: "Balance at reset if this subscription alone continues at "
-                                    + (view.recent && page.stats.measured ? "its last 24h rate" : "14.3% per day")
+                                    + (view.recent && page.stats.measured ? "its recent rate" : "14.3% per day")
                                     + ". Negative means it would run out early."
                             }
                         }
@@ -337,16 +371,57 @@ Rectangle {
                                 width: parent.width * account.modelData.remaining/100
                             }
                         }
-                        Caption {
+                        RowLayout {
                             Layout.fillWidth: true
-                            visible: !!text
-                            text: view.details(account.modelData)
+                            spacing: 6
+                            Caption {
+                                id: estimate
+                                readonly property var at: account.modelData.exhaustion
+                                color: typeof at === "number" ? view.warning : view.soft
+                                text: typeof at === "number" ? "At recent rate: empty " + view.date(at) : at
+                                Layout.maximumWidth: parent.width
+                                HoverHandler { id: estimateHover }
+                                QQC.ToolTip.visible: estimateHover.hovered
+                                QQC.ToolTip.text: account.modelData.sampleSeconds
+                                    ? account.modelData.daily.toFixed(1) + "% / day over " +
+                                      Pace.countdown(account.modelData.sampleSeconds / 86400) +
+                                      "\nAssumes this account keeps its own recent rate."
+                                    : "Estimates need at least one hour of history."
+                            }
+                            Caption {
+                                Layout.fillWidth: true; horizontalAlignment: Text.AlignRight
+                                text: view.details(account.modelData)
+                            }
                         }
                     }
                 }
                 Rectangle {
                     visible: page.modelData !== "OpenAI"
                     Layout.fillWidth: true; implicitHeight: 1; color: view.colors.line
+                }
+                RowLayout {
+                    visible: page.modelData !== "OpenAI"
+                    Layout.fillWidth: true; spacing: 7
+                    Caption { text: "Claude cache  ·  24h" }
+                    Label {
+                        color: view.cache && view.cache.input ? view.mint : view.soft
+                        font.weight: Font.DemiBold
+                        text: !view.cache ? "Unavailable" : !view.cache.input ? "No samples"
+                            : (100 * view.cache.read / view.cache.input).toFixed(1) + "% read"
+                    }
+                    Item { Layout.fillWidth: true }
+                    Caption {
+                        visible: !!(view.cache && view.cache.input)
+                        text: visible ? "Writes   5m  " + Pace.tokens(view.cache.five) +
+                            "    1h  " + Pace.tokens(view.cache.hour) + (view.cache.unknown ? "  *" : "") : ""
+                    }
+                    HoverHandler { id: cacheHover }
+                    QQC.ToolTip.visible: cacheHover.hovered
+                    QQC.ToolTip.text: view.cache && view.cache.input ?
+                        view.cache.requests + " sampled local requests · " + Pace.tokens(view.cache.read)
+                        + " of " + Pace.tokens(view.cache.input) + " input tokens read from cache."
+                        + (view.cache.unknown ? "\n* " + Pace.tokens(view.cache.unknown) + " writes with no TTL reported." : "")
+                        : "Successful Claude requests observed on this device in the last day."
                 }
                 RowLayout {
                     visible: page.modelData !== "OpenAI"

@@ -28,21 +28,22 @@ PlasmoidItem {
     toolTipSubText: all.error ? "Open Pace to retry" : all.pools.map(
         p => p.provider + "  " + p.remaining.toFixed(1) + "%   ·   " + Pace.paceLabel(p) + "   ·   " + Pace.deadline(p)).join("\n")
 
-    function refresh(cached = false) {
+    function refresh(cached = false, quotasOnly = false) {
         if (loading || pendingRoute) return
         loading = true
         usage.connectSource(quotaCommand + (cached ? " --cached" : ""))
-        if (!desktop) {
+        if (!desktop && !quotasOnly) {
             usage.connectSource(creditCommand)
             usage.connectSource(reviewCostsCommand)
         }
     }
 
     function setRoute(mode) {
-        if (loading || pendingRoute || !Pace.routes.some(r => r.id === mode)) return
+        if (loading || pendingRoute || (mode !== "sync" && !Pace.routes.some(r => r.id === mode))) return
         pendingRoute = mode
         routeFailed = false
-        routing.connectSource('timeout 35 "$HOME/.nix-profile/bin/host-tools" cliproxy-route-claude ' + mode)
+        const args = mode === "sync" ? "--sync " + (report.sync === "off" ? "true" : "false") : mode
+        routing.connectSource('timeout 45 "$HOME/.nix-profile/bin/host-tools" cliproxy-route-claude ' + args)
     }
 
     P5Support.DataSource {
@@ -52,9 +53,12 @@ PlasmoidItem {
         onNewData: function(source, data) {
             disconnectSource(source)
             try {
-                if (data["exit code"] !== 0 || JSON.parse(data.stdout).routing !== root.pendingRoute)
+                if (data["exit code"] !== 0) throw new Error("Claude routing update failed")
+                const result = JSON.parse(data.stdout)
+                if (!result.sync || !result.routing || (root.pendingRoute !== "sync" && result.routing !== root.pendingRoute))
                     throw new Error("Claude routing update failed")
-                root.report = Object.assign({}, root.report, { routing: root.pendingRoute })
+                const rows = root.report.accounts.map(a => a.native ? Object.assign({}, a, {priority: result.priority}) : a)
+                root.report = Object.assign({}, root.report, {routing: result.routing, sync: result.sync, accounts: rows})
             } catch (e) {
                 console.warn("Pace:", e.message, data.stderr)
                 root.routeFailed = true
@@ -90,6 +94,8 @@ PlasmoidItem {
     }
     Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(true) }
     Timer { interval: 30000; running: true; repeat: true; onTriggered: root.now = Date.now() / 1000 }
+    // Re-read local priorities, cache counters and peer changes on open.
+    onExpandedChanged: if (expanded && !desktop && report) refresh(true, true)
 
     compactRepresentation: Panel {
         summary: root.all

@@ -40,6 +40,21 @@ in
   };
   systemd.user.timers.cliproxy-route-claude = syncTimer { OnCalendar = "*:*"; AccuracySec = "5s"; };
 
+  systemd.user.services.cliproxy-cache = {
+    Unit = {
+      Description = "Summarize local Claude cache usage for Pace";
+      After = [ "cliproxy.service" ];
+      Requisite = [ "cliproxy.service" ];
+      ConditionPathExists = "!%h/.cliproxy-rs/cache-disabled";
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe pkgs.host-tools} cliproxy-cache";
+      UMask = "0077";
+    };
+  };
+  systemd.user.timers.cliproxy-cache = syncTimer { OnUnitActiveSec = "40s"; AccuracySec = "2s"; };
+
   systemd.user.services.cliproxy = {
     Unit = {
       Description = "CLIProxy local subscription gateway";

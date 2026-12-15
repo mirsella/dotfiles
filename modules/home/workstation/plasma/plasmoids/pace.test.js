@@ -32,6 +32,18 @@ assert.equal(refill.pools[0].delta, 3.3) // 60% left + 33⅓% from Max before 90
 // With two days to Ultra's reset, spend one day on Max and one on Ultra.
 const max = { ...account("Howard","Claude",100,0,5), plan: "Max" }
 const ultra = { ...account("Voxride","Claude",200,0,2), plan: "Ultra" }
+const prefer = (a, b) => pace.preference({checked: now, accounts: [a, b], routing: "auto"}, now)
+assert.match(prefer({...max, priority: 1}, {...ultra, priority: 0}), /^Howard .*Max first/)
+assert.match(prefer({...max, priority: 0}, {...ultra, priority: 0}), /^Voxride .*earliest reset/)
+assert.match(prefer({...max, cooling: true}, ultra), /^Voxride .*Howard unavailable/)
+assert.match(prefer({...max, limits: {...max.limits, session: {used: 100, reset: now + 30}}}, ultra), /Howard 5h limit/)
+assert.equal(prefer({...max, cooling: true}, {...ultra, cooling: true}), "No Claude account available")
+assert.equal(prefer({provider: "Claude", unavailable: true}, ultra), "Claude preference unavailable")
+const measured = summary("Claude", [{...max, daily: 40}, {...ultra, daily: 20}]).accounts
+assert.equal(measured[0].exhaustion, "Lasts to reset")
+assert.equal(measured[1].exhaustion, now + 2.5 * 86400)
+assert.equal(refill.accounts[0].exhaustion, "Weekly limit reached")
+assert.equal(refill.accounts[1].exhaustion, "Learning usage")
 const ordered = summary("Claude", [max, ultra]).pools[0]
 assert.equal(ordered.at.name, "Voxride")
 assert.equal(ordered.delta, 52.4)
