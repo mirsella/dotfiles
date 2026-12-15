@@ -19,10 +19,6 @@ let
         rev = "7d6db83683b3a080cb9899d6bfeeaab1f0d52ef2";
         hash = "sha256-NnJoCmJ3d5JeB8SrgVVNCYUnJPIQmmdVWU1rkZY2+d8=";
       };
-      # nixpkgs' test initialization patch is already in this newer source.
-      patches = lib.filter (
-        patch: !(lib.hasInfix "07ccce23cf7fe3c84e13d810accff672b1d966bf" patch)
-      ) previous.patches;
       # This diagnostic links directly to ggml-cpu, which nixpkgs loads dynamically.
       postPatch = (previous.postPatch or "") + ''
         substituteInPlace tools/moe-trace/CMakeLists.txt \
