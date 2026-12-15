@@ -73,6 +73,27 @@ impl BeszelApi {
         response_json(response).with_context(|| format!("{method} {path}"))
     }
 
+    fn find_record(&self, collection: &str, filter: &str) -> Result<Option<Value>> {
+        let base = format!("/api/collections/{collection}/records");
+        let mut found = self.get(&base, &[("filter", filter)])?;
+        let count = found["totalItems"]
+            .as_u64()
+            .context("missing record count")?;
+        ensure!(
+            count <= 1,
+            "ambiguous {collection} configuration: {count} records match"
+        );
+        if count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(
+            found["items"]
+                .as_array_mut()
+                .and_then(Vec::pop)
+                .context("missing matching record")?,
+        ))
+    }
+
     fn ensure_record(
         &self,
         collection: &str,
@@ -81,21 +102,9 @@ impl BeszelApi {
         immutable: &[&str],
     ) -> Result<String> {
         let base = format!("/api/collections/{collection}/records");
-        let found = self.get(&base, &[("filter", filter)])?;
-        let count = found["totalItems"]
-            .as_u64()
-            .context("missing record count")?;
-        ensure!(
-            count <= 1,
-            "ambiguous {collection} configuration: {count} records match"
-        );
-        if count == 1 {
-            let record = found["items"]
-                .as_array()
-                .and_then(|a| a.first())
-                .context("missing matching record")?;
+        if let Some(record) = self.find_record(collection, filter)? {
             let id = record["id"].as_str().context("missing record ID")?;
-            let patch = record_patch(record, &body, immutable)?;
+            let patch = record_patch(&record, &body, immutable)?;
             if !patch.is_empty() {
                 self.write(Method::PATCH, &format!("{base}/{id}"), Value::Object(patch))?;
             }
@@ -109,9 +118,73 @@ impl BeszelApi {
                 .into())
         }
     }
+
+    fn login(&mut self, email: &str, password: &str) -> Result<()> {
+        let auth = self.write(
+            Method::POST,
+            "/api/collections/_superusers/auth-with-password",
+            json!({"identity":email,"password":password}),
+        )?;
+        ensure!(
+            auth["record"]["email"] == email,
+            "unexpected Beszel identity"
+        );
+        self.token = auth["token"]
+            .as_str()
+            .context("missing Beszel auth token")?
+            .to_owned();
+        Ok(())
+    }
+
+    fn migrate_notifications(&self, uid: &str, email: &str) -> Result<()> {
+        let Some(mut record) = self.find_record("user_settings", &format!("user = \"{uid}\""))?
+        else {
+            // Beszel creates settings with the user's current email on first use.
+            return Ok(());
+        };
+        if replace_legacy_recipient(&mut record["settings"], email)? {
+            let id = record["id"]
+                .as_str()
+                .context("missing Beszel settings ID")?;
+            self.write(
+                Method::PATCH,
+                &format!("/api/collections/user_settings/records/{id}"),
+                json!({"settings":record["settings"]}),
+            )?;
+        }
+        Ok(())
+    }
 }
 
-pub fn beszel(password: &Path, smtp_token: &Path) -> Result<()> {
+const LEGACY_EMAIL: &str = "mirsella@mirsella.mooo.com";
+
+fn replace_legacy_recipient(settings: &mut Value, email: &str) -> Result<bool> {
+    let Some(emails) = settings.get_mut("emails") else {
+        return Ok(false);
+    };
+    let emails = emails
+        .as_array_mut()
+        .context("invalid Beszel notification emails")?;
+    let old_len = emails.len();
+    emails.retain(|address| address != LEGACY_EMAIL);
+    if emails.len() == old_len {
+        return Ok(false);
+    }
+    if !emails.iter().any(|address| address == email) {
+        emails.push(json!(email));
+    }
+    Ok(true)
+}
+
+pub fn beszel(password: &Path, smtp_token: &Path, email: &str) -> Result<()> {
+    ensure!(
+        email.contains('@')
+            && email != LEGACY_EMAIL
+            && email
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"@._+-".contains(&c)),
+        "invalid Beszel recipient"
+    );
     let password = util::read(password)?.trim().to_owned();
     let smtp_token = util::read(smtp_token)?.trim().to_owned();
     ensure!(
@@ -135,29 +208,24 @@ pub fn beszel(password: &Path, smtp_token: &Path) -> Result<()> {
         }
         thread::sleep(Duration::from_secs(2));
     }
-    let email = "mirsella@mirsella.mooo.com";
-    let auth = match api.write(
-        Method::POST,
-        "/api/collections/_superusers/auth-with-password",
-        json!({"identity":email,"password":password}),
-    ) {
-        Ok(auth) => auth,
+    let migrate = match api.login(email, &password) {
+        Ok(()) => false,
         Err(e)
             if matches!(
                 e.downcast_ref::<ureq::Error>(),
                 Some(ureq::Error::StatusCode(400 | 401))
             ) =>
         {
-            bail!(
-                "beszel-setup: superuser auth failed; bootstrap with `beszel-hub superuser upsert` while beszel-hub is stopped"
-            )
+            eprintln!("beszel-setup: checking for pre-migration superuser after rejected login");
+            api.login(LEGACY_EMAIL, &password).context("beszel-setup: superuser auth failed; bootstrap with `beszel-hub superuser upsert` while beszel-hub is stopped")?;
+            true
         }
         Err(e) => return Err(e),
     };
-    api.token = auth["token"]
-        .as_str()
-        .context("missing Beszel auth token")?
-        .to_owned();
+    let identities = format!("email = \"{email}\" || email = \"{LEGACY_EMAIL}\"");
+    let owner = api
+        .find_record("_superusers", &identities)?
+        .context("missing Beszel superuser")?;
     api.write(
         Method::PATCH,
         "/api/settings",
@@ -168,16 +236,31 @@ pub fn beszel(password: &Path, smtp_token: &Path) -> Result<()> {
     )?;
     let uid = api.ensure_record(
         "users",
-        &format!("email = \"{email}\""),
+        &identities,
         json!({"email":email,"password":password,"passwordConfirm":password,"name":"mirsella","username":"mirsella","role":"admin","verified":true}),
         &["password", "passwordConfirm"],
     )?;
+    api.migrate_notifications(&uid, email)?;
     api.ensure_record(
         "systems",
         "name = \"predator\"",
         json!({"name":"predator","host":"127.0.0.1","port":"45876","users":[uid]}),
         &[],
     )?;
+    // Login notifications go to the account itself. Rename last because the
+    // change can invalidate our token. Verify the new login before returning.
+    if migrate {
+        let id = owner["id"]
+            .as_str()
+            .context("missing Beszel superuser ID")?;
+        api.write(
+            Method::PATCH,
+            &format!("/api/collections/_superusers/records/{id}"),
+            json!({"email":email}),
+        )?;
+        api.token.clear();
+        api.login(email, &password)?;
+    }
     println!("beszel-setup: mail, user and system configured");
     Ok(())
 }

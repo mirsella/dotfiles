@@ -194,6 +194,7 @@ enum Commands {
     BeszelSetup {
         password_file: PathBuf,
         smtp_token_file: PathBuf,
+        recipient: String,
     },
     StorageMail {
         key_file: PathBuf,
@@ -375,7 +376,8 @@ fn run() -> Result<()> {
         Commands::BeszelSetup {
             password_file,
             smtp_token_file,
-        } => setup::beszel(&password_file, &smtp_token_file),
+            recipient,
+        } => setup::beszel(&password_file, &smtp_token_file, &recipient),
         Commands::StorageMail {
             key_file,
             recipient,

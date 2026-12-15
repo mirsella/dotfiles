@@ -5,6 +5,24 @@ use std::{
 };
 
 #[test]
+fn beszel_migration_keeps_other_recipients_and_preferences() -> Result<()> {
+    let email = "owner@example.org";
+    for mut settings in [
+        json!({"emails":[LEGACY_EMAIL,"other@example.org"],"chartTime":"1h"}),
+        json!({"emails":["other@example.org",email,LEGACY_EMAIL],"chartTime":"1h"}),
+    ] {
+        assert!(replace_legacy_recipient(&mut settings, email)?);
+        assert_eq!(
+            settings,
+            json!({"emails":["other@example.org",email],"chartTime":"1h"})
+        );
+        assert!(!replace_legacy_recipient(&mut settings, email)?);
+    }
+    assert!(!replace_legacy_recipient(&mut json!({"emails":[]}), email)?);
+    Ok(())
+}
+
+#[test]
 fn convergence_preserves_existing_password() -> Result<()> {
     let record = json!({"id":"u1","email":"a@b","role":"user"});
     let desired =

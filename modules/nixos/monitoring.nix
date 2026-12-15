@@ -192,7 +192,7 @@ in
       Type = "oneshot";
       # sops-nix uses try-restart, so successful setup must remain active.
       RemainAfterExit = true;
-      ExecStart = "${pkgs.host-tools}/bin/host-tools beszel-setup ${config.sops.secrets.beszel-superuser.path} ${config.sops.secrets.cloudflare-email.path}";
+      ExecStart = "${pkgs.host-tools}/bin/host-tools beszel-setup ${config.sops.secrets.beszel-superuser.path} ${config.sops.secrets.cloudflare-email.path} ${recipient}";
     };
   };
 }
