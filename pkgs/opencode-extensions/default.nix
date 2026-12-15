@@ -56,6 +56,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       mkdir "$out/share/opencode/$2"
       echo "export { default } from '../runtime/$1.js';" > "$out/share/opencode/$2/server.js"
     }
+    installPlugin anthropic-grant-fallback anthropic-grant-fallback
     installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin inkling-compaction inkling-compaction
     installPlugin mcp-on-demand mcp-on-demand

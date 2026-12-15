@@ -51,6 +51,7 @@
 {{ if stat (joinPath .chezmoi.homeDir ".config/opencode/compact-skill-catalog.path") }}    { "package": "{file:~/.config/opencode/compact-skill-catalog.path}" },
 {{ end }}    { "package": "{file:~/.config/opencode/inkling-compaction.path}" },
     { "package": "{file:~/.config/opencode/limit-retry.path}" },
+    { "package": "{file:~/.config/opencode/anthropic-grant-fallback.path}" },
 {{ end }}    "opencode-queue",
     "-opencode.browser",
     "-opencode.tool.image-generate",

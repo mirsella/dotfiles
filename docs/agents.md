@@ -276,6 +276,26 @@ or Haiku 5.5. We exclude Fable because of its cost.
 T3 writes titles and commit messages with
 `anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
 denied because it exposes the whole model catalog.
+When the grant runs out of credit, the `anthropic-grant-fallback` plugin
+moves the session to the matching `claude-agent` model and effort, then
+retries the failed step there. Anthropic reports this as a 402
+`billing_error` or a 400 that says the credit balance is too low.
+It logs `[grant-fallback]` for each move. The first move of each local day
+also shows a desktop notification. Other OpenCode sessions stay on the
+subscription once moved. T3 pins the grant again before each turn, so for an
+hour after any OpenCode process last saw the credit refused, the plugin moves
+turns that start on the grant before their first request. After that hour,
+the next turn tries the grant again. We don't track the reset date. The time
+of the last refusal and the daily notification marker live in
+`~/.local/state/opencode/anthropic-grant-fallback/`, which every OpenCode
+process and project directory shares.
+
+Compaction requests keep the model they were built with, and a retry can't
+move them. A compaction fails when it is the first grant request after the
+credit runs out or after an hour without a refusal. A failed background
+compaction costs nothing. A compaction that blocks the step fails that turn,
+and the next turn moves and succeeds. The plugin does not route grant traffic
+through the subscription, because the subscription serves only Claude Code.
 
 Sleev's v2 setup leaves automatic compaction at its default.
 Terminal plugins use absolute file URLs because native CLI plugin paths resolve

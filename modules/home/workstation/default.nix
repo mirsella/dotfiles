@@ -55,7 +55,7 @@
   });
 
   xdg.configFile =
-    lib.genAttrs [ "compact-skill-catalog" "inkling-compaction" "limit-retry" "mcp-on-demand" ] (name: {
+    lib.genAttrs [ "anthropic-grant-fallback" "compact-skill-catalog" "inkling-compaction" "limit-retry" "mcp-on-demand" ] (name: {
       target = "opencode/${name}.path";
       text = "${pkgs.opencode-extensions}/share/opencode/${name}";
     })
