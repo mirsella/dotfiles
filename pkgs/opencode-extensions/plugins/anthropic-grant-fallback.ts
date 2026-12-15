@@ -395,24 +395,33 @@ export default Plugin.define({
           event.decision = { retry: false };
           return;
         }
-        const { model: current } = await ctx.session.get({ sessionID: event.sessionID });
-        if (current?.providerID === subscription) {
-          // Another request of this step, such as background compaction, moved the session first. A step's
-          // own request reloads the session when retried, so one retry reaches the subscription. A request
-          // that fails again kept its grant model, as compaction does, and only fails again. The attempt
-          // count covers every retry of the step, so a step request that already retried for another
-          // reason, such as an overload, also fails here; that needs the move to land in between.
-          if (event.attempt <= firstRetry) {
-            event.decision = { retry: true, delay: 0 };
+        try {
+          const { model: current } = await ctx.session.get({ sessionID: event.sessionID });
+          if (current?.providerID === subscription) {
+            // Another request of this step, such as background compaction, moved the session first. A
+            // step's own request reloads the session when retried, so one retry reaches the subscription. A
+            // request that fails again kept its grant model, as compaction does, and only fails again. The
+            // attempt count covers every retry of the step, so a step request that already retried for
+            // another reason, such as an overload, also fails here; that needs the move to land in between.
+            if (event.attempt <= firstRetry) {
+              event.decision = { retry: true, delay: 0 };
+              return;
+            }
+            console.warn(
+              `[grant-fallback] A request of ${event.sessionID} still runs on ${grant}/${event.model.id} after the move to ${subscription}/${current.id}; failing it`,
+            );
+            event.decision = { retry: false };
             return;
           }
-          console.warn(
-            `[grant-fallback] A request of ${event.sessionID} still runs on ${grant}/${event.model.id} after the move to ${subscription}/${current.id}; failing it`,
+          await ctx.session.switchModel({ sessionID: event.sessionID, model: model as typeof event.model });
+        } catch (error) {
+          // A rejected hook would fail the step with the plugin's error instead of the grant's refusal.
+          console.error(
+            `[grant-fallback] Could not move ${event.sessionID} to ${subscription}/${model.id}; OpenCode's own retry decision stands`,
+            error,
           );
-          event.decision = { retry: false };
           return;
         }
-        await ctx.session.switchModel({ sessionID: event.sessionID, model: model as typeof event.model });
         event.decision = { retry: true, delay: 0 };
         const effort = model.variant === undefined ? "" : ` at ${model.variant}`;
         console.warn(

@@ -430,6 +430,17 @@ test("a prompt the plugin can't check still runs on its own model", async () => 
   ]);
 });
 
+test("a refusal the plugin can't act on keeps OpenCode's own retry decision", async () => {
+  const { decide, breakSessions, switched } = await fixture();
+  breakSessions();
+  const backoff = { retry: true, delay: 2000 };
+  expect(await decide(opus, exhausted[0], { decision: backoff })).toEqual(backoff);
+  expect(switched).toEqual([]);
+  expect(error.mock.calls.map(([message]) => message)).toEqual([
+    "[grant-fallback] Could not move ses_1 to claude-agent/opus; OpenCode's own retry decision stands",
+  ]);
+});
+
 test("a grant model with nowhere to move stays on the grant and reserves its cost", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const fable = { providerID: "anthropic-grant", id: "claude-fable-5-2" };
