@@ -130,9 +130,8 @@ stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up
 addEventListener('resize',()=>{if(!lb.hidden){size();apply()}});
 
 /* ---------- videos play only while on screen ---------- */
-const still=matchMedia('(prefers-reduced-motion: reduce)');
 const vids=[...document.querySelectorAll('.media video')];
-const io=new IntersectionObserver(es=>{for(const e of es){const v=e.target;if(e.isIntersecting&&lb.hidden&&!still.matches)v.play().catch(()=>{});else if(!v.paused)v.pause()}},{threshold:.35});
+const io=new IntersectionObserver(es=>{for(const e of es){const v=e.target;if(e.isIntersecting&&lb.hidden)v.play().catch(()=>{});else if(!v.paused)v.pause()}},{threshold:.35});
 const watch=()=>vids.forEach(v=>{io.unobserve(v);io.observe(v)});watch();
 new MutationObserver(()=>{if(lb.hidden)watch();else vids.forEach(v=>v.pause())}).observe(lb,{attributes:true,attributeFilter:['hidden']});
 
