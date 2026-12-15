@@ -1,24 +1,64 @@
 //! Loose investigation notes and sources directly under a scratch root.
-use super::{label, publish_file};
+use super::{SAVE_LIMIT, label, publish_file};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-const LIMIT: u64 = 4 << 20;
 const MAX_FILES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Source {
     digest: [u8; 32],
+    stamp: Stamp,
+}
+
+impl Source {
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.stamp.modified
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    size: u64,
+    identity: (u64, u64),
+    changed: (i64, i64),
+    modified: SystemTime,
     executable: bool,
-    pub(crate) modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(meta: &fs::Metadata) -> Result<Self> {
+        ensure!(meta.is_file(), "scratch source is no longer a regular file");
+        Ok(Self {
+            size: meta.len(),
+            identity: (meta.dev(), meta.ino()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            modified: meta.modified()?,
+            executable: meta.mode() & 0o111 != 0,
+        })
+    }
+
+    fn open(&self, path: &Path) -> Result<io::Take<fs::File>> {
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            &Self::read(&file.metadata()?)? == self,
+            "{} changed since inspection",
+            path.display()
+        );
+        Ok(file.take(self.size + 1))
+    }
 }
 
 pub(crate) type Files = BTreeMap<PathBuf, Source>;
@@ -41,16 +81,10 @@ fn source(name: &Path) -> bool {
         .is_some_and(|ext| EXTENSIONS.contains(&ext))
 }
 
-pub(crate) fn inspect(root: &Path) -> Result<Files> {
-    collect(root, |_, _, _| Ok(()))
-}
-
-fn collect(
-    root: &Path,
-    mut visit: impl FnMut(&Path, &Source, &[u8]) -> Result<()>,
-) -> Result<Files> {
-    let mut files = Files::new();
-    let mut remaining = LIMIT;
+// Check the whole selection before hashing, so an oversized workspace costs
+// only a metadata scan and the notice can name the largest file.
+fn selection(root: &Path) -> Result<BTreeMap<PathBuf, Stamp>> {
+    let mut selected = BTreeMap::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = PathBuf::from(entry.file_name());
@@ -58,38 +92,61 @@ fn collect(
             continue;
         }
         ensure!(
-            files.len() < MAX_FILES,
+            selected.len() < MAX_FILES,
             "more than {MAX_FILES} scratch source files"
         );
-        let file = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(entry.path())
-            .with_context(|| format!("read {}", entry.path().display()))?;
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file(),
-            "{} is no longer a file",
-            entry.path().display()
+        selected.insert(name, Stamp::read(&entry.metadata()?)?);
+    }
+    let total: u128 = selected.values().map(|stamp| u128::from(stamp.size)).sum();
+    if total > u128::from(SAVE_LIMIT) {
+        let (name, largest) = selected.iter().max_by_key(|(_, stamp)| stamp.size).unwrap();
+        anyhow::bail!(
+            "scratch sources total {total} bytes, above the {} MiB recovery limit; largest: {} ({} bytes)",
+            SAVE_LIMIT >> 20,
+            name.to_string_lossy().escape_debug(),
+            largest.size
         );
-        let mut bytes = Vec::new();
-        file.take(remaining + 1).read_to_end(&mut bytes)?;
-        remaining = remaining
-            .checked_sub(bytes.len() as u64)
-            .context("scratch source files exceed the 4 MiB recovery limit")?;
+    }
+    Ok(selected)
+}
+
+// A draft may appear or an earlier file may change while a large file streams.
+fn verify_selection(root: &Path, expected: &Files) -> Result<()> {
+    let current = selection(root)?;
+    ensure!(
+        current
+            .iter()
+            .eq(expected.iter().map(|(name, info)| (name, &info.stamp))),
+        "scratch sources changed while reading {}",
+        root.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect(root: &Path) -> Result<Files> {
+    fingerprint(root, selection(root)?)
+}
+
+fn fingerprint(root: &Path, selected: BTreeMap<PathBuf, Stamp>) -> Result<Files> {
+    let mut files = Files::new();
+    for (name, stamp) in selected {
+        let path = root.join(&name);
+        let mut file = stamp.open(&path)?;
+        let mut hash = Sha256::new();
+        let read =
+            io::copy(&mut file, &mut hash).with_context(|| format!("hash {}", path.display()))?;
         ensure!(
-            bytes.len() as u64 == meta.len(),
+            read == stamp.size,
             "{} changed while reading",
-            entry.path().display()
+            path.display()
         );
         let info = Source {
-            digest: Sha256::digest(&bytes).into(),
-            executable: meta.mode() & 0o111 != 0,
-            modified: meta.modified()?,
+            digest: hash.finalize().into(),
+            stamp,
         };
-        visit(&name, &info, &bytes)?;
         files.insert(name, info);
     }
+    verify_selection(root, &files)?;
     Ok(files)
 }
 
@@ -97,31 +154,35 @@ pub(super) fn save(root: &Path, expected: &Files, directory: &Path) -> Result<Pa
     fs::create_dir_all(directory)?;
     let pending = tempfile::NamedTempFile::new_in(directory)?;
     let mut tar = tar::Builder::new(pending.as_file());
-    let actual = collect(root, |name, info, bytes| {
+    // Stream each file once. Verify the bytes from the extracted archive below.
+    for (name, info) in expected {
+        let mut contents = info.stamp.open(&root.join(name))?;
         let mut header = tar::Header::new_gnu();
-        header.set_mode(if info.executable { 0o700 } else { 0o600 });
-        header.set_size(bytes.len() as u64);
+        header.set_mode(if info.stamp.executable { 0o700 } else { 0o600 });
+        header.set_size(info.stamp.size);
         header.set_cksum();
-        tar.append_data(&mut header, name, bytes)?;
-        Ok(())
-    })?;
-    ensure!(
-        &actual == expected,
-        "scratch sources changed during recovery"
-    );
+        tar.append_data(&mut header, name, &mut contents)?;
+        ensure!(
+            contents.limit() == 1,
+            "{} changed while archiving",
+            name.display()
+        );
+    }
     tar.into_inner()?.sync_all()?;
     let check = tempfile::tempdir_in(directory)?;
     extract(pending.path(), check.path(), expected.len())?;
     let restored = inspect(check.path())?;
     for (name, info) in expected {
         ensure!(
-            restored.get(name).is_some_and(
-                |copy| copy.digest == info.digest && copy.executable == info.executable
-            ),
+            restored
+                .get(name)
+                .is_some_and(|copy| copy.digest == info.digest
+                    && copy.stamp.executable == info.stamp.executable),
             "could not verify scratch source {}",
             name.display()
         );
     }
+    verify_selection(root, expected)?;
     publish_file(pending.path(), directory, &label(root, root), "sources.tar")
 }
 
@@ -129,7 +190,7 @@ pub(crate) fn extract(file: &Path, destination: &Path, count: usize) -> Result<(
     let mut archive = tar::Archive::new(fs::File::open(file)?);
     archive.set_overwrite(false);
     archive.set_preserve_mtime(false);
-    let mut remaining = LIMIT;
+    let mut remaining = SAVE_LIMIT;
     let mut found = 0;
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -144,7 +205,7 @@ pub(crate) fn extract(file: &Path, destination: &Path, count: usize) -> Result<(
         );
         remaining = remaining
             .checked_sub(entry.size())
-            .context("scratch archive exceeds 4 MiB")?;
+            .with_context(|| format!("scratch archive exceeds {} MiB", SAVE_LIMIT >> 20))?;
         ensure!(entry.unpack_in(destination)?, "unsafe scratch archive path");
         found += 1;
     }
@@ -153,4 +214,24 @@ pub(crate) fn extract(file: &Path, destination: &Path, count: usize) -> Result<(
         "expected {count} scratch files, restored {found}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_fingerprint_rejects_a_draft_added_after_enumeration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("strings.txt"), "dump")?;
+        let selected = selection(root)?;
+        fs::write(root.join("issue.md"), "new draft")?;
+        let error = fingerprint(root, selected).unwrap_err();
+        assert!(
+            error.to_string().contains("scratch sources changed"),
+            "{error}"
+        );
+        Ok(())
+    }
 }

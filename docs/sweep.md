@@ -116,8 +116,10 @@ and tells you how to reconnect the remote. Additional repositories go under
 - In plain task and T3 scratch directories, Sweep also saves recognized
   source files, scripts, patches and notes directly at the top level, such
   as `repro.c`, `build.sh` and `issue.md`. It verifies the contents and
-  executable bits in a separate `.sources.tar` archive. More than 256 files
-  or 4 MiB total blocks removal. This rule skips hidden files, symlinks,
+  executable bits in a separate `.sources.tar` archive. Sweep streams the
+  files and allows up to 256 files and 100 MiB total per scratch directory.
+  If the total exceeds the limit, Sweep keeps the workspace and reports the
+  total and the largest file. This rule skips hidden files, symlinks,
   subdirectories and roots that are themselves Git checkouts. Keep the
   workspace or move any other artifacts you need before cleanup.
 - For scratch checkouts missing `.git/refs`, `sweep auto` first checks
@@ -158,6 +160,8 @@ and tells you how to reconnect the remote. Additional repositories go under
   tracks notices. The transient `sweep-attention-*` unit keeps actions
   available: Copy puts the list and T3 links on the clipboard; Ask T3
   Code opens a thread in `~/dev/dotfiles` on that host with those links.
+  It asks for a read-only diagnosis and a fix that Sweep can apply on future
+  runs while preserving any work it cannot verify.
   In Plasma, Minimize keeps the notice in history; Close removes it.
 - Check cheap signs of activity first: directory times, Git administrative
   paths (HEAD, reflog), T3 thread activity and OpenCode sessions. Nothing

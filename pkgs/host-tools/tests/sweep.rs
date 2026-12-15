@@ -367,18 +367,24 @@ fn scratch_recovery_keeps_oversize_work_and_requires_an_unambiguous_destination(
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let old = SystemTime::now() - Duration::from_secs(8 * 86400);
+    let dump = "output\n".repeat(700_000);
     for path in ["dev/scratch/job", "dev/scratch/large"] {
         let folder = home.join(path);
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("notes.md"), path)?;
         if path.ends_with("large") {
-            fs::File::create(folder.join("repro.c"))?.set_len(4 << 20)?;
+            fs::File::create(folder.join("repro.c"))?.set_len(100 << 20)?;
+        } else {
+            fs::write(folder.join("strings.txt"), &dump)?;
         }
         age(&folder, old)?;
     }
     let sweep = |args: &[&str], success| recovery_command(&home, args, success);
     let log = sweep(&["clean", "--only", "workspaces", "--yes"], true)?;
-    assert!(log.contains("4 MiB recovery limit"), "{log}");
+    assert!(
+        log.contains("100 MiB recovery limit; largest: repro.c"),
+        "{log}"
+    );
     assert!(home.join("dev/scratch/large/repro.c").exists());
     let job = home.join("dev/scratch/job");
     assert!(!job.exists(), "{log}");
@@ -404,6 +410,7 @@ fn scratch_recovery_keeps_oversize_work_and_requires_an_unambiguous_destination(
         "second run"
     );
     sweep(&["restore", old, "--into", "other"], true)?;
+    assert!(fs::read_to_string(home.join("other/strings.txt"))? == dump);
     assert_eq!(
         fs::read_to_string(home.join("other/notes.md"))?,
         "dev/scratch/job"

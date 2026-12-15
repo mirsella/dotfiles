@@ -132,7 +132,7 @@ fn report(
             body.push(format!("…and {} more", new.len() - 8));
         }
         body.push(format!(
-            "\n{} idle in total. Save or discard the work, or lock a worktree to keep it.",
+            "\n{} blocked in total. Ask T3 Code to investigate and suggest a lasting fix in Sweep.",
             current.len()
         ));
         let details = blocked

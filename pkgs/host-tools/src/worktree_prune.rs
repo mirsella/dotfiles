@@ -1405,7 +1405,7 @@ pub(crate) fn inspect_scratch(
     {
         let files = salvage::scratch::inspect(folder)
             .map_err(|error| blocked(format!("cannot save scratch sources: {error:#}")))?;
-        let newest = files.values().map(|file| file.modified).max();
+        let newest = files.values().map(|file| file.modified()).max();
         keep_unless!(
             newest.is_none_or(|at| at < cutoff),
             "scratch source changed recently"
