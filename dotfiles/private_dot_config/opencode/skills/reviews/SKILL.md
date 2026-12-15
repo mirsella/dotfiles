@@ -11,24 +11,14 @@ including commits and delegated work.
 ## Review and fix
 
 Use a fresh read-only reviewer each round. Honor model and effort overrides.
-By default, the reviewer comes from the same vendor as your own model:
+By default, the reviewer matches your own model's vendor:
 
-- Claude: Opus 5.5 at `xhigh`. In T3, use `anthropic-grant/claude-opus-5-5`.
-- GPT or any other model: GPT-6.3 Astra at `medium` with ChatGPT login. In T3,
-  use `openai/gpt-6.3-astra`.
+- Claude: `anthropic-grant/claude-opus-5-5` at `xhigh`. If it fails, report
+  why and rerun the round on `claude-agent/opus` at `xhigh`.
+- OpenAI: `openai/gpt-6.3-astra` at `medium`.
+- Others: your own model and effort.
 
-`opus` or `astra` picks that reviewer whatever your own model is. In T3, use
-`delegate_task` with role `review`, `target.providerInstanceId` `opencode` and
-the effort in `target.options.variant`. Outside T3, launch the `review-opus` or
-`review-astra` subagent. OpenCode has both, Claude Code has `review-opus` and
-the Codex CLI has `review-astra`. Hermes has neither, so use its own subagent,
-which runs Opus. If an override names a subagent your harness lacks, say so
-rather than switching models.
-
-When the grant runs out of credit, OpenCode moves the reviewer to the
-matching `claude-agent` model by itself. If a grant reviewer still fails,
-report the error and rerun that round on `claude-agent/opus` at the same
-effort. A wait timeout alone doesn't mean the delegate failed.
+A wait timeout alone doesn't mean the delegate failed.
 
 Give the reviewer the intent, diff and check results. Ask them to inspect
 the code and its callers for concrete regressions. Verify findings yourself,

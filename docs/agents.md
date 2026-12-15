@@ -530,28 +530,8 @@ OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.
 tracked under `dotfiles/private_dot_config/opencode/skills/`. Edit the live skill
 files and save them with `chezmoi re-add` after reviewing the shared repository.
 
-`reviews` picks a reviewer from the same vendor as the agent's own model.
-Claude agents get Opus `xhigh`, on `anthropic-grant` in T3. GPT agents get
-GPT-6.3 Astra Medium on ChatGPT. `$reviews opus` or `$reviews astra` overrides
-the choice. A grant reviewer that still fails is reported, and the round reruns
-on `claude-agent/opus`. `finish` passes review options through. Round limits
-include the first review and allow early stopping.
-
-Outside T3, the reviewer is a subagent with its model pinned:
-`review-opus` and `review-astra` in OpenCode
-(`dotfiles/private_dot_config/opencode/agents/`), `review-opus` in Claude Code
-(`dotfiles/dot_claude/agents/`) and `review-astra` in the Codex CLI
-(`dotfiles/dot_codex/agents/`). Their prompts match; edit them together.
-OpenCode and Claude Code deny them file edits. Codex can only make an agent
-fully read-only, which would also block the tests and builds a reviewer runs,
-so `review-astra` there stays read-only by its prompt alone. An override with
-no matching subagent, such as `opus` in Codex, is reported as unavailable.
-Hermes has no per-subagent model or effort, so its reviews run on its own Opus
-at `high`. Its `/review` command uses Opus through `auxiliary.review`.
-
-`council` runs Astra `high` on ChatGPT and Opus `xhigh` on `anthropic-grant`
-in parallel. Grant reviewers continue on `claude-agent` through the
-[grant fallback](#opencode-extensions) when the credit runs out.
+`reviews` and `council` name their default reviewers. `finish` passes review
+options through. Round limits include the first review and allow early stopping.
 
 Home Manager links `~/.agents/skills` to the editable OpenCode skills for Codex
 and Hermes. [Codex discovers user skills through that directory](https://developers.openai.com/codex/skills).

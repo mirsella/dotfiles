@@ -9,8 +9,7 @@ checks. Skip fixes to code the user wants to replace.
 By default, ask both OpenCode reviewers in parallel:
 
 - GPT-6.3 Astra: `openai/gpt-6.3-astra` at `high` with ChatGPT login, never an API key.
-- Claude Opus: `anthropic-grant/claude-opus-5-5` at `xhigh`. OpenCode moves it to
-  `claude-agent/opus` by itself when the grant runs out of credit.
+- Claude Opus: `claude-agent/opus` at `xhigh` on the Claude subscription.
 
 Honor the user's roster. Report unavailable members rather than switching
 models or billing routes. Start a fresh subagent per member each round.
