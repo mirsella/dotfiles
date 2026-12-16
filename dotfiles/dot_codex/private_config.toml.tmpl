@@ -6,7 +6,7 @@ model_provider = "cliproxy"
 
 [model_providers.cliproxy]
 name = "CLIProxy"
-base_url = "http://127.0.0.1:17321/sleev/chatgpt/http://127.0.0.1:8317/v1"
+base_url = "http://127.0.0.1:17321/sleev/chatgpt/http://127.0.0.1:{{ if stat (joinPath .chezmoi.homeDir ".nix-profile/bin/gateway") }}18317{{ else }}8317{{ end }}/v1"
 wire_api = "responses"
 supports_websockets = false
 

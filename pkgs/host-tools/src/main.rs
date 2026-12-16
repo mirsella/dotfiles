@@ -58,12 +58,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Select the inference and Pace backend on this workstation.
+    Gateway {
+        #[arg(value_enum, default_value = "status")]
+        action: cliproxy::gateway::Action,
+    },
     /// Prepare local CLIProxy credentials and the T3 usage source.
     CliproxyInit {
         /// Isolated gateway with separate client keys and no desktop settings.
         #[arg(long)]
         server: bool,
     },
+    /// Serve Predator's quota report and Claude routing controls behind Caddy.
+    PaceApi,
     /// Print the linked Claude account's five-hour reset as Unix seconds.
     CliproxyClaudeReset,
     /// Set Claude's policy for new sessions, or reconcile the saved choice.
@@ -372,7 +379,9 @@ fn run() -> Result<()> {
         ),
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
         Commands::DeployPlan { flake } => deploy_plan::run(&flake),
+        Commands::Gateway { action } => cliproxy::gateway::run(action),
         Commands::CliproxyInit { server } => cliproxy::init(server),
+        Commands::PaceApi => cliproxy::pace::api::serve(),
         Commands::CliproxyClaudeReset => cliproxy::pace::claude_reset(),
         Commands::CliproxyRouteClaude {
             mode,

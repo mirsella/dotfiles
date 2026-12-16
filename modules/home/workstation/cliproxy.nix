@@ -18,7 +18,32 @@ let
   };
 in
 {
-  home.packages = [ pkgs.cliproxy ];
+  home.packages = [
+    pkgs.cliproxy
+    (pkgs.writeShellScriptBin "gateway" ''
+      exec ${lib.getExe pkgs.host-tools} gateway "$@"
+    '')
+    (pkgs.writeShellScriptBin "codex-direct" ''
+      unset OPENAI_BASE_URL OPENAI_API_KEY CODEX_API_KEY HTTPS_PROXY https_proxy
+      exec "$HOME/.local/bin/codex" -c 'model_provider="openai"' \
+        -c 'openai_base_url="https://chatgpt.com/backend-api/codex"' "$@"
+    '')
+    (pkgs.writeShellScriptBin "claude-direct" ''
+      unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN HTTPS_PROXY https_proxy
+      exec "$HOME/.local/bin/claude" --setting-sources "" "$@"
+    '')
+  ];
+
+  systemd.user.services.gateway-selector = {
+    Unit.Description = "Select local or Predator inference behind Sleev";
+    Service = {
+      ExecStart = "${lib.getExe pkgs.host-tools} gateway serve";
+      Restart = "always";
+      RestartSec = 1;
+      UMask = "0077";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
 
   systemd.user.services.cliproxy-claude = syncService "claude" "Claude Code" 45;
   systemd.user.timers.cliproxy-claude = syncTimer { OnCalendar = "*:0/2"; AccuracySec = "10s"; };
@@ -59,7 +84,7 @@ in
   # The clients select CLIProxy per route. Other Sleev providers stay independent.
   xdg.configFile."systemd/user/sleeve-gateway.service.d/20-cliproxy.conf".text = ''
     [Unit]
-    Wants=cliproxy.service
-    After=cliproxy.service
+    Wants=cliproxy.service gateway-selector.service
+    After=cliproxy.service gateway-selector.service
   '';
 }

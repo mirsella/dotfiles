@@ -34,9 +34,8 @@ in
     wantedBy = [ "multi-user.target" ];
     after = [ "network.target" ];
     startLimitIntervalSec = 0;
-    # Even environment-only NixOS changes can restart a service. Pick up
-    # gateway upgrades with an explicit restart after draining streams.
-    restartIfChanged = false;
+    # Keep serving during the activation itself, then restart on unit changes.
+    stopIfChanged = false;
     serviceConfig = sandbox // {
       ExecStartPre = "${tools} cliproxy-init --server";
       ExecStart = "${lib.getExe pkgs.cliproxy} --config ${state}/config.yaml";
@@ -93,4 +92,44 @@ in
       AccuracySec = "5s";
     };
   };
+
+  # Caddy can connect to this socket, but cannot read the gateway state.
+  systemd.services.cliproxy-pace-api = {
+    description = "Authenticated Pace report and routing API";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "cliproxy.service" ];
+    after = [ "cliproxy.service" ];
+    serviceConfig = sandbox // {
+      RuntimeDirectory = "cliproxy-pace";
+      RuntimeDirectoryMode = "0711";
+      ExecStart = "${lib.getExe pkgs.host-tools} pace-api";
+      Restart = "on-failure";
+      RestartSec = 5;
+    };
+  };
+  services.caddy.virtualHosts."mirsella.mooo.com".extraConfig = lib.mkBefore ''
+    handle_path /inference/* {
+      @generation {
+        method POST
+        path /v1/messages /v1/messages/count_tokens /v1/responses /v1/responses/compact
+      }
+      @models {
+        method GET
+        path /v1/models
+      }
+      route {
+        reverse_proxy @generation 127.0.0.1:8317 {
+          # Retry dial failures only, never a POST already sent upstream.
+          lb_try_duration 12s
+          lb_try_interval 250ms
+        }
+        reverse_proxy @models 127.0.0.1:8317
+        respond 404
+      }
+    }
+    handle /pace/v1/* {
+      header Cache-Control "no-store"
+      reverse_proxy unix//run/cliproxy-pace/pace.sock
+    }
+  '';
 }

@@ -52,10 +52,13 @@ idle slot or free space before the build, the run skips the day; after the
 build, it fails. The idle check runs before the build, after the build, and
 again after any pre-switch Hermes backup. A failed run, but not a skipped one,
 emails its recent log through `failure-alert@`.
-A successful switch restarts affected services without rebooting. CLIProxy
-stays running across switches. After a gateway update, drain active requests
-before `sudo systemctl restart cliproxy` on Predator. A new
-kernel or initrd takes effect on the next manual boot.
+A successful switch restarts affected services without rebooting. NixOS
+keeps CLIProxy running until the restart step when its unit or executable
+changes. `nix run .#update-packages` on a workstation tracks stable releases;
+the nightly input refresh does not advance this source pin. Check for active
+streams before manual switches too. Caddy can wait for a new listener, but
+cannot resume a partially delivered response. A new kernel or initrd takes
+effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful
 switch. Until the dedicated ping URL is installed from the `nixos-upgrade`
 key in `secrets/predator-upgrade-healthchecks.yaml` (SOPS-encrypted), the job

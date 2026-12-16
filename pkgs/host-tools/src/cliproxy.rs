@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub mod gateway;
 pub mod pace;
 mod preference;
 
@@ -36,14 +37,29 @@ fn key(keys: &str, prefix: &str) -> Result<String> {
         .lines()
         .find_map(|line| line.strip_prefix(prefix))
         .with_context(|| format!("missing {prefix} in CLIProxy keys.env"))?;
-    ensure!(
-        value.len() >= 32
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-        "invalid {prefix} in CLIProxy keys.env"
-    );
+    ensure!(valid_key(value), "invalid {prefix} in CLIProxy keys.env");
     Ok(value.to_owned())
+}
+
+fn valid_key(value: &str) -> bool {
+    value.len() >= 32
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn private_key(path: &Path) -> Result<String> {
+    let file = path
+        .metadata()
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        file.is_file() && file.permissions().mode() & 0o077 == 0,
+        "{} must be a private file",
+        path.display()
+    );
+    let key = util::read(path)?.trim().to_owned();
+    ensure!(valid_key(&key), "invalid key in {}", path.display());
+    Ok(key)
 }
 
 fn prepare(dir: &Path, server: bool) -> Result<String> {

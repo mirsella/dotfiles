@@ -69,6 +69,65 @@ impl Feedback {
 const BIN: i64 = 600;
 type Counts = BTreeMap<i64, u32>;
 
+// Compare the two meters over the same stretch of a five-hour window.
+// The first reading can be mid-window; neither reset nor a cap is a delta.
+#[derive(Serialize, Deserialize)]
+struct PairedWindow {
+    week: Window,
+    session: Window,
+    weekly_spent: f64,
+    session_spent: f64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct SessionCost(Vec<PairedWindow>);
+
+impl SessionCost {
+    pub(super) fn observe(
+        &mut self,
+        now: i64,
+        week: Window,
+        session: Option<Window>,
+    ) -> Option<f64> {
+        self.0.retain(|p| p.session.reset > now - super::HISTORY);
+        if let Some(s) = session.filter(|s| {
+            (1..=5 * HOUR + 60).contains(&(s.reset - now))
+                && (0.0..100.0).contains(&s.used)
+                && week.used < 100.
+        }) {
+            if let Some(p) = self.0.last_mut().filter(|p| {
+                (p.session.reset - s.reset).abs() <= 60 && (p.week.reset - week.reset).abs() <= 60
+            }) {
+                let weekly = week.used - p.week.used;
+                let spent = s.used - p.session.used;
+                if weekly >= p.weekly_spent && spent >= p.session_spent {
+                    p.weekly_spent = weekly;
+                    p.session_spent = spent;
+                }
+            } else {
+                self.0.push(PairedWindow {
+                    week,
+                    session: s,
+                    weekly_spent: 0.,
+                    session_spent: 0.,
+                });
+            }
+        }
+        // Avoid projecting multiple future caps from a single short burst.
+        let mut weekly = 0.;
+        let mut spent = 0.;
+        let mut windows = 0;
+        for p in &self.0 {
+            if p.weekly_spent >= 0.5 && p.session_spent >= 5. {
+                weekly += p.weekly_spent;
+                spent += p.session_spent;
+                windows += 1;
+            }
+        }
+        (windows >= 2 && spent >= 50.).then(|| spent / weekly)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Traffic {
     last: Option<(i64, u64)>,
@@ -86,6 +145,15 @@ pub(super) struct Split {
 }
 
 impl Traffic {
+    pub(super) fn recent(&self, now: i64) -> u64 {
+        let end = now / BIN * BIN;
+        [&self.local, &self.peer]
+            .into_iter()
+            .flat_map(|counts| counts.range(end - 2 * BIN..end))
+            .map(|(_, &count)| u64::from(count))
+            .sum()
+    }
+
     pub(super) fn receive(&mut self, now: i64, counts: &[(i64, u32)]) -> bool {
         let mut changed = false;
         for &(at, count) in counts {
@@ -141,8 +209,13 @@ impl Traffic {
 
     // The meter is account-wide. Estimate background spending during quiet
     // intervals and subtract that rate from active ones. Only compare bins
-    // covered by BOTH gateways and metered in this cycle.
-    pub(super) fn split(&self, samples: &[(i64, Window)], current: Window) -> Option<Split> {
+    // covered by both peers or by the shared gateway, in this cycle.
+    pub(super) fn split(
+        &self,
+        samples: &[(i64, Window)],
+        current: Window,
+        is_server: bool,
+    ) -> Option<Split> {
         let reading = |t: i64| {
             let i = samples.partition_point(|s| s.0 < t);
             samples[i.saturating_sub(1)..]
@@ -157,8 +230,13 @@ impl Traffic {
         let mut from = None;
         let mut until = 0;
         for (&t, &n) in &self.local {
-            let Some(&peer) = self.peer.get(&t) else {
-                continue;
+            let active = if is_server {
+                n > 0
+            } else {
+                let Some(&peer) = self.peer.get(&t) else {
+                    continue;
+                };
+                n > 0 || peer > 0
             };
             let (Some(a), Some(b)) = (reading(t), reading(t + BIN)) else {
                 continue;
@@ -166,7 +244,7 @@ impl Traffic {
             if b < a || b >= 100. {
                 continue;
             }
-            let active = usize::from(n > 0 || peer > 0);
+            let active = usize::from(active);
             spend[active] += b - a;
             bins[active] += 1;
             from.get_or_insert(t);
@@ -193,6 +271,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn learns_session_cost_only_from_paired_uncapped_deltas() {
+        let mut cost = SessionCost::default();
+        let mut read = |hour, weekly, used, reset| {
+            cost.observe(
+                hour * HOUR,
+                Window {
+                    used: weekly,
+                    reset: 7 * DAY,
+                },
+                Some(Window {
+                    used,
+                    reset: reset * HOUR,
+                }),
+            )
+        };
+        assert_eq!(read(1, 10., 20., 5), None);
+        assert_eq!(read(2, 13., 80., 5), None);
+        assert_eq!(read(3, 16., 100., 5), None);
+        assert_eq!(read(6, 21., 10., 10), None);
+        assert_eq!(read(7, 22., 30., 10), Some(20.));
+        assert_eq!(read(8, 21., 35., 10), Some(20.));
+        assert_eq!(
+            cost.observe(
+                32 * DAY,
+                Window {
+                    used: 0.,
+                    reset: 35 * DAY
+                },
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn background_requires_both_hosts_and_subtracts_concurrent_use() {
         let mut traffic = Traffic::default();
         let meter = |i: i64| Window {
@@ -201,13 +314,22 @@ mod tests {
         };
         let samples: Vec<_> = (0..=48).map(|i| (i * BIN, meter(i))).collect();
         traffic.local = (0..48).map(|i| (i * BIN, 0)).collect();
-        assert!(traffic.split(&samples, meter(48)).is_none());
+        assert!(traffic.split(&samples, meter(48), false).is_none());
         let peer: Vec<_> = (0..48).map(|i| (i * BIN, (i % 2) as u32)).collect();
         assert!(traffic.receive(48 * BIN, &peer));
         assert!(!traffic.receive(48 * BIN, &peer));
-        let split = traffic.split(&samples, meter(48)).unwrap();
+        assert_eq!(traffic.recent(48 * BIN), 1);
+        let split = traffic.split(&samples, meter(48), false).unwrap();
         assert!((split.mine - 7.2).abs() < 0.001);
         assert!((split.other - 4.8).abs() < 0.001);
+        let server = Traffic {
+            local: traffic.peer.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            server.split(&samples, meter(48), true).unwrap().mine,
+            split.mine
+        );
         assert!(
             traffic
                 .split(
@@ -215,7 +337,8 @@ mod tests {
                     Window {
                         used: 0.,
                         reset: 14 * DAY
-                    }
+                    },
+                    false
                 )
                 .is_none()
         );

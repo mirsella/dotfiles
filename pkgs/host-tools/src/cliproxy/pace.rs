@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+pub mod api;
 mod learning;
-use learning::{Feedback, Traffic};
+use learning::{Feedback, SessionCost, Traffic};
 
 const DAY: i64 = 86400;
 const HOUR: i64 = 3600;
@@ -41,6 +42,8 @@ struct History {
     feedback: Feedback,
     #[serde(default)]
     traffic: Traffic,
+    #[serde(default)]
+    session_cost: SessionCost,
     samples: Vec<(i64, Window)>,
 }
 
@@ -272,6 +275,43 @@ impl Limits {
     }
 }
 
+// A cutover needs both Claude roles (including the linked Max used
+// by the stop rule) and Codex. A depleted but current meter is still valid.
+pub(super) fn check_remote_accounts(report: &Value, now: i64) -> Result<()> {
+    let rows = report["accounts"]
+        .as_array()
+        .context("missing Pace accounts")?;
+    ensure!(
+        rows.iter().filter(|r| r["provider"] == "Claude").count() == 2,
+        "Claude priority policy expects two active subscriptions"
+    );
+    for (provider, plan, native) in [
+        ("Claude", Some("Max"), true),
+        ("Claude", Some("Ultra"), false),
+        ("OpenAI", None, false),
+    ] {
+        let label = plan.unwrap_or(provider);
+        let row = rows
+            .iter()
+            .find(|r| {
+                r["provider"] == provider
+                    && plan.is_none_or(|p| r["plan"] == p && r["native"] == native)
+                    && r["unavailable"] != true
+            })
+            .with_context(|| format!("missing {label} quota on Predator"))?;
+        if plan == Some("Ultra") {
+            ensure!(
+                row["priority"] == 0,
+                "expected default Ultra priority on Predator"
+            );
+        }
+        Limits::deserialize(&row["limits"])?
+            .current_week(now)
+            .with_context(|| format!("invalid {label} quota on Predator"))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Routing {
@@ -418,6 +458,7 @@ fn codex_limits(body: &Value) -> Result<Limits> {
 struct Gateway {
     agent: ureq::Agent,
     bearer: String,
+    is_server: bool,
 }
 
 impl Gateway {
@@ -510,7 +551,10 @@ impl Gateway {
         let week = limits.current_week(now)?;
         let rate = history.observe(now, week);
         history.traffic.record(now, file);
-        let split = history.traffic.split(&history.samples, week);
+        let session_cost = history.session_cost.observe(now, week, limits.session);
+        let split = history
+            .traffic
+            .split(&history.samples, week, self.is_server);
         let mut trace = BTreeMap::new();
         for &(at, w) in &history.samples {
             if (w.reset - week.reset).abs() <= 60 {
@@ -519,6 +563,7 @@ impl Gateway {
         }
         Ok(
             json!({"plan":plan,"price":price,"limits":limits,"split":split,
+            "recentRequests":history.traffic.recent(now), "sessionCost":session_cost,
             "checks":history.feedback.checks, "error6h":history.feedback.error,
             "weekend":rate.as_ref().and_then(|p|p.weekend),
             "observedActive":history.samples.iter().any(|(t,w)| *t>=now-DAY && w.used<100.),
@@ -540,6 +585,9 @@ fn credentials(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>)> {
     let gateway = Gateway {
         agent: super::local_agent(),
         bearer: format!("Bearer {}", key(&keys, "CLIPROXY_MANAGEMENT_KEY=")?),
+        is_server: keys
+            .lines()
+            .any(|line| line.starts_with("CLIPROXY_LAPTOP_KEY=")),
     };
     #[derive(Deserialize)]
     struct Auth {
@@ -579,7 +627,18 @@ fn exhausted_reset(window: Option<Window>, now: i64) -> Option<i64> {
 // Only the linked Max subscription has a five-hour stop rule. A running
 // but unexhausted window is not evidence that it caused the failure.
 pub fn claude_reset() -> Result<()> {
-    let (gateway, files) = credentials(&home()?.join(".cliproxy-rs"))?;
+    let dir = home()?.join(".cliproxy-rs");
+    let reset = match api::Client::configured(&dir)? {
+        Some(client) => client.claude_reset()?,
+        None => linked_reset(&dir)?,
+    }
+    .context("no exhausted five-hour window on the linked Claude account")?;
+    println!("{reset}");
+    Ok(())
+}
+
+fn linked_reset(dir: &std::path::Path) -> Result<Option<i64>> {
+    let (gateway, files) = credentials(dir)?;
     let file = files
         .iter()
         .find(|f| {
@@ -587,17 +646,11 @@ pub fn claude_reset() -> Result<()> {
         })
         .context("no linked Claude account")?;
     let now = Utc::now().timestamp();
-    let reset = if let Some(at) = exhausted_reset(quota_signal(file, "5h", now), now) {
-        at
-    } else {
-        eprintln!(
-            "CLIProxy has no confirmed five-hour rejection; checking the linked Claude quota"
-        );
-        exhausted_reset(gateway.claude_usage(file)?.session, now)
-            .context("no exhausted five-hour window on the linked Claude account")?
-    };
-    println!("{reset}");
-    Ok(())
+    if let Some(at) = exhausted_reset(quota_signal(file, "5h", now), now) {
+        return Ok(Some(at));
+    }
+    eprintln!("CLIProxy has no confirmed five-hour rejection; checking the linked Claude quota");
+    Ok(exhausted_reset(gateway.claude_usage(file)?.session, now))
 }
 
 // CLIProxy derives auth_index from the credential path. Relinking that
@@ -689,6 +742,18 @@ pub fn route_claude(
     receive: bool,
 ) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
+    if let Some(client) = api::Client::configured(&dir)? {
+        ensure!(
+            !receive && !export && sync.is_none(),
+            "peer sync is disabled for centralized Pace"
+        );
+        // Predator's timer reconciles priority. A local timer must never
+        // forward an old desktop choice or initiate a peer exchange.
+        if let Some(mode) = requested {
+            println!("{}", client.set_mode(mode)?);
+        }
+        return Ok(());
+    }
     if export {
         println!("{}", json!(Preference::read(&dir)?.shared()));
         return Ok(());
@@ -870,12 +935,17 @@ fn cached_row<'a>(snapshot: &'a Value, file: &Value, now: i64) -> Option<&'a Val
 
 fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
     let row = cached_row(snapshot, file, now)?;
-    let limits: Limits = serde_json::from_value(row["limits"].clone()).ok()?;
+    let limits = Limits::deserialize(&row["limits"]).ok()?;
     limits.current_week(now).ok()?;
     Some(limits)
 }
 
-fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: i64) -> Result<()> {
+fn live_report(
+    dir: &std::path::Path,
+    mut report: Value,
+    files: &[Value],
+    now: i64,
+) -> Result<Value> {
     // A routing change must be visible even when the quota snapshot is cached.
     let pref = Preference::read(dir)?;
     report["routing"] = json!(pref.choice.mode);
@@ -893,7 +963,7 @@ fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: 
         row["cooling"] = json!(file["unavailable"] == true);
         row["native"] = json!(file["name"] == "claude-native.json");
         if row["unavailable"] != true {
-            let mut limits: Limits = serde_json::from_value(row["limits"].clone())?;
+            let mut limits = Limits::deserialize(&row["limits"])?;
             limits.merge_session(file, now);
             row["limits"]["session"] = json!(limits.session);
             if let Some(w) = quota_signal(file, "7d", now).filter(|w| w.used >= 100.) {
@@ -901,40 +971,64 @@ fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: 
             }
         }
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 pub fn report(cached: bool) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
+    let report = match api::Client::configured(&dir)? {
+        Some(client) => client.report()?,
+        None => local_report(&dir, cached)?,
+    };
+    println!("{report}");
+    Ok(())
+}
+
+fn subscriptions(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>)> {
+    let (gateway, mut files) = credentials(dir)?;
+    files.retain(|f| {
+        f["disabled"] != true && (f["provider"] == "claude" || f["provider"] == "codex")
+    });
+    Ok((gateway, files))
+}
+
+// Never reuse readings from before a credential was relinked. The collector
+// refreshes sooner than the API's deadline so clients can read during a poll.
+fn cached_report(
+    mut snapshot: Value,
+    keys: &[Option<String>],
+    now: i64,
+    ttl: i64,
+) -> Option<Value> {
+    let report = snapshot["report"].take();
+    let age = now - report["checked"].as_i64()?;
+    (keys.iter().all(Option::is_some)
+        && snapshot["keys"] == json!(keys)
+        && report["accounts"].as_array()?.len() == keys.len()
+        && (0..ttl).contains(&age))
+    .then_some(report)
+}
+
+fn local_report(dir: &std::path::Path, cached: bool) -> Result<Value> {
     // Both applets start together. Serialize the history update and reuse
     // the first reading, except on an explicit refresh or a window reset.
     let lock = std::fs::File::create(dir.join("pace.lock"))?;
     lock.lock()?;
     let now = Utc::now().timestamp();
     let cache = dir.join("pace-report.json");
-    let (gateway, mut files) = credentials(&dir)?;
-    files.retain(|f| {
-        f["disabled"] != true && (f["provider"] == "claude" || f["provider"] == "codex")
-    });
+    let (gateway, files) = subscriptions(dir)?;
     let keys: Vec<_> = files.iter().map(history_key).collect();
-    if cached {
-        let snapshot: Value = util::load_json(&cache)?;
-        let report = &snapshot["report"];
-        if snapshot["keys"] == json!(keys)
-            && report["checked"]
-                .as_i64()
-                .is_some_and(|at| (0..240).contains(&(now - at)))
-            && report["accounts"].as_array().is_some_and(|rows| {
-                rows.iter().all(|row| {
-                    row["limits"]["weekly"]["reset"]
-                        .as_i64()
-                        .is_some_and(|at| at > now)
-                })
+    if cached
+        && let Some(report) = cached_report(util::load_json(&cache)?, &keys, now, 240)
+        && report["accounts"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["limits"]["weekly"]["reset"]
+                    .as_i64()
+                    .is_some_and(|at| at > now)
             })
-        {
-            return print_report(&dir, report.clone(), &files, now);
-        }
+        })
+    {
+        return live_report(dir, report, &files, now);
     }
     let path = dir.join("pace-history.json");
     let mut history: BTreeMap<String, History> = util::load_json(&path)?;
@@ -965,12 +1059,38 @@ pub fn report(cached: bool) -> Result<()> {
     util::store_json(&path, &history)?;
     let report = json!({"checked":now,"accounts":rows});
     util::store_json(&cache, &json!({"keys":keys,"report":report}))?;
-    print_report(&dir, report, &files, now)
+    live_report(dir, report, &files, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutover_requires_current_meters_for_both_roles_and_codex() {
+        let limits = json!({"weekly":{"used":100.0,"reset":200},"scoped":{}});
+        let mut report = json!({"accounts":[
+            {"provider":"Claude","plan":"Max","native":true,"limits":limits},
+            {"provider":"Claude","plan":"Ultra","native":false,"priority":0,"limits":limits},
+            {"provider":"OpenAI","limits":limits}
+        ]});
+        assert!(check_remote_accounts(&report, 100).is_ok());
+        assert!(check_remote_accounts(&report, 200).is_err());
+        report["accounts"][1]["priority"] = json!(1);
+        assert!(check_remote_accounts(&report, 100).is_err());
+        report["accounts"][1]["priority"] = json!(0);
+        let mut extra = report.clone();
+        extra["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(report["accounts"][1].clone());
+        assert!(check_remote_accounts(&extra, 100).is_err());
+        report["accounts"][0]["native"] = json!(false);
+        assert!(check_remote_accounts(&report, 100).is_err());
+        report["accounts"][0]["native"] = json!(true);
+        report["accounts"][1]["unavailable"] = json!(true);
+        assert!(check_remote_accounts(&report, 100).is_err());
+    }
 
     #[test]
     fn peer_packet_round_trips_activity_and_accepts_older_meters() -> Result<()> {

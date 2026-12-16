@@ -504,21 +504,65 @@ Max credential exists. It does not exchange preferences with the desktops.
 
 During the pilot, leave the production logins and refresh timers on their
 current hosts. Test with short-lived access credentials only. Never copy a
-refresh grant while another process can rotate it. Use a short-lived SSH
-forward on an unused port, for example
-`ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18317:127.0.0.1:8317 predator`.
-Check `curl -fsS http://127.0.0.1:18317/healthz` and close the forward when
-done. A permanent SSH session blocks the nightly idle check. Health only
-checks the listener, not the availability of any subscription.
+refresh grant while another process can rotate it. The listener health check
+doesn't test subscription availability. Systemd waits five seconds before
+restarting a crashed gateway. An interrupted stream cannot resume from its
+last token. Check the client transcript and any tool results before retrying.
 
-For a recovery shell on either workstation, these commands use the native
-logins for one new session without changing running clients or their settings:
+For centralized Pace, Caddy forwards `/pace/v1/` on `mirsella.mooo.com`
+to `cliproxy-pace-api` over a Unix socket. `GET /pace/v1/report` returns
+the current account-matched snapshot. After a 429, `GET /pace/v1/claude-reset`
+checks Max's live quota if the gateway lacks a five-hour rejection header.
+`PUT /pace/v1/routing` takes one
+field, e.g. `{"mode":"auto"}`, and applies it to the local gateway on
+Predator. Neither inference nor CLIProxy management is exposed by this route.
+Use short HTTPS requests: a persistent SSH tunnel or an open connection on
+443 can keep the [nightly upgrade](rebuild.md#rebuild) waiting.
+
+#### Choosing a gateway
+
+Activate Home Manager before applying the three client templates with
+Chezmoi. With `gateway` installed, those templates point Sleev at the
+workstation's selector (`127.0.0.1:18317`). Open new clients to pick up the
+templates. Existing clients configured for port 8317 still go directly to
+local CLIProxy. The selector defaults to local and reads `gateway.json`
+under `~/.cliproxy-rs` for each request.
+
+On the workstation being cut over, provision two private files (mode 0600)
+under `~/.cliproxy-rs`. Use the matching device's `pace-main.key` or
+`pace-laptop.key` as `pace-api-key`. Use `CLIPROXY_CLIENT_KEY` for main
+or `CLIPROXY_LAPTOP_KEY` for laptop from the server's `keys.env` as
+`predator-key`. Copy only the individual value, never the management key.
+Both backends need their own working provider logins.
 
 ```sh
-env -u OPENAI_BASE_URL -u OPENAI_API_KEY -u CODEX_API_KEY \
-  ~/.local/bin/codex -c 'model_provider="openai"'
-env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-  ~/.local/bin/claude --setting-sources ''
+gateway status     # current selection and local selector availability
+gateway predator   # check models and current Max, Ultra and OpenAI meters
+gateway local      # check local models and switch back without reaching Predator
+```
+
+Each switch affects future requests and Pace reads. It neither restarts a
+client nor moves an open stream. A failed check leaves the choice intact.
+Predator mode disables workstation peer sync, even on API errors. Local
+mode restores it. Neither mode transfers OAuth ownership. The local T3
+management panel continues to show the local gateway.
+
+The selector replaces client authentication with the selected gateway key.
+Caddy forwards only model discovery, Messages, token counts, Responses and
+compact Responses under `/inference/`. On a refused connection it can wait
+up to 12 seconds for the gateway to listen before sending a generation.
+There is no automatic switch or replay after a stream starts.
+
+#### Direct recovery
+
+`codex-direct` and `claude-direct` bypass Sleev and both gateways. They use
+the native logins for one new session without changing running clients or their settings.
+They require a working native login and available quota. Neither command
+redirects a running T3 or OpenCode session. Before installing the wrappers:
+
+```sh
+env -u HTTPS_PROXY -u https_proxy -u OPENAI_BASE_URL -u OPENAI_API_KEY -u CODEX_API_KEY ~/.local/bin/codex -c 'model_provider="openai"' -c 'openai_base_url="https://chatgpt.com/backend-api/codex"'
+env -u HTTPS_PROXY -u https_proxy -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN ~/.local/bin/claude --setting-sources ''
 ```
 
 #### Workstations
@@ -578,7 +622,7 @@ same ready account. For new conversations, choose a Claude policy in the
 [Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
 with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
 effect immediately and persists in `~/.cliproxy-rs/claude-routing.json`.
-The laptop starts a two-way SSH sync every minute. Changing the mode or
+In local peer mode the laptop starts a two-way SSH sync every minute. Changing the mode or
 turning sync back on triggers an immediate exchange from either host.
 The receiving gateway applies the choice on its next minute tick.
 The newest edit wins, including after a disconnection. The two hosts also
