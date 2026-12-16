@@ -11,6 +11,6 @@ QtObject {
     readonly property color peach: dark ? "#ffb78d" : "#a3430b"
     readonly property color mint: dark ? "#81e8c7" : "#006f58"
     readonly property color negative: dark ? "#ff9898" : "#b21f3a"
-    function provider(name) { return name === "Claude" ? peach : blue }
+    function accent(name) { return name === "OpenAI" ? blue : peach }
     function delta(value) { return Math.abs(value) < 1 ? soft : value > 0 ? mint : negative }
 }

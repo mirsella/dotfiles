@@ -1,15 +1,31 @@
-use super::{URL, cache, home, key, preference::Preference, util};
+use super::{
+    URL, home, key,
+    preference::{self, Packet, Preference, Sync},
+    util,
+};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod learning;
+use learning::{Feedback, Traffic};
+
 const DAY: i64 = 86400;
+const HOUR: i64 = 3600;
+const HISTORY: i64 = 28 * DAY;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Samples {
+    samples: BTreeMap<String, Vec<(i64, Window)>>,
+    #[serde(default)]
+    requests: BTreeMap<String, Vec<(i64, u32)>>,
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
-struct Window {
+pub(super) struct Window {
     used: f64,
     reset: i64,
 }
@@ -17,37 +33,191 @@ struct Window {
 #[derive(Default, Serialize, Deserialize)]
 struct History {
     profile: Option<(i64, String)>,
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<Activity>,
+    #[serde(default)]
+    feedback: Feedback,
+    #[serde(default)]
+    traffic: Traffic,
     samples: Vec<(i64, Window)>,
 }
 
+// T3 knows when runs started but not their weekly cost or which Claude
+// subscription served them. Use it only to shape the hourly prior.
+#[derive(Serialize, Deserialize)]
+struct Activity {
+    imported: i64,
+    starts: [u32; 24],
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pattern {
+    daily: f64,
+    #[serde(rename = "sampleSeconds")]
+    seconds: i64,
+    hourly: [f64; 24],
+    #[serde(default)]
+    weekend: Option<[f64; 24]>,
+}
+
+fn slot(at: i64) -> (usize, usize) {
+    let local = DateTime::from_timestamp(at, 0)
+        .unwrap()
+        .with_timezone(&Local);
+    (
+        usize::from(local.weekday().number_from_monday() >= 6),
+        local.hour() as usize,
+    )
+}
+
+impl Pattern {
+    fn demand(&self, mut start: i64, end: i64) -> f64 {
+        let mut total = 0.;
+        while start < end {
+            let until = end.min(start - start.rem_euclid(HOUR) + HOUR);
+            let (kind, h) = slot(start);
+            let rates = if kind == 1 {
+                self.weekend.as_ref().unwrap_or(&self.hourly)
+            } else {
+                &self.hourly
+            };
+            total += rates[h] * (until - start) as f64 / HOUR as f64;
+            start = until;
+        }
+        total
+    }
+}
+
 impl History {
-    // A window can reset while the machine sleeps. Never interpret the drop
-    // as negative consumption, or estimate across a long unobserved reset.
-    fn observe(&mut self, now: i64, current: Window) -> Option<(f64, i64)> {
-        self.samples
-            .retain(|(at, _)| *at >= now - DAY - 900 && *at < now);
+    fn prior(&self, now: i64) -> [f64; 24] {
+        let uniform = 1. / 24.;
+        let Some(activity) = &self.activity else {
+            return [uniform; 24];
+        };
+        let total: f64 = activity.starts.iter().map(|&n| f64::from(n)).sum();
+        if total == 0. {
+            return [uniform; 24];
+        }
+        // Leave room for other users on Claude. Fade the seed as actual
+        // account history takes over, including on machines that sleep.
+        let weight = if self.profile.is_some() { 0.5 } else { 0.8 }
+            * (1. - (now - activity.imported) as f64 / HISTORY as f64);
+        activity
+            .starts
+            .map(|n| uniform + weight * (f64::from(n) / total - uniform))
+    }
+
+    fn observe(&mut self, now: i64, current: Window) -> Option<Pattern> {
+        let mut rate = self.estimate(now, current)?;
+        self.feedback.adjust(now, current, &mut rate);
+        Some(rate)
+    }
+
+    fn estimate(&mut self, now: i64, current: Window) -> Option<Pattern> {
+        self.activity = self
+            .activity
+            .take()
+            .filter(|a| (now - HISTORY..=now).contains(&a.imported));
+        let prior = self.prior(now);
+        // Keep fine-grained recent readings and one per hour further back.
+        let mut bucket = None;
+        self.samples.retain(|(at, _)| {
+            if !(now - HISTORY..now).contains(at) {
+                return false;
+            }
+            *at >= now - 7 * DAY || bucket.replace(at / HOUR) != Some(at / HOUR)
+        });
         if self.samples.last().is_none_or(|(at, _)| now - at >= 120) {
             self.samples.push((now, current));
         }
-        // Grow the rate window from one hour to a day. A relink, correction,
-        // or unobserved reset starts a new baseline, not a full day of downtime.
-        let mut start = self.samples.first()?.0;
-        let mut used = 0.0;
-        let mut previous = (now, current);
-        for &(a, prev) in self.samples.iter().rev() {
-            let (b, next) = previous;
-            if (next.reset - prev.reset).abs() <= 60 && next.used >= prev.used {
-                used += next.used - prev.used;
-            } else if a < prev.reset && b >= prev.reset && b - a <= 900 {
-                used += next.used;
-            } else {
-                start = b;
-                break;
-            }
-            previous = (a, prev);
+        let elapsed = now - self.samples.first()?.0;
+        let days = elapsed / DAY;
+        // A partial workday misses quieter hours. The weekly meter covers
+        // the time before installation too, including other people's use.
+        let cycle = now + 7 * DAY - current.reset;
+        let baseline = || {
+            (cycle >= HOUR && elapsed >= HOUR).then(|| {
+                let daily = current.used * DAY as f64 / cycle as f64;
+                Pattern {
+                    daily,
+                    seconds: cycle,
+                    hourly: prior.map(|share| share * daily),
+                    weekend: None,
+                }
+            })
+        };
+        if days == 0 {
+            return baseline();
         }
-        let elapsed = now - start;
-        (elapsed >= 3600).then(|| (used * DAY as f64 / elapsed as f64, elapsed))
+        let start = now - days * DAY;
+        let mut usage = [0.; 24];
+        let mut exposure = [0.; 24];
+        let mut by_kind = [[0.; 24]; 2];
+        let mut hours = [[0.; 24]; 2];
+        let mut seconds = 0;
+        let mut prev = self.samples[0];
+        for &(end, next) in self
+            .samples
+            .iter()
+            .skip(1)
+            .chain(std::iter::once(&(now, current)))
+        {
+            let (a, w) = prev;
+            prev = (end, next);
+            if end <= start || end <= a {
+                continue;
+            }
+            let (from, consumed) =
+                if (next.reset - w.reset).abs() <= 60 && next.used >= w.used && w.used < 100. {
+                    (a, next.used - w.used)
+                } else if a < w.reset && end > w.reset && end - a <= 900 {
+                    (w.reset, next.used)
+                } else {
+                    // A correction, capped meter or missed reset isn't idle time.
+                    continue;
+                };
+            let weight = 0.5_f64.powf(((now - end) / DAY) as f64 / 3.);
+            let mut t = from.max(start);
+            seconds += end - t;
+            while t < end {
+                let until = end.min(t - t.rem_euclid(HOUR) + HOUR);
+                let (kind, h) = slot(t);
+                let span = weight * (until - t) as f64;
+                let amount = consumed * span / (end - from) as f64;
+                exposure[h] += span / HOUR as f64;
+                usage[h] += amount;
+                hours[kind][h] += span / HOUR as f64;
+                by_kind[kind][h] += amount;
+                t = until;
+            }
+        }
+        if seconds < DAY - 900 {
+            return baseline();
+        }
+        let daily = usage.iter().sum::<f64>() * 24. / exposure.iter().sum::<f64>();
+        // Two days of prior weight until the measured pattern repeats.
+        let mut hourly: [f64; 24] =
+            std::array::from_fn(|h| (usage[h] + 2. * daily * prior[h]) / (exposure[h] + 2.));
+        if daily > 0. {
+            let scale = daily / hourly.iter().sum::<f64>();
+            for h in &mut hourly {
+                *h *= scale;
+            }
+        }
+        // Shrink each day type toward the all-days pattern. A lone weekday
+        // or weekend must not make the other five/two days look idle.
+        let split = hours.iter().all(|h| h.iter().sum::<f64>() >= 6.);
+        let rates = |kind: usize| {
+            std::array::from_fn(|h| (by_kind[kind][h] + 2. * hourly[h]) / (hours[kind][h] + 2.))
+        };
+        Some(Pattern {
+            daily,
+            seconds,
+            hourly: if split { rates(0) } else { hourly },
+            weekend: split.then(|| rates(1)),
+        })
     }
 }
 
@@ -83,7 +253,13 @@ pub enum Routing {
 
 // Equal tiers delegate to CLIProxy's soonest-reset strategy. Priority
 // applies only after the proxy checks session affinity and cooldowns.
-fn max_priority(mode: Routing, max: &Limits, other: &Limits, now: i64) -> Result<i64> {
+fn max_priority(
+    mode: Routing,
+    max: &Limits,
+    other: &Limits,
+    now: i64,
+    pattern: Option<&Pattern>,
+) -> Result<i64> {
     let available_until = |limits: &Limits| -> Result<Option<i64>> {
         let week = limits.current_week(now)?;
         let blocked = limits
@@ -94,7 +270,19 @@ fn max_priority(mode: Routing, max: &Limits, other: &Limits, now: i64) -> Result
     Ok(match (available_until(max)?, available_until(other)?) {
         (None, None) => 0,
         (None, Some(_)) => -1,
-        (Some(a), Some(b)) if mode == Routing::Auto && b < a && b <= now + DAY => -1,
+        (Some(a), Some(b)) if mode == Routing::Auto => {
+            // Reserve enough for the entire shared account until its final
+            // hour. Spend a surplus only when it also beats the even target.
+            let until = b - HOUR;
+            let even = 100. * (until - now).max(0) as f64 / (7 * DAY - HOUR) as f64;
+            let reserve = pattern.map_or(even, |p| even.max(p.demand(now, until)));
+            let left = 100. - other.current_week(now)?.used;
+            if now >= until || (a > now + HOUR && left > reserve + 2.) {
+                -1
+            } else {
+                1
+            }
+        }
         (Some(_), Some(_)) if mode == Routing::UltraFirst => -1,
         _ => 1,
     })
@@ -256,9 +444,32 @@ impl Gateway {
             };
             (plan, price, codex_limits(&body)?)
         };
-        let rate = history.observe(now, limits.current_week(now)?);
-        Ok(json!({"plan":plan,"price":price,"limits":limits,
-            "daily":rate.map(|r| r.0), "sampleSeconds":rate.map(|r| r.1)}))
+        if history.plan.as_deref().is_some_and(|old| old != plan) {
+            eprintln!("Pace: plan changed; starting a new history for {plan}");
+            *history = History {
+                profile: history.profile.take(),
+                ..History::default()
+            };
+        }
+        history.plan = Some(plan.to_owned());
+        let week = limits.current_week(now)?;
+        let rate = history.observe(now, week);
+        history.traffic.record(now, file);
+        let split = history.traffic.split(&history.samples, week);
+        let mut trace = BTreeMap::new();
+        for &(at, w) in &history.samples {
+            if (w.reset - week.reset).abs() <= 60 {
+                trace.insert(at / HOUR, (at, 100. - w.used));
+            }
+        }
+        Ok(
+            json!({"plan":plan,"price":price,"limits":limits,"split":split,
+            "checks":history.feedback.checks, "error6h":history.feedback.error,
+            "weekend":rate.as_ref().and_then(|p|p.weekend),
+            "observedActive":history.samples.iter().any(|(t,w)| *t>=now-DAY && w.used<100.),
+            "daily":rate.as_ref().map(|p|p.daily), "sampleSeconds":rate.as_ref().map(|p|p.seconds),
+            "hourly":rate.map(|p|p.hourly),"trace":trace.into_values().collect::<Vec<_>>()}),
+        )
     }
 }
 
@@ -347,36 +558,162 @@ fn history_key(file: &Value) -> Option<String> {
     Some(format!("{index}:{:x}", Sha256::digest(id)))
 }
 
-pub fn route_claude(requested: Option<Routing>, sync: Option<bool>, export: bool) -> Result<()> {
+// Fill holes from when a workstation slept. Never add two devices' readings:
+// both see the same account-wide meter. Only request counts are device-local.
+fn exchange_samples(
+    dir: &std::path::Path,
+    incoming: Samples,
+    mut outgoing: Option<&mut Samples>,
+) -> Result<()> {
+    let lock = std::fs::File::create(dir.join("pace.lock"))?;
+    lock.lock()?;
+    let path = dir.join("pace-history.json");
+    let mut history: BTreeMap<String, History> = util::load_json(&path)?;
+    let mut changed = false;
+    let now = Utc::now().timestamp();
+    for (key, h) in &mut history {
+        let Some((_, hash)) = key.split_once(':') else {
+            continue;
+        };
+        let Some(plan) = &h.plan else { continue };
+        let id = format!("{hash}:{plan}");
+        let mut hours = BTreeMap::new();
+        for &(t, w) in &h.samples {
+            if t >= now - HISTORY {
+                hours.insert(t / HOUR, (t, w));
+            }
+        }
+        if let Some(out) = outgoing.as_deref_mut() {
+            out.samples
+                .insert(id.clone(), hours.values().copied().collect());
+            out.requests.insert(
+                id.clone(),
+                h.traffic.local.iter().map(|(&at, &n)| (at, n)).collect(),
+            );
+        }
+        if let Some(counts) = incoming.requests.get(&id) {
+            changed |= h.traffic.receive(now, counts);
+        }
+        if let Some(samples) = incoming.samples.get(&id) {
+            let before = h.samples.len();
+            for &(t, w) in samples {
+                if (now - HISTORY..=now).contains(&t)
+                    && (0.0..=100.0).contains(&w.used)
+                    && w.reset > t
+                    && w.reset <= t + 7 * DAY + 60
+                    && hours.insert(t / HOUR, (t, w)).is_none()
+                {
+                    h.samples.push((t, w));
+                }
+            }
+            if h.samples.len() != before {
+                h.samples.sort_by_key(|s| s.0);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        util::store_json(&path, &history)?;
+    }
+    Ok(())
+}
+
+fn outgoing_packet(dir: &std::path::Path, pref: &Preference, incoming: Samples) -> Result<Packet> {
+    let choice = pref.shared().cloned();
+    let mut samples = Samples::default();
+    if choice.is_some() {
+        exchange_samples(dir, incoming, Some(&mut samples))?;
+    }
+    Ok(Packet { choice, samples })
+}
+
+pub fn route_claude(
+    requested: Option<Routing>,
+    sync: Option<bool>,
+    export: bool,
+    receive: bool,
+) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
     if export {
         println!("{}", json!(Preference::read(&dir)?.shared()));
         return Ok(());
     }
-    let _lock = super::lock_claude(&dir)?;
+    let packet = receive
+        .then(|| Packet::read(std::io::stdin().lock()))
+        .transpose()?;
+    let mut lock = super::lock_claude(&dir)?;
     let path = dir.join("claude-routing.json");
     let old = Preference::read(&dir)?;
     let mut pref = old.clone();
-    pref.update(requested, sync)?;
-    let mode = pref.choice.mode;
-    let (gateway, files) = credentials(&dir)?;
+    if let Some(peer) = packet {
+        ensure!(peer.choice.is_some(), "missing peer choice");
+        pref.accept(peer.choice);
+        if pref != old {
+            util::store_json(&path, &pref)?;
+        }
+        // The local minute timer applies the saved choice. Never make the SSH
+        // reply wait for a quota request on the receiving machine.
+        drop(lock);
+        println!("{}", json!(outgoing_packet(&dir, &pref, peer.samples)?));
+        return Ok(());
+    }
+    let interactive = requested.is_some() || sync.is_some();
+    let push = pref.update(requested, sync)?;
+    if pref != old {
+        util::store_json(&path, &pref)?;
+    }
+    // Neither end holds its local lock over SSH. A simultaneous later edit
+    // supersedes this acknowledgement, and incoming changes never echo.
+    if push || (!interactive && pref.periodic_sync(&crate::monitoring::hostname()?)) {
+        drop(lock);
+        let reply = preference::send(outgoing_packet(&dir, &pref, Samples::default())?);
+        lock = super::lock_claude(&dir)?;
+        let current = Preference::read(&dir)?;
+        if current.choice != pref.choice || current.sync == Sync::Off {
+            pref = current;
+        } else {
+            match reply {
+                Ok(peer) => {
+                    pref.accept(peer.choice);
+                    if pref.sync == Sync::Connected {
+                        exchange_samples(&dir, peer.samples, None)?;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Pace: keeping local routing; peer sync failed: {error:#}");
+                    pref.sync = Sync::Offline;
+                }
+            }
+            if pref != current {
+                util::store_json(&path, &pref)?;
+            }
+        }
+    }
+    // A Claude API outage must not block sharing the other accounts' data.
+    let priority = apply_priority(&dir, pref.choice.mode, interactive)?;
+    drop(lock);
+    if interactive {
+        println!(
+            "{}",
+            json!({"routing":pref.choice.mode,"sync":pref.sync,"priority":priority})
+        );
+    }
+    Ok(())
+}
+
+fn apply_priority(dir: &std::path::Path, mode: Routing, interactive: bool) -> Result<i64> {
+    let (gateway, files) = credentials(dir)?;
     let active = files
         .iter()
         .filter(|f| f["provider"] == "claude" && f["disabled"] != true);
     let Some(max) = active.clone().find(|f| f["name"] == "claude-native.json") else {
-        ensure!(
-            requested.is_none() && sync.is_none(),
-            "no active linked Claude account"
-        );
-        return Ok(());
+        ensure!(!interactive, "no active linked Claude account");
+        return Ok(0);
     };
     let mut others = active.filter(|f| f["name"] != max["name"]);
     let Some(other) = others.next() else {
-        ensure!(
-            requested.is_none() && sync.is_none(),
-            "no active second Claude account"
-        );
-        return Ok(());
+        ensure!(!interactive, "no active second Claude account");
+        return Ok(0);
     };
     ensure!(
         others.next().is_none(),
@@ -394,7 +731,9 @@ pub fn route_claude(requested: Option<Routing>, sync: Option<bool>, export: bool
     let limits = |file: &Value| -> Result<Limits> {
         let mut limits = cached_limits(&snapshot, file, now).unwrap_or_default();
         if let Some(week) = quota_signal(file, "7d", now)
-            && (limits.weekly.is_none() || week.used >= 100.0)
+            && limits
+                .weekly
+                .is_none_or(|old| (week.reset - old.reset).abs() <= 60 && week.used > old.used)
         {
             limits.weekly = Some(week);
         }
@@ -411,7 +750,13 @@ pub fn route_claude(requested: Option<Routing>, sync: Option<bool>, export: bool
     };
     let priority = match mode {
         Routing::SoonestReset => 0,
-        _ => max_priority(mode, &limits(max)?, &limits(other)?, now)?,
+        _ => {
+            let pattern = cached_row(&snapshot, other, now)
+                .filter(|row| row["hourly"].is_array())
+                .map(|row| serde_json::from_value::<Pattern>(row.clone()))
+                .transpose()?;
+            max_priority(mode, &limits(max)?, &limits(other)?, now, pattern.as_ref())?
+        }
     };
     if max["priority"].as_i64().unwrap_or(0) != priority {
         gateway
@@ -421,19 +766,10 @@ pub fn route_claude(requested: Option<Routing>, sync: Option<bool>, export: bool
             .send_json(json!({"name":max["name"], "priority":priority}))?;
         eprintln!("CLIProxy: changed Claude Max priority to {priority}");
     }
-    if pref != old {
-        util::store_json(&path, &pref)?;
-    }
-    if requested.is_some() || sync.is_some() {
-        println!(
-            "{}",
-            json!({"routing":mode, "sync":pref.sync, "priority":priority})
-        );
-    }
-    Ok(())
+    Ok(priority)
 }
 
-fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
+fn cached_row<'a>(snapshot: &'a Value, file: &Value, now: i64) -> Option<&'a Value> {
     let report = &snapshot["report"];
     if !(0..900).contains(&(now - report["checked"].as_i64()?)) {
         return None;
@@ -443,7 +779,11 @@ fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
         .as_array()?
         .iter()
         .position(|k| k == &key)?;
-    let row = &report["accounts"][index];
+    Some(&report["accounts"][index])
+}
+
+fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
+    let row = cached_row(snapshot, file, now)?;
     let limits: Limits = serde_json::from_value(row["limits"].clone()).ok()?;
     limits.current_week(now).ok()?;
     Some(limits)
@@ -454,10 +794,6 @@ fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: 
     let pref = Preference::read(dir)?;
     report["routing"] = json!(pref.choice.mode);
     report["sync"] = json!(pref.sync);
-    report["cache"] = cache::summary(dir, now).unwrap_or_else(|e| {
-        eprintln!("Pace: cache counters unavailable: {e:#}");
-        Value::Null
-    });
     for (row, file) in report["accounts"]
         .as_array_mut()
         .context("missing accounts")?
@@ -550,20 +886,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn max_first_except_for_exhaustion_or_an_earlier_reset_in_the_final_day() -> Result<()> {
+    fn peer_packet_round_trips_activity_and_accepts_older_meters() -> Result<()> {
+        let mut packet =
+            Packet::read(br#"{"choice":null,"samples":{"user:Ultra":[]}}"#.as_slice())?;
+        packet
+            .samples
+            .requests
+            .insert("user:Ultra".into(), vec![(600, 12)]);
+        let data = serde_json::to_vec(&packet)?;
+        assert_eq!(
+            Packet::read(data.as_slice())?.samples.requests["user:Ultra"],
+            vec![(600, 12)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_protects_shared_usage_until_the_final_hour() -> Result<()> {
         let week = |reset| Limits {
             weekly: Some(Window { used: 50.0, reset }),
             ..Limits::default()
         };
-        let auto = |a: &Limits, b: &Limits, now| max_priority(Routing::Auto, a, b, now);
+        let auto = |a: &Limits, b: &Limits, now| max_priority(Routing::Auto, a, b, now, None);
         let mut max = week(3 * DAY);
-        assert_eq!(auto(&max, &week(DAY + 1), 0)?, 1);
+        assert_eq!(auto(&max, &week(4 * DAY), 0)?, 1);
         assert_eq!(auto(&max, &week(DAY), 0)?, -1);
-        assert_eq!(auto(&week(600), &week(1200), 0)?, 1);
-        assert!(auto(&max, &week(0), 0).is_err());
-        assert_eq!(max_priority(Routing::MaxFirst, &max, &week(DAY), 0)?, 1);
+        let busy = Pattern {
+            daily: 60.,
+            seconds: DAY,
+            hourly: [2.5; 24],
+            weekend: None,
+        };
         assert_eq!(
-            max_priority(Routing::UltraFirst, &max, &week(4 * DAY), 0)?,
+            max_priority(Routing::Auto, &max, &week(DAY), 0, Some(&busy))?,
+            1
+        );
+        let low = Limits {
+            weekly: Some(Window {
+                used: 99.9,
+                reset: HOUR + 1,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(auto(&max, &low, 0)?, 1);
+        assert_eq!(auto(&max, &low, 1)?, -1);
+        assert!(auto(&max, &week(0), 0).is_err());
+        assert_eq!(
+            max_priority(Routing::MaxFirst, &max, &week(DAY), 0, None)?,
+            1
+        );
+        assert_eq!(
+            max_priority(Routing::UltraFirst, &max, &week(4 * DAY), 0, None)?,
             -1
         );
         max.session = Some(Window {
@@ -576,7 +949,7 @@ mod tests {
         assert_eq!(auto(&max, &week(4 * DAY), 1000)?, -1);
         assert_eq!(auto(&week(4 * DAY), &max, 2 * DAY)?, 1);
         assert_eq!(
-            max_priority(Routing::MaxFirst, &max, &week(4 * DAY), 0)?,
+            max_priority(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?,
             -1
         );
         Ok(())
@@ -634,21 +1007,99 @@ mod tests {
     fn history_never_subtracts_the_previous_week() {
         let mut history = History::default();
         let sample = |used, reset| Window { used, reset };
-        assert_eq!(history.observe(0, sample(70., 400)), None);
+        assert!(history.observe(0, sample(70., 400)).is_none());
         history.observe(300, sample(74., 400));
         history.observe(600, sample(1., 605200));
-        assert_eq!(history.observe(DAY, sample(6., 605200)), Some((10., DAY)));
+        let rate = history.observe(DAY, sample(6., 605200)).unwrap();
+        assert!((rate.daily - 10.).abs() < 0.02);
         history.samples.remove(2);
-        assert_eq!(history.observe(DAY, sample(6., 605200)), None);
+        assert!((history.observe(DAY, sample(6., 605200)).unwrap().daily - 6.).abs() < 0.1);
     }
 
     #[test]
-    fn rate_warms_up_and_recovers_after_a_meter_correction() {
+    fn partial_day_uses_the_cycle_including_previous_idle_hours() {
         let mut h = History::default();
-        let week = |used| Window { used, reset: DAY };
-        assert_eq!(h.observe(0, week(2.)), None);
-        assert_eq!(h.observe(3600, week(4.)), Some((48., 3600)));
-        assert_eq!(h.observe(3900, week(3.)), None);
-        assert_eq!(h.observe(7500, week(4.)), Some((24., 3600)));
+        let week = |used| Window {
+            used,
+            reset: 7 * DAY,
+        };
+        assert!(h.observe(12 * HOUR, week(13.)).is_none());
+        let rate = h.observe(22 * HOUR, week(28.)).unwrap();
+        assert!((rate.daily - 30.55).abs() < 0.01);
+    }
+
+    #[test]
+    fn activity_only_redistributes_measured_demand() {
+        let mut starts = [0; 24];
+        starts[14] = 100;
+        let sample = |used, reset| Window { used, reset };
+        let mut h = History {
+            activity: Some(Activity {
+                imported: 0,
+                starts,
+            }),
+            ..History::default()
+        };
+        h.observe(0, sample(0., 7 * DAY));
+        let p = h.observe(12 * HOUR, sample(10., 7 * DAY)).unwrap();
+        assert!(p.hourly[14] > p.hourly[3]);
+        assert!((p.hourly.iter().sum::<f64>() - 20.).abs() < 1e-8);
+        assert_eq!(p.daily, 20.);
+        h.observe(HISTORY, sample(0., HISTORY + 7 * DAY));
+        assert_eq!(h.prior(HISTORY), [1. / 24.; 24]);
+        h.observe(HISTORY + 1, sample(0., HISTORY + 7 * DAY));
+        assert!(h.activity.is_none());
+    }
+
+    #[test]
+    fn full_days_learn_busy_hours() {
+        let mut h = History::default();
+        let mut used = 0.;
+        let week = |used| Window {
+            used,
+            reset: 7 * DAY,
+        };
+        for i in 0..=72 {
+            if (9..=16).contains(&(i % 24)) {
+                used += 1.;
+            }
+            h.estimate(i * HOUR, week(used));
+        }
+        let p = h.estimate(72 * HOUR, week(used)).unwrap();
+        assert!((p.daily - 8.).abs() < 0.01);
+        assert!((p.demand(0, DAY) - 8.).abs() < 0.25);
+        assert!(p.demand(8 * HOUR, 16 * HOUR) > p.demand(0, 8 * HOUR) * 2.);
+    }
+
+    #[test]
+    fn learns_quiet_weekends_without_assuming_weekdays_are_quiet() {
+        let mut h = History::default();
+        let mut used = 0.;
+        for i in 0..=168 {
+            if i > 0 {
+                used += if slot((i - 1) * HOUR).0 == 1 {
+                    0.05
+                } else {
+                    0.5
+                };
+            }
+            h.samples.push((
+                i * HOUR,
+                Window {
+                    used,
+                    reset: 8 * DAY,
+                },
+            ));
+        }
+        let p = h
+            .estimate(
+                7 * DAY,
+                Window {
+                    used,
+                    reset: 8 * DAY,
+                },
+            )
+            .unwrap();
+        assert!(p.weekend.unwrap().iter().sum::<f64>() < p.hourly.iter().sum::<f64>());
     }
 }

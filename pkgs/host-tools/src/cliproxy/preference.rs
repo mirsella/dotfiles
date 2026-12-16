@@ -1,11 +1,14 @@
-use super::{pace::Routing, util};
+use super::pace::{Routing, Samples};
 use anyhow::{Result, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Command};
+use std::{
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
-// Only this value crosses the SSH connection. Never sync a credential,
-// priority, cooldown, or even a local account name.
+// The peer receives the setting, sparse readings and counts, never a credential.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Choice {
     pub mode: Routing,
@@ -58,7 +61,13 @@ impl Preference {
         (self.sync != Sync::Off).then_some(&self.choice)
     }
 
-    fn accept(&mut self, peer: Option<Choice>) {
+    // One round trip updates both machines. Let the laptop initiate so a
+    // sleeping laptop doesn't cause a stream of failed connections on main.
+    pub fn periodic_sync(&self, host: &str) -> bool {
+        host == "laptop" && self.sync != Sync::Off
+    }
+
+    pub fn accept(&mut self, peer: Option<Choice>) {
         if self.sync == Sync::Off {
             return;
         }
@@ -72,70 +81,124 @@ impl Preference {
         }
     }
 
-    pub fn update(&mut self, mode: Option<Routing>, sync: Option<bool>) -> Result<()> {
-        if let Some(enabled) = sync {
-            self.sync = if enabled { Sync::Pending } else { Sync::Off };
+    pub fn update(&mut self, mode: Option<Routing>, sync: Option<bool>) -> Result<bool> {
+        let mode = mode.filter(|m| *m != self.choice.mode);
+        let sync = sync.filter(|on| *on == (self.sync == Sync::Off));
+        if mode.is_none() && sync.is_none() {
+            return Ok(false);
         }
+        // Reconnecting must not promote a stale local choice over a peer edit.
         if let Some(mode) = mode {
             self.choice = Choice {
                 mode,
                 changed: Utc::now().timestamp_millis().max(self.choice.changed + 1),
                 origin: crate::monitoring::hostname()?,
             };
-        } else if self.sync != Sync::Off {
-            match peer_choice() {
-                Ok(peer) => self.accept(peer),
-                Err(error) => {
-                    if self.sync != Sync::Offline {
-                        eprintln!("Pace: keeping local routing until peer reconnects: {error:#}");
-                    }
-                    self.sync = Sync::Offline;
-                }
-            }
         }
-        Ok(())
+        if let Some(enabled) = sync {
+            self.sync = if enabled { Sync::Pending } else { Sync::Off };
+        } else if self.sync != Sync::Off {
+            self.sync = Sync::Pending;
+        }
+        Ok(self.sync == Sync::Pending)
     }
 }
 
-fn peer_choice() -> Result<Option<Choice>> {
+#[derive(Serialize, Deserialize)]
+pub(super) struct Packet {
+    pub choice: Option<Choice>,
+    #[serde(flatten)]
+    pub samples: Samples,
+}
+
+impl Packet {
+    pub fn read(input: impl Read) -> Result<Self> {
+        let packet: Self = serde_json::from_reader(input.take(2_000_000))?;
+        if let Some(choice) = &packet.choice {
+            ensure!(
+                (choice.changed == 0 && choice.origin.is_empty())
+                    || (matches!(choice.origin.as_str(), "main" | "laptop")
+                        && (1..=Utc::now().timestamp_millis() + 60_000).contains(&choice.changed)),
+                "invalid routing version from peer"
+            );
+        }
+        Ok(packet)
+    }
+}
+
+pub(super) fn send(packet: Packet) -> Result<Packet> {
     let peer = match crate::monitoring::hostname()?.as_str() {
         "main" => "laptop",
         "laptop" => "main",
         _ => bail!("no configured routing peer"),
     };
-    // Export is an atomic read without the routing lock: simultaneous pulls
-    // cannot deadlock. A sleeping peer must not delay local quota handling.
-    let output = Command::new("/usr/bin/timeout")
+    let data = serde_json::to_vec(&packet)?;
+    let mut child = Command::new("/usr/bin/timeout")
         .args([
-            "6s",
+            "12s",
             "/usr/bin/ssh",
-            "-nT",
+            "-T",
+            "-C",
             "-oBatchMode=yes",
             "-oConnectTimeout=3",
             "-oStrictHostKeyChecking=yes",
             peer,
-            "~/.nix-profile/bin/host-tools cliproxy-route-claude --export",
+            "~/.nix-profile/bin/host-tools cliproxy-route-claude --receive",
         ])
-        .output()?;
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().unwrap().write_all(&data);
+    let output = child.wait_with_output()?;
+    sent?;
     ensure!(
         output.status.success(),
         "{peer} sync exited {}",
         output.status
     );
-    let remote: Option<Choice> = serde_json::from_slice(&output.stdout)?;
-    if let Some(choice) = &remote {
-        ensure!(
-            matches!(choice.origin.as_str(), "" | "main" | "laptop")
-                && (0..=Utc::now().timestamp_millis() + 60_000).contains(&choice.changed),
-            "invalid routing version from {peer}"
-        );
-    }
-    Ok(remote)
+    Packet::read(output.stdout.as_slice())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_keeps_the_newest_routing_edit() -> Result<()> {
+        let mut laptop = Preference::default();
+        laptop.update(None, Some(false))?;
+        let mut main = Preference::default();
+        main.update(Some(Routing::UltraFirst), None)?;
+        assert!(laptop.update(None, Some(true))?);
+        laptop.accept(main.shared().cloned());
+        assert_eq!(laptop.choice, main.choice);
+        Ok(())
+    }
+
+    #[test]
+    fn laptop_retries_offline_sync_and_both_hosts_can_push_edits() -> Result<()> {
+        let mut p = Preference::default();
+        assert!(p.periodic_sync("laptop"));
+        assert!(!p.periodic_sync("main"));
+        let initial = serde_json::to_vec(&Packet {
+            choice: p.shared().cloned(),
+            samples: Samples::default(),
+        })?;
+        assert_eq!(
+            Packet::read(initial.as_slice())?.choice.as_ref(),
+            p.shared()
+        );
+        assert!(!p.update(None, None)?);
+        assert!(!p.update(Some(Routing::Auto), None)?);
+        assert!(p.update(Some(Routing::MaxFirst), None)?);
+        p.sync = Sync::Offline;
+        assert!(p.periodic_sync("laptop"));
+        assert!(!p.update(None, None)?);
+        assert!(!p.update(None, Some(false))?);
+        assert!(!p.periodic_sync("laptop"));
+        assert!(!p.update(Some(Routing::Auto), None)?);
+        Ok(())
+    }
 
     #[test]
     fn offline_edits_converge_and_local_only_edits_stay_private() {

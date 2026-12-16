@@ -26,70 +26,68 @@ fresh when Plasma restarts.
 
 ## Pace
 
-The panel shows a shared forecast, then two rows: Claude in peach above
-OpenAI in blue. Each row gives the weekly percentage left and that
-provider's pace. Click for **All**, **Claude** or **OpenAI**.
-Each weekly balance counts in proportion to the plan's monthly list price. This
-estimates subscription value, not interchangeable tokens.
+The panel shows Claude and OpenAI. `40% −10%` means 40% remains where
+50% would be on pace. Each plan's target falls from 100% to 0% at a
+constant rate over its own seven-day window. Past habits never change
+this target. Claude combines the balances and differences using plan prices
+as an estimate of relative capacity (two parts Ultra, one part Max). Ultra
+includes everyone on the shared account.
 
-The desktop widget sits beside **Network** and **Disk I/O**. Its numbered
-rows and the popup's **Weekly resets** list show how each subscription is
-doing independently. **Solo pace** subtracts projected use until that
-account's reset from its own remaining balance. **Provider pace** uses the
-combined weekly allowance and includes earlier refills. For example, an
-empty Max account that resets before Ultra can give Claude extra room
-even when Ultra alone is barely on pace.
+Click for each plan's balance, estimated time to zero and next reset.
+Times are local. The graph covers exactly seven days ending at the
+latest reset. Solid lines connect readings, dots show the latest
+balances and dashed lines project spending. The chart treats full Ultra
+and OpenAI accounts as 100% each and Max as 50%, so Claude tops out at
+150%. The cards and individual hover readings still show the percentage
+of each balance left. Lines disappear at zero. Each reset lifts the line by
+the amount that plan regains. Hover to inspect the individual balances
+along the curve. Between readings, the chart interpolates. If a meter
+is missing, the combined balance stays blank.
 
-The popup's **Claude** row sets the preference for new sessions.
-**Auto** (default) prefers Howard (Max) unless Voxride (Ultra)
-resets first and has 24 hours or less left. **Soonest reset** always prefers
-the earlier weekly reset. **Max first** and **Ultra first** prefer that plan
-whenever available. Changing the preference doesn't move a session off a
-ready account. **New chats** shows the likely account based on live
-priorities, cooldowns and available quota. Model-specific limits and
-CLIProxy's initial probes can still affect the actual choice.
-Click **Sync on** to keep choices local. Otherwise the two workstations
-share only the routing preference over SSH each minute. Both must have sync
-enabled. If either is offline, the newest choice wins when they reconnect.
+**Runs out** predicts when each plan will run out. **Downtime** adds up
+the time when all weekly balances for a provider are empty through the
+end of the chart, including after a refill. **Est. cut**
+estimates how much less of your usual work would avoid that gap and keep
+Ultra available until its final hour.
+It stays blank when no cut is needed or cutting your usage alone won't
+work. The projection routes your estimated demand as new chats under the
+selected policy. It keeps background usage on the original account and
+respects known five-hour limits. It can't predict future session limits
+or which existing chats you'll continue.
 
-Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The graph
-projects an even 1/7 of each provider's quota per day using the selected
-Claude policy. The numbers mark refills in local time. A refill replaces
-unused balance. Five-hour and model limits appear separately. An empty
-weekly balance hides that account's five-hour limit.
-Both widgets share a reading for up to four minutes. The popup's refresh
-button always requests a fresh reading.
+**You / rest** estimates weekly quota points spent during the sampled
+period. Hover for dates and coverage. Pace compares ten-minute periods
+with successful requests on either workstation to periods when both
+were quiet. It subtracts the quiet rate from active periods. The remainder
+can include other users, untracked clients and delayed meter updates.
+Pace needs at least six hours of paired readings, including an hour of
+quiet, in the current cycle. Without a split the forecast treats the
+account's demand as yours.
 
-Positive numbers show extra room. The popup distinguishes quota expected
-to expire unused at a reset from a buffer you can use without causing a
-gap. Negative numbers show the first projected shortfall. Differences
-below one point stay neutral because the OpenAI meter rounds to a whole percent.
+Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. After an hour
+of readings it can project the average since reset. Once it has a full day,
+it learns when the account tends to be busy or quiet. It keeps up to 28 days
+in `~/.cliproxy-rs/pace-history.json` and gives readings three days ago
+half the weight of today's. Weekdays and weekends get separate hourly
+patterns once each has six weighted hours of readings. Pace compares
+six-hour predictions with later readings and adjusts future demand by up
+to 30% either way. It skips resets, corrections and capped periods.
+A plan change starts a new history. The initial
+hourly distribution on main and laptop uses a one-time count of completed
+T3 runs by provider and local hour. It has less weight for Claude because
+the runs don't identify which account served them. This influence fades
+over 28 days and never changes the measured daily total.
 
-Both percentages use the provider's full weekly quota as the denominator.
-For example, `71% +6%` means 71% left and six percentage points of extra
-room. Peach dots mark Claude resets, blue dots mark OpenAI resets. Each daily
-budget is the highest steady percentage that avoids a gap over seven days.
-The spare amount is the smallest projected balance before any refill or
-at the end of the week. For a spare balance the countdown is to the next
-reset, not an expiry for the entire buffer. After an hour of history each
-account shows whether it will run out before reset at its recent rate.
-Hover for the sample duration and daily usage. Click the rate above the
-chart to use recent demand for the whole forecast. Pace uses up to a day of
-samples from `~/.cliproxy-rs/pace-history.json` and starts a new baseline
-after a meter correction or a reset it missed while asleep.
+**Claude →** shows the likely account for the next conversation.
+Auto favors Max when Ultra needs its remaining quota to last until the
+final hour. Existing chats stay on their account while it's available.
+Every minute the laptop exchanges preferences, hourly readings and the last
+week of ten-minute request counts with main. Routing changes also sync
+immediately from either machine. **You / rest** includes both workstations
+and only counts completed intervals covered by both. Hover for the sampled
+period. After a disconnection, the next successful sync fills in missed data.
 
-**Claude cache** shows the share of observed local input tokens read from
-cache over the last day. The denominator includes uncached input and cache
-writes. Write counts use Claude's reported five-minute and one-hour buckets;
-hover for unclassified writes. The 40-second collector saves only five-minute
-totals in `~/.cliproxy-rs/pace-cache.json`. CLIProxy's Live view and Pace
-consume the same short-lived queue, so either can miss requests the other
-has read. Create `~/.cliproxy-rs/cache-disabled` to leave the queue to Live.
-
-The Claude Platform grant is separate. Its signed pace compares the remaining
-credit with even spending over the calendar month ending at the UTC expiry.
-CodexBar doesn't report the start date, so this is an estimate. Hover over the
-percentage for the remaining daily dollar budget. `secrets/codexbar.yaml` holds the shared CodexBar config
+The Claude Platform grant is separate. `secrets/codexbar.yaml` holds the shared CodexBar config
 snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
 of `~/.config/codexbar/config.json`.
 

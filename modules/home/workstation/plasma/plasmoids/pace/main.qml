@@ -23,10 +23,12 @@ PlasmoidItem {
     // The anthropic-grant-fallback OpenCode plugin keeps each model's recent grant turn costs here.
     readonly property string reviewCostsCommand: 'cat "${XDG_STATE_HOME:-$HOME/.local/state}/opencode/anthropic-grant-fallback/costs.json" 2>/dev/null || echo {}'
     readonly property string credit: Pace.grant(grant, now * 1000)
-    readonly property var all: failed ? { error: "Usage refresh failed" } : Pace.summary(report, "All", now, false)
-    toolTipMainText: all.error || "Weekly remaining  ·  Pace"
-    toolTipSubText: all.error ? "Open Pace to retry" : all.pools.map(
-        p => p.provider + "  " + p.remaining.toFixed(1) + "%   ·   " + Pace.paceLabel(p) + "   ·   " + Pace.deadline(p)).join("\n")
+    readonly property var all: failed ? { error: "Usage refresh failed" } : Pace.summary(report, now)
+    toolTipMainText: all.error || "Weekly balance"
+    toolTipSubText: all.error ? "Open Pace to retry" : all.rows.map(
+        p => p.label + "   " + (p.missing ? "—" : Pace.percent(p.left) + "  " + Pace.signed(p.delta)
+            + "   ↻ " + Pace.duration(p.reset - now) + " · "
+            + Qt.formatDateTime(new Date(p.reset * 1000), "ddd hh:mm"))).join("\n")
 
     function refresh(cached = false, quotasOnly = false) {
         if (loading || pendingRoute) return
@@ -39,11 +41,10 @@ PlasmoidItem {
     }
 
     function setRoute(mode) {
-        if (loading || pendingRoute || (mode !== "sync" && !Pace.routes.some(r => r.id === mode))) return
+        if (loading || pendingRoute || !Pace.routes.some(r => r.id === mode)) return
         pendingRoute = mode
         routeFailed = false
-        const args = mode === "sync" ? "--sync " + (report.sync === "off" ? "true" : "false") : mode
-        routing.connectSource('timeout 45 "$HOME/.nix-profile/bin/host-tools" cliproxy-route-claude ' + args)
+        routing.connectSource('timeout 45 "$HOME/.nix-profile/bin/host-tools" cliproxy-route-claude ' + mode)
     }
 
     P5Support.DataSource {
@@ -55,7 +56,7 @@ PlasmoidItem {
             try {
                 if (data["exit code"] !== 0) throw new Error("Claude routing update failed")
                 const result = JSON.parse(data.stdout)
-                if (!result.sync || !result.routing || (root.pendingRoute !== "sync" && result.routing !== root.pendingRoute))
+                if (!result.sync || !Pace.routes.some(r => r.id === result.routing))
                     throw new Error("Claude routing update failed")
                 const rows = root.report.accounts.map(a => a.native ? Object.assign({}, a, {priority: result.priority}) : a)
                 root.report = Object.assign({}, root.report, {routing: result.routing, sync: result.sync, accounts: rows})
@@ -94,8 +95,8 @@ PlasmoidItem {
     }
     Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(true) }
     Timer { interval: 30000; running: true; repeat: true; onTriggered: root.now = Date.now() / 1000 }
-    // Re-read local priorities, cache counters and peer changes on open.
-    onExpandedChanged: if (expanded && !desktop && report) refresh(true, true)
+    // Re-read local priorities and peer changes on open.
+    onExpandedChanged: if (root.expanded && !desktop && report) refresh(true, true)
 
     compactRepresentation: Panel {
         summary: root.all
@@ -113,8 +114,8 @@ PlasmoidItem {
     Component {
         id: popup
         Dashboard {
+            summary: root.all
             report: root.report
-            failed: root.failed
             now: root.now
             credit: root.credit
             reviews: Pace.grantReviews(root.credit, root.reviewCosts)
@@ -123,9 +124,11 @@ PlasmoidItem {
             routeFailed: root.routeFailed
             onSelectRoute: mode => root.setRoute(mode)
             onRefresh: root.refresh()
-            Layout.minimumWidth: 454
+            Layout.minimumWidth: implicitWidth
+            Layout.maximumWidth: implicitWidth
             Layout.preferredWidth: implicitWidth
             Layout.minimumHeight: implicitHeight
+            Layout.maximumHeight: implicitHeight
             Layout.preferredHeight: implicitHeight
         }
     }

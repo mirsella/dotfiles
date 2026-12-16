@@ -1,112 +1,226 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import "Pace.js" as Pace
 
 Item {
     id: graph
-    required property var points
-    required property int now
+    required property var summary
     required property PaceColors colors
-    property color line: colors.mint
     property bool compact: false
-    readonly property real span: width - (compact ? 24 : 58)
-    readonly property real depth: height - (compact ? 22 : 42)
-    function px(time) { return (compact ? 12 : 16) + span * time / 7 }
-    function py(value) { return (compact ? 11 : 16) + depth * (1 - value / 100) }
-    function balance(time) {
-        for (let i = 1; i < points.length; i++) {
-            const p = points[i], q = points[i-1]
-            if (p.time > time)
-                return q.left + (p.left - q.left) * (time - q.time) / (p.time - q.time)
+    readonly property var rows: (summary.rows || []).filter(r => !r.missing)
+    readonly property bool tiny: height <= 40
+    readonly property real start: summary.start || 0
+    readonly property real end: summary.end || 0
+    readonly property real inset: compact ? 4 : 36
+    readonly property real span: width - inset - (compact ? 4 : 16)
+    readonly property real depth: height - (compact ? 9 : 34)
+    readonly property int ceiling: 150
+    readonly property var levels: [0, 50, 100, ceiling]
+    function px(t) { return inset + span * (t - start) / (end - start) }
+    function py(left) { return (compact ? 5 : 10) + depth * (1 - left / ceiling) }
+    function ticks() {
+        if (compact || !rows.length) return []
+        const times = []
+        const date = new Date(start * 1000)
+        date.setHours(0, 0, 0, 0)
+        for (; date.getTime() < end * 1000; date.setDate(date.getDate() + 1)) {
+            const t = date.getTime() / 1000
+            if (t >= start && (!times.length || px(t) - px(times[times.length - 1]) >= 42))
+                times.push(t)
         }
-        return points[points.length-1].left
+        return times
     }
-    onPointsChanged: chart.requestPaint()
-    onLineChanged: chart.requestPaint()
+    onRowsChanged: chart.requestPaint()
+    Connections {
+        target: graph.colors
+        function onDarkChanged() { chart.requestPaint() }
+    }
     Canvas {
         id: chart
         anchors.fill: parent
+        visible: graph.rows.length > 0
         onPaint: {
             const c = getContext("2d")
-            c.clearRect(0,0,width,height)
-            if (!graph.points.length) return
+            c.clearRect(0, 0, width, height)
             c.lineWidth = 1
             c.strokeStyle = graph.colors.line
-            for (const value of [0,50,100]) {
-                const y = graph.py(value)
-                c.beginPath(); c.moveTo(graph.px(0), y); c.lineTo(graph.px(7), y); c.stroke()
+            for (const left of graph.levels) {
+                c.beginPath()
+                c.moveTo(graph.inset, graph.py(left))
+                c.lineTo(graph.inset + graph.span, graph.py(left))
+                c.stroke()
             }
-            const shade = c.createLinearGradient(0,graph.py(100),0,graph.py(0))
-            shade.addColorStop(0,Qt.alpha(graph.line,0.17))
-            shade.addColorStop(1,Qt.alpha(graph.line,0.01))
-            c.fillStyle = shade
+            const nowX = graph.px(graph.summary.checked)
             c.beginPath()
-            c.moveTo(graph.px(0),graph.py(0))
-            for (const p of graph.points) c.lineTo(graph.px(p.time),graph.py(p.left))
-            c.lineTo(graph.px(7),graph.py(0))
-            c.closePath(); c.fill()
-            c.lineWidth = 2.4
-            c.lineJoin = "round"
-            c.strokeStyle = graph.line
-            c.beginPath()
-            c.moveTo(graph.px(0),graph.py(graph.points[0].left))
-            for (const p of graph.points) c.lineTo(graph.px(p.time),graph.py(p.left))
+            c.moveTo(nowX, graph.py(graph.ceiling))
+            c.lineTo(nowX, graph.py(0))
             c.stroke()
+            for (const row of graph.rows) {
+                c.strokeStyle = graph.colors.accent(row.label)
+                c.fillStyle = c.strokeStyle
+                c.lineWidth = graph.compact ? 1.6 : 2.4
+                const points = row.points
+                const current = Pace.valueAt(points, graph.summary.checked)
+                if (current > 0) {
+                    c.beginPath()
+                    c.arc(nowX, graph.py(current), graph.compact ? 2 : 4, 0, 2 * Math.PI)
+                    c.fill()
+                }
+                // Canvas in Qt Quick lacks setLineDash. Space dashes along
+                // the time axis, interpolating across partial hours.
+                const step = graph.tiny ? 4 : graph.compact ? 6 : 10
+                c.beginPath()
+                for (let i = 1; i < points.length; ++i) {
+                    const a = points[i-1], b = points[i]
+                    // Leave empty intervals blank, including in the recorded history.
+                    if (a[1] === 0 && b[1] === 0) continue
+                    const x0 = graph.px(a[0]), x1 = graph.px(b[0])
+                    const y0 = graph.py(a[1]), y1 = graph.py(b[1])
+                    if (a[0] < graph.summary.checked) {
+                        if (i === 1 || a[1] === 0) c.moveTo(x0, y0)
+                        c.lineTo(x1, y1)
+                        continue
+                    }
+                    if (a[0] === b[0]) {
+                        c.moveTo(x0, y0)
+                        c.lineTo(x1, y1)
+                        continue
+                    }
+                    const slope = (y1 - y0) / (x1 - x0)
+                    for (let x = nowX + step * Math.floor((x0 - nowX) / step); x < x1; x += step) {
+                        const from = Math.max(x, x0), to = Math.min(x + step * 0.62, x1)
+                        if (to <= from) continue
+                        c.moveTo(from, y0 + (from - x0) * slope)
+                        c.lineTo(to, y0 + (to - x0) * slope)
+                    }
+                }
+                c.stroke()
+                for (let i = 1; i < points.length; ++i) {
+                    if (points[i][0] !== points[i-1][0] || points[i][1] === 0) continue
+                    c.beginPath()
+                    c.arc(graph.px(points[i][0]), graph.py(points[i][1]), graph.tiny ? 1.6 : 3, 0, 2 * Math.PI)
+                    c.fill()
+                }
+            }
         }
     }
     Repeater {
-        model: graph.compact ? [] : [0,50,100]
+        model: graph.compact || !graph.rows.length ? [] : graph.levels
         Text {
             required property int modelData
-            anchors.right: parent.right
             y: graph.py(modelData) - height / 2
-            font.pixelSize: 11; color: graph.colors.soft
+            color: graph.colors.soft
+            font.pixelSize: 11
             text: modelData + "%"
         }
     }
     Repeater {
-        model: graph.compact ? 0 : 8
+        model: graph.ticks()
         Text {
-            required property int index
-            x: graph.px(index) - width / 2
-            anchors.bottom: parent.bottom
-            font.pixelSize: 11; color: index ? graph.colors.soft : graph.line
-            text: index ? Qt.formatDateTime(new Date((graph.now+index*86400)*1000), "ddd") : "Now"
-        }
-    }
-    Repeater {
-        model: graph.points.filter(p => p.refill)
-        ResetBadge {
-            required property var modelData
-            x: Math.round(graph.px(modelData.time) - width / 2)
-            y: Math.round(graph.py(modelData.left) - height / 2)
-            implicitWidth: graph.compact ? 16 : 20
-            colors: graph.colors
-            number: modelData.refill
-            provider: modelData.provider
+            required property real modelData
+            x: graph.px(modelData) - width / 2
+            y: graph.py(0) + 6
+            color: graph.colors.soft
+            font.pixelSize: 11
+            text: Qt.formatDateTime(new Date(modelData * 1000), "ddd d")
         }
     }
     MouseArea {
-        id: hover
-        anchors.fill: parent
-        hoverEnabled: true
+        id: scrub
+        x: graph.inset
+        width: graph.span
+        height: parent.height
+        enabled: !graph.compact && graph.rows.length > 0
+        hoverEnabled: enabled
         acceptedButtons: Qt.NoButton
-        readonly property real time: Math.max(0, Math.min(7, (mouseX - graph.px(0)) / graph.span * 7))
+        cursorShape: Qt.CrossCursor
+        readonly property real time: {
+            if (!containsMouse || !enabled) return graph.summary.checked || 0
+            const t = graph.start + mouseX / width * (graph.end - graph.start)
+            let nearest = graph.summary.checked
+            for (const row of graph.rows)
+                for (const p of row.plans)
+                    if (Math.abs(t - p.reset) < Math.abs(t - nearest)) nearest = p.reset
+            return Math.abs(graph.px(nearest) - x - mouseX) < 3 ? nearest : t
+        }
+        readonly property real cursorX: graph.rows.length ? graph.px(time) - x : 0
         Rectangle {
-            visible: hover.containsMouse
-            x: graph.px(hover.time); y: 10; width: 1; height: graph.depth + 8
+            visible: scrub.containsMouse
+            x: scrub.cursorX
+            y: graph.py(graph.ceiling)
+            width: 1
+            height: graph.depth
             color: graph.colors.soft
         }
+        Repeater {
+            model: scrub.containsMouse ? graph.rows : []
+            Rectangle {
+                required property var modelData
+                readonly property var amount: Pace.valueAt(modelData.points, scrub.time)
+                visible: amount > 0
+                x: scrub.cursorX - width / 2
+                y: graph.py(amount) - height / 2
+                width: 9
+                height: 9
+                radius: 5
+                color: graph.colors.accent(modelData.label)
+                border.color: graph.colors.surface
+            }
+        }
         Rectangle {
-            visible: hover.containsMouse && graph.points.length
-            x: Math.max(0,Math.min(parent.width-width,graph.px(hover.time)-width/2))
-            y: graph.points.length && graph.balance(hover.time) > 50 ? Math.max(0, graph.height - height) : 0
-            color: graph.colors.text; radius: 6
-            width: label.width+16; height: 25
-            Text {
-                id: label
-                anchors.centerIn: parent; font.pixelSize: 12; color: graph.colors.surface; font.bold: true
-                text: graph.points.length ? Qt.formatDateTime(new Date((graph.now + hover.time*86400)*1000),"ddd hh:mm")
-                      + "   " + graph.balance(hover.time).toFixed(1) + "%" : ""
+            visible: scrub.containsMouse
+            x: scrub.cursorX > scrub.width / 2 ? scrub.cursorX - width - 10 : scrub.cursorX + 10
+            y: 1
+            width: readout.implicitWidth + 20
+            height: readout.implicitHeight + 14
+            color: graph.colors.surface
+            border.color: graph.colors.line
+            radius: 7
+            Column {
+                id: readout
+                anchors.centerIn: parent
+                spacing: 2
+                Text {
+                    font.pixelSize: 11
+                    color: graph.colors.soft
+                    text: Qt.formatDateTime(new Date(scrub.time * 1000), "ddd d MMM hh:mm")
+                          + (scrub.time > graph.summary.checked ? " · Est." : "")
+                }
+                Repeater {
+                    model: scrub.containsMouse ? graph.rows : []
+                    Column {
+                        id: group
+                        required property var modelData
+                        component Reading: Text {
+                            required property string label
+                            required property var points
+                            width: 138
+                            font.pixelSize: 12
+                            text: label
+                            Text {
+                                anchors.right: parent.right
+                                font: parent.font
+                                color: parent.color
+                                text: Pace.percent(Pace.valueAt(parent.points, scrub.time))
+                            }
+                        }
+                        Reading {
+                            label: group.modelData.label
+                            points: group.modelData.points
+                            font.weight: Font.DemiBold
+                            color: graph.colors.accent(label)
+                        }
+                        Repeater {
+                            model: group.modelData.plans.length > 1 ? group.modelData.plans : []
+                            Reading {
+                                required property var modelData
+                                label: "   " + modelData.plan
+                                points: modelData.points
+                                color: graph.colors.text
+                            }
+                        }
+                    }
+                }
             }
         }
     }

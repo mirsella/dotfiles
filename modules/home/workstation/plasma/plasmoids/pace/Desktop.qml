@@ -11,98 +11,61 @@ Item {
     signal refresh()
     Layout.minimumWidth: 236
     Layout.minimumHeight: 164
-
-    component Label: Text {
-        font.pixelSize: 12
-        color: view.colors.text
-        textFormat: Text.PlainText
-        elide: Text.ElideRight
-    }
     ColumnLayout {
         anchors.fill: parent
-        spacing: 4
-        RowLayout {
-            Layout.fillWidth: true
-            Label { text: "Weekly pace"; font.pixelSize: 18; font.weight: Font.DemiBold }
-            Item { Layout.fillWidth: true }
-            Label { text: view.summary.error ? "" : view.summary.remaining.toFixed(1) + "% left"; color: view.colors.soft }
+        spacing: 5
+        Text {
+            text: "Weekly balance"
+            font.pixelSize: 17
+            font.weight: Font.DemiBold
+            color: view.colors.text
         }
-        Label {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        Text {
             visible: !!view.summary.error
-            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
-            text: (view.summary.error || "") + "\nClick to refresh"
-            TapHandler { onTapped: view.refresh() }
-        }
-        RowLayout {
-            visible: !view.summary.error
-            Layout.fillWidth: true
-            spacing: 6
-            Repeater {
-                model: view.summary.pools || []
-                RowLayout {
-                    id: pool
-                    required property var modelData
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    spacing: 4
-                    Label {
-                        text: pool.modelData.provider
-                        color: view.colors.provider(text)
-                        font.weight: Font.DemiBold
-                    }
-                    Label {
-                        text: Math.round(pool.modelData.remaining) + "%"
-                        font.weight: Font.Bold
-                        font.pixelSize: view.width < 310 ? 14 : 16
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: Pace.signed(pool.modelData.delta)
-                        color: view.colors.delta(pool.modelData.delta)
-                        fontSizeMode: Text.HorizontalFit; minimumPixelSize: 10
-                    }
-                }
-            }
+            text: view.summary.error || ""
+            color: view.colors.soft
         }
         Forecast {
-            visible: !view.summary.error
-            Layout.fillWidth: true; Layout.fillHeight: true
-            colors: view.colors
+            summary: view.summary
             compact: true
-            points: view.summary.points || []
-            now: view.now
+            colors: view.colors
+            Layout.fillWidth: true
+            Layout.fillHeight: true
         }
         Repeater {
-            model: view.summary.accounts || []
+            model: view.summary.rows || []
             RowLayout {
                 id: row
                 required property var modelData
-                required property int index
-                Layout.fillWidth: true
-                spacing: 5
-                ResetBadge {
-                    colors: view.colors; provider: row.modelData.provider
-                    number: row.index + 1; implicitWidth: 16
-                }
-                Label {
+                Text {
+                    text: row.modelData.label
+                    font.pixelSize: 12
+                    color: view.colors.accent(row.modelData.label)
                     Layout.fillWidth: true
-                    text: row.modelData.name
-                    font.capitalization: Font.Capitalize; font.weight: Font.DemiBold
+                    elide: Text.ElideRight
                 }
-                Label { text: Pace.countdown(row.modelData.time); color: view.colors.soft }
-                Label {
-                    Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight
-                    text: row.modelData.remaining.toFixed(1) + "%"
+                Text {
+                    text: row.modelData.missing ? "—" : Pace.percent(row.modelData.left)
+                    font.pixelSize: 13
                     font.weight: Font.DemiBold
+                    color: view.colors.text
                 }
-                Label {
-                    Layout.preferredWidth: 55; horizontalAlignment: Text.AlignRight
-                    text: Pace.signed(row.modelData.delta)
-                    color: view.colors.delta(row.modelData.delta)
+                Text {
+                    Layout.preferredWidth: 52
+                    horizontalAlignment: Text.AlignRight
+                    text: row.modelData.missing ? "" : Pace.signed(row.modelData.delta)
+                    color: view.colors.delta(row.modelData.delta || 0)
+                    font.pixelSize: 12
+                }
+                Text {
+                    Layout.preferredWidth: 64
+                    horizontalAlignment: Text.AlignRight
+                    text: row.modelData.reset ? "↻ " + Pace.duration(row.modelData.reset - view.now) : "—"
+                    font.pixelSize: 12
+                    color: view.colors.soft
                 }
             }
         }
     }
+    TapHandler { onTapped: view.refresh() }
 }

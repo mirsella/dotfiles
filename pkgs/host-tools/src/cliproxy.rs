@@ -11,7 +11,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub mod cache;
 pub mod pace;
 mod preference;
 

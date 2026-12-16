@@ -547,14 +547,21 @@ same ready account. For new conversations, choose a Claude policy in the
 [Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
 with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
 effect immediately and persists in `~/.cliproxy-rs/claude-routing.json`.
-By default main and laptop pull the latest choice from each other over SSH.
-`host-tools cliproxy-route-claude --export` only exposes the mode, timestamp
-and originating host. Use `--sync false` to stop both imports and exports on
-this machine, or `--sync true` to reconnect. While a peer is offline, each
-machine keeps working locally. The most recent edit wins on reconnect.
+The laptop starts a two-way SSH sync every minute. Changing the mode or
+turning sync back on triggers an immediate exchange from either host.
+The receiving gateway applies the choice on its next minute tick.
+The newest edit wins, including after a disconnection. The two hosts also
+exchange hourly quota readings and ten-minute success counts for matching
+accounts and plans to estimate your share of usage. `--sync false` disables
+both imports and exports. `--sync true` enables them. `--export` prints the
+shared mode, timestamp and host, or `null` when sync is off.
 
-`cliproxy-route-claude.timer` checks each minute. With no argument, the command
-reapplies the saved policy. `soonest-reset` gives both accounts equal priority
+`cliproxy-route-claude.timer` reapplies the policy locally each minute.
+Auto reserves enough Ultra for the higher of expected demand and steady
+use until the last hour, plus two percentage points. It favors Ultra when
+there's a surplus and Max has more than an hour left, or during Ultra's
+last hour. If only one account is available, it takes new chats.
+`soonest-reset` gives both accounts equal priority
 so CLIProxy picks the earliest reset. Other modes adjust only Howard's priority
 (+1 or −1 relative to Voxride's 0) based on available quota. They use Pace's
 snapshot and CLIProxy's rate-limit headers, querying Claude if the weekly window
