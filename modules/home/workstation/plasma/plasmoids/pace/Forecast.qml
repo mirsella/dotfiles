@@ -218,6 +218,14 @@ Item {
                             font.weight: Font.DemiBold
                             color: graph.colors.accent(label)
                         }
+                        Text {
+                            readonly property string plan: scrub.time > graph.summary.checked
+                                ? Pace.routeAt(group.modelData, scrub.time) : ""
+                            visible: !!plan
+                            text: "   New chats: " + plan
+                            font.pixelSize: 11
+                            color: graph.colors.soft
+                        }
                         Repeater {
                             model: group.modelData.plans.length > 1 ? group.modelData.plans : []
                             Reading {

@@ -45,20 +45,32 @@ along the curve. Between readings, the chart interpolates. If a meter
 is missing, the combined balance stays blank.
 
 **Runs out** predicts when each plan will run out. **Downtime** adds up
-the time when all weekly balances for a provider are empty through the
-end of the chart, including after a refill. **Est. cut**
+the time when weekly or five-hour limits block every plan for a provider
+through the end of the chart, including after a refill. **Est. cut**
 estimates how much less of your usual work would avoid that gap and keep
 Ultra available until its final hour.
 It stays blank when no cut is needed or cutting your usage alone won't
-work. The projection routes your estimated demand as new chats under the
-selected policy. It keeps background usage on the original account and
-respects known five-hour limits. It can't predict future session limits
-or which existing chats you'll continue.
+work. Hover over the forecast to see which Claude plan would get a new
+chat at that time. The graph and estimates use the same simulation. It
+rechecks the selected policy every ten minutes and at caps and resets.
+Other people's usage stays on the original account. Pace uses the last
+two completed ten-minute request counts to estimate your active chat mix,
+then shifts that mix toward the preferred plan over an hour. It switches
+immediately if a plan runs out. This approximates affinity; it can't know
+which chats you'll keep open or which will qualify for a final-hour move.
 
-**You / rest** estimates weekly quota points spent during the sampled
-period. Hover for dates and coverage. Pace compares ten-minute periods
-with successful requests on either workstation to periods when both
-were quiet. It subtracts the quiet rate from active periods. The remainder
+Pace respects reported five-hour caps immediately. It learns how fast each
+Claude plan uses its five-hour allowance relative to its weekly balance
+from paired readings within the same windows. It starts projecting future
+caps once at least two windows cover 50 five-hour points in total. Until
+then it uses only the known window and lets the clock catch up to usage.
+
+**You / rest** splits measured consumption into two shares totaling 100%.
+Hover for the original weekly quota points, dates and coverage. Pace compares
+ten-minute periods with successful requests to quiet periods. In peer mode
+it needs counters from both workstations. Predator uses its own combined
+counters, so clients still using local gateways can count toward "rest".
+Pace subtracts the quiet rate from active periods. The remainder
 can include other users, untracked clients and delayed meter updates.
 Pace needs at least six hours of paired readings, including an hour of
 quiet, in the current cycle. Without a split the forecast treats the
@@ -82,13 +94,18 @@ over 28 days and never changes the measured daily total.
 Auto starts on Max. It uses spare Ultra quota when Max is more than five
 points ahead of its five-hour pace or Ultra resets within a day. In Ultra's
 last hour it favors Ultra and can move a small Max chat on its next turn
-if at least one point would otherwise go unused. A five-hour rejection
-stops that turn. A manual resend can use Ultra. See [CLIProxy](agents.md#cliproxy).
-Every minute the laptop exchanges preferences, hourly readings and the last
-week of ten-minute request counts with main. Routing changes also sync
+if at least one point would otherwise go unused. A Max rejection that
+names the five-hour limit stops that request. A retry can use Ultra.
+See [CLIProxy](agents.md#cliproxy).
+
+In local peer mode the laptop exchanges preferences with main once a minute,
+along with hourly readings and the last week of ten-minute request counts.
+Routing changes also sync
 immediately from either machine. **You / rest** includes both workstations
 and only counts completed intervals covered by both. Hover for the sampled
 period. After a disconnection, the next successful sync fills in missed data.
+In [centralized mode](agents.md#predator-pilot), both applets read Predator's
+report and send changes directly over HTTPS. They don't exchange peer data.
 
 The Claude Platform grant is separate. `secrets/codexbar.yaml` holds the shared CodexBar config
 snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out

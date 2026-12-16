@@ -131,7 +131,7 @@ Rectangle {
                             text: parent.modelData
                             HoverHandler { id: explanation }
                             QQC.ToolTip.visible: explanation.hovered && (text === "Downtime" || text === "Runs out")
-                            QQC.ToolTip.text: text === "Downtime" ? "Total time all plans for this provider are empty." :
+                            QQC.ToolTip.text: text === "Downtime" ? "Total time no plan is usable due to a weekly or five-hour limit." :
                                 "When each plan is expected to run out before reset."
                         }
                     }
@@ -203,13 +203,14 @@ Rectangle {
                                         readonly property var split: sub.modelData.source && sub.modelData.source.split
                                         Caption {
                                             anchors.centerIn: parent
-                                            text: parent.split ? "≈" + Pace.percent(parent.split.mine) + " / " + Pace.percent(parent.split.other) : "—"
+                                            text: Pace.usageSplit(parent.split)
                                             font.pixelSize: 11
                                         }
                                         HoverHandler { id: attribution }
                                         QQC.ToolTip.visible: attribution.hovered && !!split
                                         QQC.ToolTip.text: !split ? "" :
-                                            "Weekly quota used by you / unexplained usage\n" +
+                                            "Share of measured usage · weekly points\nYou " +
+                                            split.mine.toFixed(1) + " · Rest " + split.other.toFixed(1) + "\n" +
                                             Pace.duration(split.seconds) + " sampled · " +
                                             Qt.formatDateTime(new Date(split.from * 1000), "ddd d hh:mm") + " – " +
                                             Qt.formatDateTime(new Date(split.until * 1000), "ddd d hh:mm") +

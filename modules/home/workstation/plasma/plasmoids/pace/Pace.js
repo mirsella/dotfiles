@@ -24,11 +24,6 @@ function account(a, checked, now, start) {
     if (trace[0][0] < first && points[0][0] > first)
         points.unshift([first, valueAt(trace, first)])
     const session = a.limits.session
-    // Max gets 15 minutes (five points) of slack. With no further use,
-    // this is the instant its current five-hour window catches up.
-    const fastUntil = plan === "Max" && session && session.reset <= checked + 18060
-        && session.used > 5 && session.used < 100
-        ? session.reset - (105 - session.used) * 180 : 0
     const details = []
     if (left && session && session.reset > now)
         details.push("5h: " + (100 - session.used).toFixed(0) + "% left")
@@ -38,8 +33,18 @@ function account(a, checked, now, start) {
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
     return { plan, price: a.price, left, delta, reset: week.reset, points, source: a,
-             blocked: session && session.used >= 100 ? session.reset : 0, fastUntil,
              empty: left === 0 ? checked : null, risk: false, details: details.join("   ·   ") }
+}
+
+function personalShare(split) {
+    return split && split.mine + split.other > 0 ? split.mine / (split.mine + split.other) : null
+}
+
+function usageSplit(split) {
+    const share = personalShare(split)
+    if (share === null) return "—"
+    const mine = Math.round(100 * share)
+    return "≈" + mine + "% / " + (100 - mine) + "%"
 }
 
 function rate(a, t) {
@@ -49,7 +54,7 @@ function rate(a, t) {
     const date = new Date(t * 1000)
     const weekend = date.getDay() === 0 || date.getDay() === 6
     const hours = weekend && a.weekend ? a.weekend : a.hourly
-    return (hours ? hours[date.getHours()] : a.daily / 24) / 3600
+    return (hours ? hours[date.getHours()] : (a.daily ?? 0) / 24) / 3600
 }
 
 // Build one demand schedule for all the what-if runs. Background consumption
@@ -59,12 +64,14 @@ function schedule(plans, checked, end) {
     // its sibling already includes the same workload before the switch.
     // Count that partial day in proportion to the hours actually observed.
     const coverage = plans.map(p => Math.min(day, p.source.sampleSeconds ?? day))
-    const longest = Math.max(...coverage)
+    const longest = Math.max(1, ...coverage)
+    const shares = plans.map(p => personalShare(p.source.split) ?? 1)
     const times = new Set([checked, end])
-    for (let t = (Math.floor(checked / 3600) + 1) * 3600; t < end; t += 3600)
+    const interval = plans.length === 2 ? 600 : 3600
+    for (let t = (Math.floor(checked / interval) + 1) * interval; t < end; t += interval)
         times.add(t)
     for (const p of plans)
-        for (const t of [p.reset, p.reset - 3600, p.reset - day, p.blocked, p.fastUntil])
+        for (const t of [p.reset, p.reset - 3600, p.reset - day])
             if (checked < t && t < end) times.add(t)
     const boundaries = Array.from(times).sort((a,b) => a - b)
     const steps = []
@@ -83,8 +90,7 @@ function schedule(plans, checked, end) {
         let mine = 0
         const other = plans.map((p, i) => {
             const r = rate(p.source, t) * coverage[i] / longest
-            const split = p.source.split
-            const share = split ? split.mine / (split.mine + split.other) : 1
+            const share = shares[i]
             mine += r * share * p.price
             return r * (1 - share)
         })
@@ -95,23 +101,41 @@ function schedule(plans, checked, end) {
     return steps.reverse()
 }
 
-// Same new-chat policy as max_priority. The gateway still owns live cooldowns
-// and existing chat affinity, neither of which has a known future duration.
-function route(plans, left, mode, step, t) {
-    const available = i => left[i] > 0 && plans[i].blocked <= t
-    if (plans.length === 1 || !available(1)) return available(0) ? 0 : -1
-    if (!available(0)) return 1
+// Both plans are available. Apply the gateway's new-chat policy to the
+// projected balances and Max window, not today's credential priorities.
+function route(plans, left, mode, step, t, max) {
     const reset = p => p.reset > t ? p.reset : p.reset + 7 * day
     const ultra = reset(plans[0])
     if (mode === "max-first") return 1
     if (mode === "ultra-first") return 0
     if (mode === "soonest-reset") return ultra < reset(plans[1]) ? 0 : 1
     const surplus = left[0] > step.reserve
-    return ultra - t <= 3600 || (surplus && (ultra - t <= day || t < plans[1].fastUntil)) ? 0 : 1
+    const fast = max.used > 5 + Math.max(0, 100 - (max.reset - t) / 180)
+    return ultra - t <= 3600 || (surplus && (ultra - t <= day || fast)) ? 0 : 1
+}
+
+function routeAt(row, t) {
+    if (!row.routes || t < row.routes[0][0] || t >= row.points[row.points.length - 1][0]) return ""
+    for (let i = row.routes.length - 1; i >= 0; --i) {
+        const [start, dest] = row.routes[i]
+        if (start <= t) return dest < 0 ? "Limited" : row.plans[dest].plan
+    }
 }
 
 function simulate(plans, mode, steps, fraction, record) {
     const left = plans.map(p => p.left)
+    const paired = plans.length === 2
+    const windows = plans.map(p => {
+        const s = p.source.limits.session
+        const current = s && s.reset > steps[0].t && s.reset <= steps[0].t + 18060
+        return {used: current ? s.used : 0, reset: current ? s.reset : 0,
+                cost: paired ? p.source.sessionCost || 0 : 0}
+    })
+    const routes = []
+    // Recent successful calls are evidence of ongoing chats, not of their
+    // individual cache sizes. Shift the mix over one hour after a change.
+    const [ultra, max] = plans.map(p => p.source.recentRequests || 0)
+    let ultraShare = paired && ultra + max > 0 ? ultra / (ultra + max) : null
     let downtime = 0
     let short = false
     for (const step of steps) {
@@ -119,16 +143,44 @@ function simulate(plans, mode, steps, fraction, record) {
         // immediately, and keep both sides of each refill at the same time.
         let t = step.t
         while (t < step.until) {
-            const dest = route(plans, left, mode, step, t)
-            const rates = step.other.map((r,i) => r + (dest === i ? step.mine * fraction / plans[i].price : 0))
+            let until = step.until
+            for (const w of windows) {
+                if (w.reset <= t) w.reset = w.used = 0
+                else until = Math.min(until, w.reset)
+            }
+            const ready = left.map((balance, i) => balance > 0 && windows[i].used < 100)
+            const both = paired && ready[0] && ready[1]
+            const dest = both ? route(plans, left, mode, step, t, windows[1])
+                : ready.indexOf(true)
+            if (record && paired && (!routes.length || routes[routes.length - 1][1] !== dest))
+                routes.push([t, dest])
+            const target = dest === 0 ? 1 : 0
+            if (dest < 0) ultraShare = null
+            else if (!both || ultraShare === null) ultraShare = target
+            const rates = step.other.map((r,i) => {
+                if (!ready[i]) return 0
+                const share = i === 0 ? ultraShare : 1 - ultraShare
+                return r + step.mine * fraction * share / plans[i].price
+            })
             const zero = left.map((v,i) => v && rates[i] ? t + v / rates[i] : Infinity)
-            const next = Math.min(step.until, ...zero)
-            if (left.every(v => v === 0)) {
+            const cap = windows.map((w,i) => {
+                if (!w.cost || !rates[i]) return Infinity
+                if (!w.reset) w.reset = t + 18000
+                return t + (100 - w.used) / (rates[i] * w.cost)
+            })
+            const next = Math.min(until, ...zero, ...cap)
+            if (both) {
+                const change = (next - t) / 3600
+                ultraShare += Math.max(-change, Math.min(change, target - ultraShare))
+            }
+            if (dest < 0) {
                 downtime += next - t
                 if (downtime > 1) short = true
             }
             for (let i = 0; i < plans.length; ++i) {
                 const p = plans[i]
+                const w = windows[i]
+                w.used = cap[i] <= next ? 100 : w.used + rates[i] * w.cost * (next - t)
                 left[i] = zero[i] <= next ? 0 : Math.max(0, left[i] - rates[i] * (next - t))
                 if (p.plan === "Ultra" && p.left && !left[i] && next < p.reset - 3601) short = true
                 if (record) {
@@ -140,10 +192,11 @@ function simulate(plans, mode, steps, fraction, record) {
                     if (record) p.points.push([next, 100])
                 }
             }
+            if (short && !record) return { short }
             t = next
         }
     }
-    return { downtime, short }
+    return { downtime, short, routes }
 }
 
 function forecast(row, mode, checked, end) {
@@ -154,18 +207,19 @@ function forecast(row, mode, checked, end) {
     const steps = schedule(plans, checked, end)
     if (plans.length === 2) row.autoTarget = steps[0]
     const result = simulate(plans, mode, steps, 1, true)
+    if (result.routes.length) row.routes = result.routes
     row.downtime = result.downtime
     for (const p of plans)
         p.risk = p.empty !== null && p.empty < p.reset - (p.plan === "Ultra" ? 3601 : 1)
-    if (!result.short || plans.every(p => !p.left) || simulate(plans, mode, steps, 0, false).short) return
-    // Smallest whole-percent cut to personal demand that avoids running out.
-    let lo = 0, hi = 100
-    while (hi - lo > 1) {
-        const cut = Math.floor((lo + hi) / 2)
-        if (simulate(plans, mode, steps, 1 - cut / 100, false).short) lo = cut
-        else hi = cut
+    if (!result.short || plans.every(p => !p.left) || !steps.some(s => s.mine > 0)) return
+    // A larger cut can change which plan hits a five-hour cap first, so
+    // successful cuts aren't necessarily contiguous. Try the smallest first.
+    for (let cut = 1; cut <= 100; ++cut) {
+        if (!simulate(plans, mode, steps, 1 - cut / 100, false).short) {
+            row.cut = cut
+            return
+        }
     }
-    row.cut = hi
 }
 
 function autoValues(rows, now) {
@@ -246,7 +300,7 @@ function summary(report, now) {
     return { rows, checked: report.checked, start, end }
 }
 
-// Reflect the local gateway's live priorities and cooldowns, not just the policy.
+// Reflect the selected gateway's live priorities and cooldowns.
 function preference(report, now) {
     if (!report || now - report.checked > 900) return "—"
     const accounts = report.accounts.filter(a => a.provider === "Claude")

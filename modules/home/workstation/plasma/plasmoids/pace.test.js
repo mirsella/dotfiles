@@ -4,6 +4,9 @@ const fs = require("node:fs")
 const pace = {}
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), pace)
 
+assert.equal(pace.usageSplit({mine: 3.4, other: 1.1}), "≈76% / 24%")
+assert.equal(pace.usageSplit({mine: 0, other: 0}), "—")
+
 const now = 1797285600
 const day = 86400
 function account(plan, used, days, daily) {
@@ -119,14 +122,53 @@ close(tiny.downtime, 2 * day - 20.5 * 3600)
 assert.ok(tiny.cut > 0)
 const blocked = {...fresh, limits: {...fresh.limits, session: {used: 100, reset: now + 3600}}}
 close(at(route("auto", blocked).plans[0], 1 / 24), 19)
+const bothBlocked = pace.summary({checked: now, routing: "auto", accounts: [blocked,
+    {...ultra, limits: {...ultra.limits, session: {used: 100, reset: now + 1500}}}
+]}, now).rows[0]
+assert.equal(bothBlocked.downtime, 1500)
+assert.equal(pace.routeAt(bothBlocked, now), "Limited")
+assert.equal(pace.routeAt(bothBlocked, now + 1500), "Ultra")
+assert.equal(bothBlocked.cut, undefined)
 // At 2h elapsed, 55% used is ten points beyond the 45% threshold.
 // The measured window catches up after 30 minutes on Ultra.
 const fast = {...fresh, limits: {...fresh.limits, session: {used: 55, reset: now + 3 * 3600}}}
 const slack = account("Ultra", 10, 3, 24)
 const paired = (u, m) => pace.summary({checked: now, routing: "auto", accounts: [u, m]}, now).rows[0].plans
 close(at(paired(slack, fresh)[0], 1 / 24), 90)
-close(at(paired(slack, fast)[0], 1 / 24), 89.5)
-close(at(paired(slack, fast)[1], 1 / 24), 99)
+const relief = pace.summary({checked: now, routing: "auto", accounts: [slack, fast]}, now).rows[0]
+assert.equal(pace.routeAt(relief, now + 1799), "Ultra")
+assert.equal(pace.routeAt(relief, now + 1800), "Max")
+// New chats move back right away, ongoing ones keep using some Ultra.
+assert.ok(at(relief.plans[0], 1 / 24) < 89.5)
+assert.ok(at(relief.plans[1], 1 / 24) < 100)
+close(at(relief, 1 / 24), 139)
+const active = paired({...slack, recentRequests: 20}, {...fresh, recentRequests: 20})
+assert.ok(at(active[0], 1 / 24) < 90)
+close(at(active[0], 1 / 24), at(active[0], 2 / 24))
+// A learned 5h cost makes a working Max run hot before hitting its cap.
+const calibrated = {...fresh, sessionCost: 25}
+const forecast = (routing, m) => pace.summary({checked: now, routing, accounts: [slack, m]}, now).rows[0]
+const paced = forecast("auto", calibrated)
+assert.equal(pace.routeAt(paced, now), "Max")
+assert.equal(pace.routeAt(paced, now + 1800), "Ultra")
+assert.equal(pace.routeAt(paced, now + 5 * 3600), "Max")
+const capped = forecast("max-first", calibrated)
+assert.equal(pace.routeAt(capped, now + 3600), "Max")
+assert.equal(pace.routeAt(capped, now + 2.5 * 3600), "Ultra")
+close(at(capped.plans[1], 4 / 24), 96)
+assert.equal(pace.routeAt(capped, now + 5 * 3600), "Max")
+assert.equal(pace.routeAt(capped, now + 3 * day), "")
+close(at(capped, 6 / 24), 134)
+assert.equal(capped.delta, paced.delta)
+// Auto can avoid downtime at 13–15%, then hit a different limit at 16–26%.
+const uneven = [account("Ultra", 85, 39 / 24, 43), account("Max", 32, 29 / 24, 3)]
+uneven[0].limits.session = {used: 53, reset: now + 3600}
+uneven[1].limits.session = {used: 57, reset: now + 3600}
+assert.equal(pace.summary({checked: now, routing: "auto", accounts: [
+    {...uneven[0], sessionCost: 18, recentRequests: 8},
+    {...uneven[1], sessionCost: 7, recentRequests: 10}
+]}, now).rows[0].cut, 13)
+assert.equal(pace.routeAt(forecast("auto", fresh), now + 2 * day), "Ultra")
 close(at(paired(account("Ultra", 10, 1, 24), fresh)[0], 1 / 24), 89)
 close(at(route("auto", fast).plans[0], 0.5), 17)
 const outside = {...openai, split: {mine: 0, other: 10}}
