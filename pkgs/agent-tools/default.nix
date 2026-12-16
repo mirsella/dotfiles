@@ -53,6 +53,7 @@ let
       "-opencode.tool.automation"
       "-opencode.tool.subagent"
       { package = "${opencode-extensions}/share/opencode/t3-tool-filter"; }
+      { package = "${opencode-extensions}/share/opencode/t3-review-reuse"; }
     ];
   });
   serviceEnvironment = writeText "zz-native-agent-tools.conf" ''

@@ -78,7 +78,10 @@ T3 launches its own OpenCode server for providers without `serverUrl`.
 The drop-in installed by `bootstrap-agent-tools` sets their `OPENCODE_CONFIG`
 to the packaged config before every T3 service start. It hides native
 scheduling, delegation, and session/worktree tools in T3. Standalone OpenCode
-keeps those tools and owns the shared queue. Use a separate provider instance
+keeps those tools and owns the shared queue. The packaged config also
+rewrites T3's "every re-check is a new `delegate_task`" rule so review
+re-checks continue the same reviewer thread; the plugin warns in OpenCode's
+log when T3 changes that sentence. Use a separate provider instance
 for external servers. After manually running bootstrap, run
 `systemctl --user daemon-reload`. The first activation needs a full T3 service
 restart when work is idle; an in-app update alone does not run the hook.
@@ -721,8 +724,10 @@ OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.
 tracked under `dotfiles/private_dot_config/opencode/skills/`. Edit the live skill
 files and save them with `chezmoi re-add` after reviewing the shared repository.
 
-`reviews` and `council` name their default reviewers. `finish` passes review
-options through. Round limits include the first review and allow early stopping.
+`reviews` and `council` name their default reviewers and continue the same
+reviewer for re-checks. `council N` sets a target score. `finish` passes
+review options through. Round limits include the first review and allow
+early stopping.
 
 Home Manager links `~/.agents/skills` to the editable OpenCode skills for Codex
 and Hermes. [Codex discovers user skills through that directory](https://developers.openai.com/codex/skills).
