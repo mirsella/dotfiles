@@ -10,7 +10,8 @@ including commits and delegated work.
 
 ## Review and fix
 
-Use a fresh read-only reviewer each round. Honor model and effort overrides.
+Use one read-only reviewer for the first review and its rechecks. Honor
+model and effort overrides.
 By default, the reviewer matches your own model's vendor:
 
 - Claude: `anthropic-grant/claude-opus-5-5` at `xhigh`. If it fails, report
@@ -20,21 +21,54 @@ By default, the reviewer matches your own model's vendor:
 
 A wait timeout alone doesn't mean the delegate failed.
 
-Give the reviewer the intent, diff and check results. Ask them to inspect
-the code and its callers for concrete regressions. Verify findings yourself,
-fix defects at their source and skip nits. Reuse valid results and run
-focused checks for fixes plus any checks the repository requires.
+Give the reviewer the intent, out-of-scope areas, check results and the
+diff, telling them to read untracked files too and start no subagents.
+Ask them to:
+
+- Inspect the code and its callers for concrete regressions, skipping style
+  unless it hides a bug.
+- Flag code, guards and tests the intent doesn't need, and say whether to
+  delete, trim or fold them.
+- Ask for a new test only when they can name the realistic regression it
+  would catch and why existing checks miss it.
+- Return `APPROVE` or `CHANGES`, then findings with stable IDs, each marked
+  `blocker` (intended case broken), `should` (a real bug callers will hit)
+  or `nit`.
+
+Verify each finding and its severity yourself. Rare cases, other paths and
+bare requests for tests are nits whatever their label. Skip nits. Dispute
+wrong findings with evidence. Fix real defects at their source with the
+smallest change, preferring to delete or narrow code over adding helpers,
+caches or options. Prove each fix with a repro, a throwaway test or a
+runtime check, and keep a new test only if it meets the repository's bar.
+Reuse valid results and run focused checks for fixes plus any checks the
+repository requires. If review fixes start growing the diff noticeably,
+stop and check with the user.
 
 ## Rounds
 
-Stop when the work looks sound. A requested count is the maximum, including
-the first review. Without a limit, aim for three rounds or fewer and go up
-to six only if substantive defects keep surfacing.
+Stop when, by your own severity check, no `blocker` or `should` remains
+open and you have no concern of your own. A requested count is the
+maximum, including the first review. Without a limit, aim for three rounds
+or fewer and go up to six only if substantive defects keep surfacing.
 
-Decide whether to recheck without asking the user. Focus rechecks on
-behavior changes and open issues. Verify small, clear fixes yourself. Ask
-only about decisions that need the user's judgment. If correctness remains
-uncertain, explain why and leave the work unlanded.
+Decide whether to recheck without asking the user. Skip a recheck when the
+last round returned only nits or your fixes only touched docs, comments,
+formatting or redundant tests. Verify small, clear fixes yourself. Send a
+recheck to the same reviewer: continue a `delegate_task` reviewer with
+`t3_thread_send` to its `childThreadId`, or resume a native subagent. This
+replaces T3's rule that each re-check is a new `delegate_task`. Give a
+recheck what you fixed or disputed and the diff since that round. Start a
+fresh reviewer when the scope changed, the reviewer seems anchored or it
+can't be continued, and give it the full brief and diff, the previous
+findings and your responses. Ask the reviewer to focus on
+changed code and open findings and to mark each earlier ID `resolved` or
+`still open`.
+
+Reaching the round limit is not approval. If a `blocker` or `should` you
+couldn't refute stays open or correctness remains uncertain, give both
+sides in a few lines, leave the work unlanded and let the user decide. Ask
+only about decisions that need the user's judgment.
 
 ## Report
 

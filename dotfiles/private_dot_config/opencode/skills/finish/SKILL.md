@@ -19,7 +19,9 @@ stage before moving on.
    the affected code before rechecking it. Share one review limit through
    landing.
 4. Finish any remaining in-scope work you can do before landing or handing
-   back. Verify the final state, reusing valid checks.
+   back. Verify the final state, reusing valid checks. Prove each change
+   directly with a before and after repro, repository checks or a run of
+   the app. Delete throwaway tests unless they meet the repository's bar.
 5. `land`: Land even if optional follow-ups remain. If cleanup is incomplete,
    review couldn't run, correctness is uncertain or a required check hasn't
    passed, leave the work unlanded and report the blocker.
