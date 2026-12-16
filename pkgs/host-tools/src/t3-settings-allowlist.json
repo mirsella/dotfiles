@@ -96,6 +96,7 @@
     "speechTranslateToEnglish": true,
     "voiceShortcutMode": true,
     "githubStarPromptDismissed": true,
+    "labsWarningAccepted": true,
     "htmlPreviewWidth": true,
     "sideThreadOpenTarget": true,
     "threadPopoutWindowsEnabled": true,
