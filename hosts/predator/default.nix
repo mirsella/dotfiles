@@ -6,6 +6,7 @@
     ./storage-alerts.nix
     ./trash.nix
     ./hermes
+    ./cliproxy.nix
     ./messaging-mcp.nix
     ../../modules/nixos/healthchecks.nix
     ../../modules/nixos/storage.nix

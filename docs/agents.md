@@ -492,6 +492,37 @@ write tools also require interactive approval from the MCP client.
 
 ### CLIProxy
 
+#### Predator pilot
+
+Predator runs a separate system service on `127.0.0.1:8317`. It has its own
+`cliproxy` user, private state in `/var/lib/cliproxy/.cliproxy-rs`, separate
+main and laptop client keys, and a management key that stays on the server.
+`cliproxy-health.timer` checks the local listener every minute. A failed
+probe retries before restarting the gateway and notifying the operator.
+`cliproxy-pace.timer` collects quotas and updates priority once the linked
+Max credential exists. It does not exchange preferences with the desktops.
+
+During the pilot, leave the production logins and refresh timers on their
+current hosts. Test with short-lived access credentials only. Never copy a
+refresh grant while another process can rotate it. Use a short-lived SSH
+forward on an unused port, for example
+`ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18317:127.0.0.1:8317 predator`.
+Check `curl -fsS http://127.0.0.1:18317/healthz` and close the forward when
+done. A permanent SSH session blocks the nightly idle check. Health only
+checks the listener, not the availability of any subscription.
+
+For a recovery shell on either workstation, these commands use the native
+logins for one new session without changing running clients or their settings:
+
+```sh
+env -u OPENAI_BASE_URL -u OPENAI_API_KEY -u CODEX_API_KEY \
+  ~/.local/bin/codex -c 'model_provider="openai"'
+env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+  ~/.local/bin/claude --setting-sources ''
+```
+
+#### Workstations
+
 On main and laptop, `cliproxy.service` starts at login. Open
 [Machine Room](http://localhost/) or the [dashboard](http://localhost/cliproxy/)
 on that workstation. Proton Pass stores the dashboard password under
@@ -557,10 +588,22 @@ both imports and exports. `--sync true` enables them. `--export` prints the
 shared mode, timestamp and host, or `null` when sync is off.
 
 `cliproxy-route-claude.timer` reapplies the policy locally each minute.
-Auto reserves enough Ultra for the higher of expected demand and steady
-use until the last hour, plus two percentage points. It favors Ultra when
-there's a surplus and Max has more than an hour left, or during Ultra's
-last hour. If only one account is available, it takes new chats.
+Auto sends new chats to Max by default. It reserves the higher of forecast
+and steady Ultra demand until Ultra's final hour, plus two percentage points.
+It spends any surplus when Ultra resets within 24 hours or Max runs more
+than five points ahead of its five-hour pace (over 45% used after two hours).
+Ultra takes priority in its last hour. If only one account is available,
+it takes new chats.
+
+Only Auto can override a ready Max binding. In Ultra's final hour, if at
+least one weekly point looks likely to expire unused, the timer gives
+CLIProxy a transfer permit for up to 90 seconds. It expires by reset or
+when the reading is six minutes old. The local scheduler patch can move
+one chat per minute per gateway on its next generation request. It skips
+retries, forks and subagents. To limit cache rebuilds it accepts requests
+up to 256 KiB, or 1 MiB with at least three points to spare. Request size
+is a proxy for cache cost. Auto never moves a ready Ultra chat back to Max.
+
 `soonest-reset` gives both accounts equal priority
 so CLIProxy picks the earliest reset. Other modes adjust only Howard's priority
 (+1 or −1 relative to Voxride's 0) based on available quota. They use Pace's

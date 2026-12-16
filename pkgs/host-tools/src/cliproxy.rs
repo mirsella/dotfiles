@@ -46,7 +46,7 @@ fn key(keys: &str, prefix: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn prepare(dir: &Path) -> Result<String> {
+fn prepare(dir: &Path, server: bool) -> Result<String> {
     let auth = dir.join("auth");
     fs::create_dir_all(&auth)?;
     for path in [dir, &auth] {
@@ -59,22 +59,31 @@ fn prepare(dir: &Path) -> Result<String> {
             !config.try_exists()?,
             "refusing to replace existing CLIProxy credentials"
         );
-        let keys = format!(
+        let mut keys = format!(
             "CLIPROXY_PORT=8317\nCLIPROXY_CLIENT_KEY=sk-{}\nCLIPROXY_MANAGEMENT_KEY={}\n",
             secret()?,
             secret()?
         );
+        if server {
+            keys.push_str(&format!("CLIPROXY_LAPTOP_KEY=sk-{}\n", secret()?));
+        }
         util::atomic_write(&keys_path, keys.as_bytes())?;
     }
     let keys = util::read(keys_path)?;
     let client = key(&keys, "CLIPROXY_CLIENT_KEY=")?;
     let management = key(&keys, "CLIPROXY_MANAGEMENT_KEY=")?;
+    let mut clients = vec![client.clone()];
+    if server {
+        let laptop = key(&keys, "CLIPROXY_LAPTOP_KEY=")?;
+        ensure!(client != laptop, "CLIProxy client keys must be distinct");
+        clients.push(laptop);
+    }
     // CLIProxy hashes the management secret in place. Preserve dashboard edits.
     if !config.try_exists()? {
         let settings = json!({
             "config-version": 8,
             "server": {"host":"127.0.0.1","port":8317},
-            "access": {"api-keys":[client]},
+            "access": {"api-keys":clients},
             "management": {"secret-key":management},
             "oauth": {"auth-dir":auth},
             "routing": {
@@ -86,13 +95,29 @@ fn prepare(dir: &Path) -> Result<String> {
         });
         util::atomic_write(&config, serde_yaml::to_string(&settings)?.as_bytes())?;
     }
-    util::atomic_write(&dir.join("client-key"), client.as_bytes())?;
+    if server {
+        let settings: Value = serde_yaml::from_str(&util::read(&config)?)?;
+        ensure!(
+            settings["server"]["host"] == "127.0.0.1"
+                && settings["server"]["port"] == 8317
+                && settings["oauth"]["auth-dir"] == json!(auth)
+                && settings["management"]["allow-remote"] != true
+                && settings["remote-management"]["allow-remote"] != true
+                && settings["access"]["api-keys"] == json!(clients),
+            "unexpected CLIProxy server listener, remote management, client keys or credential directory"
+        );
+    } else {
+        util::atomic_write(&dir.join("client-key"), client.as_bytes())?;
+    }
     Ok(management)
 }
 
-pub fn init() -> Result<()> {
+pub fn init(server: bool) -> Result<()> {
     let home = home()?;
-    let key = prepare(&home.join(".cliproxy-rs"))?;
+    let key = prepare(&home.join(".cliproxy-rs"), server)?;
+    if server {
+        return Ok(());
+    }
     // An unrelated T3 settings conflict must not take the gateway offline.
     if let Err(e) =
         t3_settings::configure_cliproxy(&t3_settings::resolve_base_dir(&home, None), URL, &key)
@@ -382,13 +407,29 @@ mod tests {
     #[test]
     fn restart_preserves_account_keys_and_dashboard_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let key = prepare(dir.path())?;
+        let key = prepare(dir.path(), false)?;
         let config = dir.path().join("config.yaml");
         fs::write(&config, "edited")?;
-        assert_eq!(prepare(dir.path())?, key);
+        assert_eq!(prepare(dir.path(), false)?, key);
         assert_eq!(util::read(config)?, "edited");
         fs::remove_file(dir.path().join("keys.env"))?;
-        assert!(prepare(dir.path()).is_err());
+        assert!(prepare(dir.path(), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn server_has_separate_clients_and_refuses_a_public_listener() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let management = prepare(dir.path(), true)?;
+        let path = dir.path().join("config.yaml");
+        let mut config: Value = serde_yaml::from_str(&util::read(&path)?)?;
+        let clients = &config["access"]["api-keys"];
+        assert_ne!(clients[0], clients[1]);
+        assert_ne!(clients[0], management);
+        assert_eq!(prepare(dir.path(), true)?, management);
+        config["server"]["host"] = json!("0.0.0.0");
+        fs::write(&path, serde_yaml::to_string(&config)?)?;
+        assert!(prepare(dir.path(), true).is_err());
         Ok(())
     }
 }

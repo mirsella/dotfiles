@@ -85,12 +85,12 @@ fn check_idle(user: &str) -> Result<()> {
             "-Hnt",
             "state",
             "established",
-            "( sport = :22 or sport = :80 or sport = :443 or sport = :4096 or sport = :14096 )",
+            "( sport = :22 or sport = :80 or sport = :443 or sport = :4096 or sport = :14096 or sport = :8317 )",
         ],
     )?;
     ensure!(
         connections.trim().is_empty(),
-        "SSH or web clients are connected"
+        "SSH, web or CLIProxy clients are connected"
     );
     let load: f64 = util::read("/proc/loadavg")?
         .split_whitespace()

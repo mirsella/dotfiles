@@ -122,7 +122,7 @@
           system = "x86_64-linux";
           overlays = [ inputs.rust-overlay.overlays.default ];
         };
-      in nixpkgs.lib.genAttrs [ "telegram-mcp" ] (name: workstationPkgs.callPackage (./pkgs + "/${name}") { });
+      in nixpkgs.lib.genAttrs [ "telegram-mcp" "cliproxy" ] (name: workstationPkgs.callPackage (./pkgs + "/${name}") { });
       pkgs = import nixpkgs {
         system = "x86_64-linux";
         inherit overlays;

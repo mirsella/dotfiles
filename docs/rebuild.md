@@ -25,8 +25,8 @@ nix copy --no-check-sigs --to 'ssh://predator?remote-program=sudo nix-store' "$t
 ssh predator "sudo predator-boot switch $toplevel"
 ```
 
-Packages listed in `workstationBuilt` in `flake.nix` (Telegram MCP, whose
-generated TL crate needs more than 3.4 GB in rustc) come from the separate
+Packages listed in `workstationBuilt` in `flake.nix` (CLIProxy and Telegram
+MCP, whose generated TL crate needs more than 3.4 GB in rustc) come from the separate
 `nixpkgs-workstation-built` input. The daily upgrade keeps that input locked,
 so it reuses their copied store paths instead of rebuilding them.
 
@@ -44,7 +44,7 @@ requires the existing Hermes backup service to publish a verified backup.
 The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
 container images such as Immich.
 The timer starts checking at 01:00 local time. It waits until there are no
-logins, active SSH or web connections, active Hermes work, heavy load, or running
+logins, active SSH, web or CLIProxy connections, active Hermes work, heavy load, or running
 backups or storage maintenance. The build takes over two hours on Predator, so
 it must start in an idle slot before 04:00. Activation waits for an idle slot
 from 04:00 to 07:00. Each check also needs 30 GiB free on root. Without an
@@ -52,7 +52,9 @@ idle slot or free space before the build, the run skips the day; after the
 build, it fails. The idle check runs before the build, after the build, and
 again after any pre-switch Hermes backup. A failed run, but not a skipped one,
 emails its recent log through `failure-alert@`.
-A successful switch restarts affected services without rebooting. A new
+A successful switch restarts affected services without rebooting. CLIProxy
+stays running across switches. After a gateway update, drain active requests
+before `sudo systemctl restart cliproxy` on Predator. A new
 kernel or initrd takes effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful
 switch. Until the dedicated ping URL is installed from the `nixos-upgrade`

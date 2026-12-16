@@ -59,7 +59,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Prepare local CLIProxy credentials and the T3 usage source.
-    CliproxyInit,
+    CliproxyInit {
+        /// Isolated gateway with separate client keys and no desktop settings.
+        #[arg(long)]
+        server: bool,
+    },
     /// Print the linked Claude account's five-hour reset as Unix seconds.
     CliproxyClaudeReset,
     /// Set Claude's policy for new sessions, or reconcile the saved choice.
@@ -368,7 +372,7 @@ fn run() -> Result<()> {
         ),
         Commands::AdbStatus { serial, json } => adb::status(&serial, json),
         Commands::DeployPlan { flake } => deploy_plan::run(&flake),
-        Commands::CliproxyInit => cliproxy::init(),
+        Commands::CliproxyInit { server } => cliproxy::init(server),
         Commands::CliproxyClaudeReset => cliproxy::pace::claude_reset(),
         Commands::CliproxyRouteClaude {
             mode,
