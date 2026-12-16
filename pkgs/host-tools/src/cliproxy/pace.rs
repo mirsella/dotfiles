@@ -239,6 +239,37 @@ impl Limits {
         );
         Ok(week)
     }
+
+    fn available(&self, now: i64) -> Result<Option<Window>> {
+        let week = self.current_week(now)?;
+        let blocked = self
+            .session
+            .is_some_and(|s| s.used >= 100. && s.reset > now);
+        Ok((week.used < 100. && !blocked).then_some(week))
+    }
+
+    fn max_running_fast(&self, now: i64) -> bool {
+        self.session.is_some_and(|s| {
+            let remaining = s.reset - now;
+            // Five points of slack (15 minutes) absorb short initial bursts.
+            (1..=5 * HOUR + 60).contains(&remaining)
+                && s.used > 100. * (1. - remaining.min(5 * HOUR) as f64 / (5 * HOUR) as f64) + 5.
+        })
+    }
+
+    fn merge_session(&mut self, file: &Value, now: i64) {
+        if let Some(s) = quota_signal(file, "5h", now)
+            && s.reset <= now + 5 * HOUR + 60
+            && (0.0..=100.0).contains(&s.used)
+            && self.session.is_none_or(|old| {
+                old.reset <= now
+                    || s.used >= 100.
+                    || ((s.reset - old.reset).abs() <= 60 && s.used > old.used)
+            })
+        {
+            self.session = Some(s);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
@@ -260,24 +291,18 @@ fn max_priority(
     now: i64,
     pattern: Option<&Pattern>,
 ) -> Result<i64> {
-    let available_until = |limits: &Limits| -> Result<Option<i64>> {
-        let week = limits.current_week(now)?;
-        let blocked = limits
-            .session
-            .is_some_and(|s| s.used >= 100.0 && s.reset > now);
-        Ok((week.used < 100.0 && !blocked).then_some(week.reset))
-    };
-    Ok(match (available_until(max)?, available_until(other)?) {
+    Ok(match (max.available(now)?, other.available(now)?) {
         (None, None) => 0,
         (None, Some(_)) => -1,
-        (Some(a), Some(b)) if mode == Routing::Auto => {
-            // Reserve enough for the entire shared account until its final
-            // hour. Spend a surplus only when it also beats the even target.
-            let until = b - HOUR;
+        (Some(_), Some(ultra)) if mode == Routing::Auto => {
+            // Max is personal. Only spend shared headroom to relieve a fast
+            // five-hour window or to avoid wasting Ultra's last day.
+            let until = ultra.reset - HOUR;
             let even = 100. * (until - now).max(0) as f64 / (7 * DAY - HOUR) as f64;
             let reserve = pattern.map_or(even, |p| even.max(p.demand(now, until)));
-            let left = 100. - other.current_week(now)?.used;
-            if now >= until || (a > now + HOUR && left > reserve + 2.) {
+            let surplus = 100. - ultra.used > reserve + 2.;
+            if now >= until || (surplus && (ultra.reset <= now + DAY || max.max_running_fast(now)))
+            {
                 -1
             } else {
                 1
@@ -286,6 +311,36 @@ fn max_priority(
         (Some(_), Some(_)) if mode == Routing::UltraFirst => -1,
         _ => 1,
     })
+}
+
+// A change of priority alone never moves a bound session. Issue a short
+// permit only with a fresh forecast and both plans available. Request bytes
+// are a cost proxy, not a conversion from tokens to subscription points.
+fn transfer_permit(
+    now: i64,
+    checked: i64,
+    max: &Limits,
+    other: &Limits,
+    target: &str,
+    pattern: &Pattern,
+) -> Result<Option<Value>> {
+    let (Some(_), Some(ultra)) = (max.available(now)?, other.available(now)?) else {
+        return Ok(None);
+    };
+    if !(0..360).contains(&(now - checked)) || ultra.reset > now + HOUR {
+        return Ok(None);
+    }
+    let unused = 100. - ultra.used - pattern.demand(now, ultra.reset);
+    if unused < 1. {
+        return Ok(None);
+    }
+    let max_bytes = if unused >= 3. {
+        1024 * 1024
+    } else {
+        256 * 1024
+    };
+    Ok(Some(json!({"target":target, "reset":ultra.reset,
+        "expires":ultra.reset.min(now + 90).min(checked + 360), "max_bytes":max_bytes})))
 }
 
 fn claude_limits(body: &Value) -> Result<Limits> {
@@ -743,28 +798,59 @@ fn apply_priority(dir: &std::path::Path, mode: Routing, interactive: bool) -> Re
             );
             limits = gateway.claude_usage(file)?;
         }
-        if let Some(session) = quota_signal(file, "5h", now).filter(|s| s.used >= 100.0) {
-            limits.session = Some(session);
-        }
+        limits.merge_session(file, now);
         Ok(limits)
     };
+    let mut permit = None;
     let priority = match mode {
         Routing::SoonestReset => 0,
         _ => {
-            let pattern = cached_row(&snapshot, other, now)
+            let row = cached_row(&snapshot, other, now);
+            let pattern = row
                 .filter(|row| row["hourly"].is_array())
                 .map(|row| serde_json::from_value::<Pattern>(row.clone()))
                 .transpose()?;
-            max_priority(mode, &limits(max)?, &limits(other)?, now, pattern.as_ref())?
+            let personal = limits(max)?;
+            let shared = limits(other)?;
+            let priority = max_priority(mode, &personal, &shared, now, pattern.as_ref())?;
+            if mode == Routing::Auto
+                && priority == -1
+                && max["unavailable"] != true
+                && other["unavailable"] != true
+                && cached_row(&snapshot, max, now).is_some_and(|r| r["plan"] == "Max")
+                && row.is_some_and(|r| r["plan"] == "Ultra")
+                && let Some(pattern) = &pattern
+            {
+                permit = transfer_permit(
+                    now,
+                    snapshot["report"]["checked"]
+                        .as_i64()
+                        .context("missing meter timestamp")?,
+                    &personal,
+                    &shared,
+                    other["id"]
+                        .as_str()
+                        .context("missing Ultra credential ID")?,
+                    pattern,
+                )?;
+            }
+            priority
         }
     };
-    if max["priority"].as_i64().unwrap_or(0) != priority {
+    // The management listing omits custom metadata. Explicitly revoke a
+    // previous permit even if a manual mode keeps the same priority.
+    let mirror: Value = util::load_json(&dir.join("auth/claude-native.json"))?;
+    let permit = permit.unwrap_or(Value::Null);
+    if max["priority"].as_i64().unwrap_or(0) != priority || mirror["pace_transfer"] != permit {
         gateway
             .agent
             .patch(format!("{URL}/v8/management/credentials/fields"))
             .header("Authorization", &gateway.bearer)
-            .send_json(json!({"name":max["name"], "priority":priority}))?;
-        eprintln!("CLIProxy: changed Claude Max priority to {priority}");
+            .send_json(json!({"name":max["name"], "priority":priority, "pace_transfer":permit}))?;
+        eprintln!(
+            "CLIProxy: Max priority {priority}, final-hour transfer permitted: {}",
+            !permit.is_null()
+        );
     }
     Ok(priority)
 }
@@ -807,10 +893,11 @@ fn print_report(dir: &std::path::Path, mut report: Value, files: &[Value], now: 
         row["cooling"] = json!(file["unavailable"] == true);
         row["native"] = json!(file["name"] == "claude-native.json");
         if row["unavailable"] != true {
-            for (period, name) in [("5h", "session"), ("7d", "weekly")] {
-                if let Some(w) = quota_signal(file, period, now).filter(|w| w.used >= 100.) {
-                    row["limits"][name] = json!(w);
-                }
+            let mut limits: Limits = serde_json::from_value(row["limits"].clone())?;
+            limits.merge_session(file, now);
+            row["limits"]["session"] = json!(limits.session);
+            if let Some(w) = quota_signal(file, "7d", now).filter(|w| w.used >= 100.) {
+                row["limits"]["weekly"] = json!(w);
             }
         }
     }
@@ -952,6 +1039,76 @@ mod tests {
             max_priority(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?,
             -1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn max_five_hour_pace_only_borrows_ultra_surplus() -> Result<()> {
+        let week = |used| Limits {
+            weekly: Some(Window {
+                used,
+                reset: 3 * DAY,
+            }),
+            ..Default::default()
+        };
+        let mut max = week(40.);
+        let auto = |m: &Limits, u: &Limits, t| max_priority(Routing::Auto, m, u, t, None);
+        let ultra = week(10.);
+        assert_eq!(auto(&max, &ultra, 0)?, 1);
+        max.session = Some(Window {
+            used: 40.,
+            reset: 3 * HOUR,
+        });
+        assert_eq!(auto(&max, &ultra, 0)?, 1);
+        let file = json!({"quota":{"signals":{
+            "Anthropic-Ratelimit-Unified-5h-Reset":(3 * HOUR).to_string(),
+            "Anthropic-Ratelimit-Unified-5h-Utilization":"0.60"
+        }}});
+        max.merge_session(&file, 0);
+        assert_eq!(auto(&max, &ultra, 0)?, -1);
+        assert_eq!(auto(&max, &week(80.), 0)?, 1);
+        assert_eq!(auto(&max, &ultra, HOUR)?, 1);
+        assert_eq!(auto(&max, &ultra, 3 * HOUR)?, 1);
+        assert_eq!(max_priority(Routing::MaxFirst, &max, &ultra, 0, None)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn final_hour_transfer_needs_fresh_unused_capacity() -> Result<()> {
+        let rate = Pattern {
+            daily: 48.,
+            seconds: DAY,
+            hourly: [2.; 24],
+            weekend: None,
+        };
+        let mut max = Limits {
+            weekly: Some(Window {
+                used: 20.,
+                reset: DAY,
+            }),
+            ..Default::default()
+        };
+        let permit = |max: &Limits, checked, used, reset| {
+            let ultra = Limits {
+                weekly: Some(Window { used, reset }),
+                ..Default::default()
+            };
+            transfer_permit(0, checked, max, &ultra, "shared", &rate)
+        };
+        assert!(permit(&max, 0, 0., HOUR + 1)?.is_none());
+        assert!(permit(&max, -360, 0., HOUR)?.is_none());
+        assert!(permit(&max, 0, 97.1, HOUR)?.is_none());
+        let small = permit(&max, 0, 97., HOUR)?.unwrap();
+        assert_eq!(small["max_bytes"], 256 * 1024);
+        assert_eq!(small["expires"], 90);
+        let big = permit(&max, 0, 90., 30)?.unwrap();
+        assert_eq!(big["max_bytes"], 1024 * 1024);
+        assert_eq!(big["expires"], 30);
+        max.session = Some(Window {
+            used: 100.,
+            reset: HOUR,
+        });
+        assert!(permit(&max, 0, 0., HOUR)?.is_none());
         Ok(())
     }
 

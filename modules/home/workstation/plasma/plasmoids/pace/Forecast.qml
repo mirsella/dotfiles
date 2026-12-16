@@ -18,15 +18,15 @@ Item {
     readonly property var levels: [0, 50, 100, ceiling]
     function px(t) { return inset + span * (t - start) / (end - start) }
     function py(left) { return (compact ? 5 : 10) + depth * (1 - left / ceiling) }
-    function ticks() {
-        if (compact || !rows.length) return []
+    readonly property var midnights: ticks(0)
+    function ticks(hour) {
+        if (!rows.length) return []
         const times = []
         const date = new Date(start * 1000)
-        date.setHours(0, 0, 0, 0)
+        date.setHours(hour, 0, 0, 0)
         for (; date.getTime() < end * 1000; date.setDate(date.getDate() + 1)) {
             const t = date.getTime() / 1000
-            if (t >= start && (!times.length || px(t) - px(times[times.length - 1]) >= 42))
-                times.push(t)
+            if (t >= start) times.push(t)
         }
         return times
     }
@@ -50,7 +50,15 @@ Item {
                 c.lineTo(graph.inset + graph.span, graph.py(left))
                 c.stroke()
             }
+            for (const midnight of graph.midnights) {
+                const x = Math.floor(graph.px(midnight)) + 0.5
+                c.beginPath()
+                c.moveTo(x, graph.py(graph.ceiling))
+                c.lineTo(x, graph.py(0))
+                c.stroke()
+            }
             const nowX = graph.px(graph.summary.checked)
+            c.strokeStyle = graph.colors.soft
             c.beginPath()
             c.moveTo(nowX, graph.py(graph.ceiling))
             c.lineTo(nowX, graph.py(0))
@@ -115,7 +123,7 @@ Item {
         }
     }
     Repeater {
-        model: graph.ticks()
+        model: graph.compact ? [] : graph.ticks(12)
         Text {
             required property real modelData
             x: graph.px(modelData) - width / 2

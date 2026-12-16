@@ -1,0 +1,126 @@
+--- a/crates/cpa-server/src/dispatch.rs
++++ b/crates/cpa-server/src/dispatch.rs
+@@ -1072,4 +1072,5 @@
+         session_parent: session.parent,
+         session_fork: session.fork,
++        generation_bytes: (call.operation == Operation::Generate).then_some(call.body.len()),
+         exclude: pinned_exclusion.clone(),
+         ..Selection::default()
+--- a/crates/cpa-server/src/runtime.rs
++++ b/crates/cpa-server/src/runtime.rs
+@@ -1296,4 +1296,6 @@
+     /// The session forked from `session_parent` (inherits its binding).
+     pub session_fork: bool,
++    /// Local Pace: request size bounds the cost of rebuilding a warm Claude cache.
++    pub generation_bytes: Option<usize>,
+     /// A request without an explicit session, for the LCP matcher (Go `pickLCP`). Set
+     /// only with session affinity on; it then decides the binding instead of `session`.
+--- a/crates/cpa-server/src/scheduler.rs
++++ b/crates/cpa-server/src/scheduler.rs
+@@ -706,4 +706,5 @@
+     /// Session affinity bindings (Go `SessionAffinitySelector.cache`).
+     affinity: crate::affinity::Cache,
++    last_pace_move: Option<Instant>,
+     /// Bindings of requests without an explicit session (Go
+     /// `SessionAffinitySelector.matcher`).
+@@ -997,2 +998,36 @@
++    // Pace grants a short, revocable exception on Max only. Never invalidate
++    // idle sessions, move a retry, or select outside the ready candidate set.
++    fn pace_move<'a>(
++        &mut self,
++        bound: &Credential,
++        candidates: &[(&'a Credential, &str)],
++        selection: &Selection,
++        ranks: &Ranks<'_>,
++        now: Instant,
++    ) -> Option<&'a Credential> {
++        let permit = bound.metadata.get("pace_transfer")?;
++        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
++        let reset = permit["reset"].as_u64()?;
++        let expires = permit["expires"].as_u64()?;
++        if bound.provider != "claude"
++            || priority(bound) != -1
++            || selection.session_fork
++            || selection.retry_round != 0
++            || !selection.exclude.is_empty()
++            || selection.generation_bytes? as u64 > permit["max_bytes"].as_u64()?.min(1024 * 1024)
++            || !(wall < expires && expires <= wall + 90 && expires <= reset && reset <= wall + 3600)
++            || self.last_pace_move.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60))
++        {
++            return None;
++        }
++        let id = permit["target"].as_str()?;
++        let &(target, _) = candidates.iter().find(|(c, _)| c.id == id && c.provider == "claude")?;
++        if priority(target) != 0 || ranks(target).exhausted {
++            return None;
++        }
++        self.last_pace_move = Some(now);
++        Some(target)
++    }
++
+     /// [`Self::pick_ranked`], with the LCP binding of a request without an explicit
+     /// session (Go `pickLCP`): its session identity, lineage and access generation.
+@@ -1014,4 +1049,8 @@
+                 && let Some((c, _)) = candidates.iter().find(|(c, _)| c.id == found.auth)
+             {
++                if let Some(target) = self.pace_move(c, candidates, selection, ranks, now) {
++                    let bound = self.lcp.bind(&namespace, request.prepared(), &target.id, now);
++                    return Some((target, bound));
++                }
+                 return Some((c, Some(found)));
+             }
+@@ -1056,4 +1095,5 @@
+         };
+         let picked = match reuse {
++            Some(c) if !subagent => self.pace_move(c, candidates, selection, ranks, now).unwrap_or(c),
+             Some(c) => c,
+             None => self.pick_unbound(candidates, selection, policy.strategy, ranks)?,
+--- a/crates/cpa-server/tests/scheduler_attempts.rs
++++ b/crates/cpa-server/tests/scheduler_attempts.rs
+@@ -188,3 +188,46 @@
+ #[tokio::test]
++async fn pace_moves_only_a_small_bound_chat_with_a_live_final_hour_permit() {
++    use cpa_server::runtime::Selection;
++    use serde_json::json;
++    use std::time::{Duration, SystemTime};
++    let policy = Policy {
++        session_affinity: true,
++        session_affinity_ttl: Duration::from_secs(3600),
++        ..Policy::default()
++    };
++    let fixture = Fixture::new(Mode::Quota, &[json!({"priority":1}), json!({})], policy).await;
++    let store = fixture.rt.store();
++    let pick = |session: &str, bytes| {
++        let mut selection = Selection::new("claude", "claude-sonnet-5");
++        selection.session = Some(session.into());
++        selection.generation_bytes = bytes;
++        store.select(selection).unwrap().credential.id.clone()
++    };
++    assert_eq!(pick("one", Some(100)), "a");
++    assert_eq!(pick("two", Some(100)), "a");
++    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
++    let permit = |expires, reset| {
++        let mut max = (*store.get("a").unwrap()).clone();
++        max.metadata.insert("priority".into(), json!(-1));
++        max.attributes.insert("priority".into(), "-1".into());
++        max.metadata.insert("pace_transfer".into(), json!({
++            "target":"b", "expires":expires, "reset":reset, "max_bytes":1024
++        }));
++        store.reconcile(vec![max, (*store.get("b").unwrap()).clone()]);
++    };
++    permit(now - 1, now + 300);
++    assert_eq!(pick("one", Some(100)), "a");
++    assert_eq!(pick("new", Some(100)), "b");
++    permit(now + 60, now + 7200);
++    assert_eq!(pick("one", Some(100)), "a");
++    permit(now + 60, now + 300);
++    assert_eq!(pick("one", None), "a");
++    assert_eq!(pick("one", Some(2048)), "a");
++    assert_eq!(pick("one", Some(100)), "b");
++    assert_eq!(pick("two", Some(100)), "a");
++    assert_eq!(pick("one", Some(2048)), "b");
++}
++
++#[tokio::test]
+ async fn same_round_failover_preserves_lease_counts_and_last_error() {
+     let fixture = Fixture::new(

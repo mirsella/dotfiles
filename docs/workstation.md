@@ -79,8 +79,11 @@ the runs don't identify which account served them. This influence fades
 over 28 days and never changes the measured daily total.
 
 **Claude →** shows the likely account for the next conversation.
-Auto favors Max when Ultra needs its remaining quota to last until the
-final hour. Existing chats stay on their account while it's available.
+Auto starts on Max. It uses spare Ultra quota when Max is more than five
+points ahead of its five-hour pace or Ultra resets within a day. In Ultra's
+last hour it favors Ultra and can move a small Max chat on its next turn
+if at least one point would otherwise go unused. A five-hour rejection
+stops that turn. A manual resend can use Ultra. See [CLIProxy](agents.md#cliproxy).
 Every minute the laptop exchanges preferences, hourly readings and the last
 week of ten-minute request counts with main. Routing changes also sync
 immediately from either machine. **You / rest** includes both workstations

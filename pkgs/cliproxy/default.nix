@@ -19,6 +19,7 @@ rustPlatform.buildRustPackage {
     hash = "sha256-iaaz5875qGYg7bzFvtc7TbMQfYWighutkRLf3t6QTb0=";
   };
   cargoHash = "sha256-Ei8vXR8u2aQlNcQ27mIIY6SpahrnBYuk/R8p5xc3+FY=";
+  patches = [ ./pace-affinity.patch ];
   nativeBuildInputs = [ cmake gitMinimal perl pkg-config rustPlatform.bindgenHook ];
   buildInputs = [ zstd ];
   dontUseCmakeConfigure = true;

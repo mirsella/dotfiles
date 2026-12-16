@@ -24,6 +24,11 @@ function account(a, checked, now, start) {
     if (trace[0][0] < first && points[0][0] > first)
         points.unshift([first, valueAt(trace, first)])
     const session = a.limits.session
+    // Max gets 15 minutes (five points) of slack. With no further use,
+    // this is the instant its current five-hour window catches up.
+    const fastUntil = plan === "Max" && session && session.reset <= checked + 18060
+        && session.used > 5 && session.used < 100
+        ? session.reset - (105 - session.used) * 180 : 0
     const details = []
     if (left && session && session.reset > now)
         details.push("5h: " + (100 - session.used).toFixed(0) + "% left")
@@ -33,7 +38,7 @@ function account(a, checked, now, start) {
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
     return { plan, price: a.price, left, delta, reset: week.reset, points, source: a,
-             blocked: session && session.used >= 100 ? session.reset : 0,
+             blocked: session && session.used >= 100 ? session.reset : 0, fastUntil,
              empty: left === 0 ? checked : null, risk: false, details: details.join("   ·   ") }
 }
 
@@ -59,7 +64,7 @@ function schedule(plans, checked, end) {
     for (let t = (Math.floor(checked / 3600) + 1) * 3600; t < end; t += 3600)
         times.add(t)
     for (const p of plans)
-        for (const t of [p.reset, p.reset - 3600, p.blocked])
+        for (const t of [p.reset, p.reset - 3600, p.reset - day, p.blocked, p.fastUntil])
             if (checked < t && t < end) times.add(t)
     const boundaries = Array.from(times).sort((a,b) => a - b)
     const steps = []
@@ -85,7 +90,7 @@ function schedule(plans, checked, end) {
         })
         if (t < target) reserve += rate(plans[0].source, t) * (until - t)
         const even = 100 * (target - t) / (7 * day - 3600)
-        steps.push({t, until, mine, other, reserve: Math.max(even, reserve) + 2})
+        steps.push({t, until, mine, other, even, demand: reserve, reserve: Math.max(even, reserve) + 2})
     }
     return steps.reverse()
 }
@@ -97,12 +102,12 @@ function route(plans, left, mode, step, t) {
     if (plans.length === 1 || !available(1)) return available(0) ? 0 : -1
     if (!available(0)) return 1
     const reset = p => p.reset > t ? p.reset : p.reset + 7 * day
-    const ultra = reset(plans[0]), max = reset(plans[1])
+    const ultra = reset(plans[0])
     if (mode === "max-first") return 1
     if (mode === "ultra-first") return 0
-    if (mode === "soonest-reset") return ultra < max ? 0 : 1
+    if (mode === "soonest-reset") return ultra < reset(plans[1]) ? 0 : 1
     const surplus = left[0] > step.reserve
-    return ultra - t <= 3600 || (max - t > 3600 && surplus) ? 0 : 1
+    return ultra - t <= 3600 || (surplus && (ultra - t <= day || t < plans[1].fastUntil)) ? 0 : 1
 }
 
 function simulate(plans, mode, steps, fraction, record) {
@@ -147,6 +152,7 @@ function forecast(row, mode, checked, end) {
     // can still supply the demand that will be routed onto the fresh balance.
     if (plans.every(p => p.source.daily == null) && plans.some(p => p.left)) return
     const steps = schedule(plans, checked, end)
+    if (plans.length === 2) row.autoTarget = steps[0]
     const result = simulate(plans, mode, steps, 1, true)
     row.downtime = result.downtime
     for (const p of plans)
@@ -160,6 +166,15 @@ function forecast(row, mode, checked, end) {
         else hi = cut
     }
     row.cut = hi
+}
+
+function autoValues(rows, now) {
+    const row = rows.find(r => r.label === "Claude")
+    const target = row && row.autoTarget
+    if (!target || row.plans[0].reset <= now + 3600) return ""
+    const forecast = row.plans[0].source.hourly ? percent(target.demand) : "—"
+    return "Now:   Forecast " + forecast + "     Even pace " + percent(target.even) +
+        "     Reserve " + percent(target.reserve)
 }
 
 // Interpolate only inside the recorded or projected range. At a vertical

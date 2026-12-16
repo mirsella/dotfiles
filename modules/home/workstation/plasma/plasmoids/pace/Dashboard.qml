@@ -266,6 +266,7 @@ Rectangle {
             Layout.preferredHeight: 132
         }
         RowLayout {
+            id: routing
             visible: !view.summary.error && !!view.report && view.report.accounts.filter(a => a.provider === "Claude").length === 2
             Caption { text: "Claude → " + Pace.preference(view.report, view.now); Layout.fillWidth: true }
             Repeater {
@@ -278,11 +279,12 @@ Rectangle {
                     padding: 7
                     enabled: !view.pendingRoute && !view.loading
                     hoverEnabled: true
-                    QQC.ToolTip.visible: modelData.id === "auto" && (hovered || visualFocus)
-                    QQC.ToolTip.text: "New chats use Max to save Ultra for its last hour.\n" +
-                        "Auto uses Ultra sooner if it has spare quota and Max\n" +
-                        "isn’t near reset, or if Max is unavailable.\n" +
-                        "Existing chats stay put while their account is available."
+                    Binding {
+                        when: option.modelData.id === "auto"
+                        target: autoHelp
+                        property: "visible"
+                        value: option.visible && (option.hovered || option.visualFocus)
+                    }
                     Accessible.role: Accessible.RadioButton
                     Accessible.checked: selected
                     onClicked: if (!selected) view.selectRoute(modelData.id)
@@ -311,6 +313,37 @@ Rectangle {
             Label { text: view.credit.split(" ")[0]; font.weight: Font.DemiBold }
             Caption { text: view.reviews; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
             Caption { text: (view.credit.split(" · ")[1] || "").replace(" (UTC)", "") }
+        }
+    }
+    Rectangle {
+        id: autoHelp
+        visible: false
+        x: body.x
+        y: body.y + routing.y - height - 6
+        width: routing.width
+        height: help.height + 20
+        radius: 7
+        color: view.colors.surface
+        border.color: view.colors.soft
+        Column {
+            id: help
+            x: 12
+            y: 10
+            spacing: 4
+            Label {
+                text: "Max first. Use Ultra's surplus for new chats when:"
+                font.weight: Font.DemiBold
+            }
+            Label { text: "Max is >5 points over its 5h pace or Ultra resets within 24h." }
+            Label { text: "Reserve = the higher of forecast and even pace, plus 2 points." }
+            Label { text: "Last hour: favor Ultra. Move small chats if ≥1 point would expire." }
+            Label {
+                visible: !!text
+                text: Pace.autoValues(view.rows, view.now)
+                color: view.colors.peach
+                font.weight: Font.DemiBold
+                topPadding: 4
+            }
         }
     }
 }

@@ -119,6 +119,16 @@ close(tiny.downtime, 2 * day - 20.5 * 3600)
 assert.ok(tiny.cut > 0)
 const blocked = {...fresh, limits: {...fresh.limits, session: {used: 100, reset: now + 3600}}}
 close(at(route("auto", blocked).plans[0], 1 / 24), 19)
+// At 2h elapsed, 55% used is ten points beyond the 45% threshold.
+// The measured window catches up after 30 minutes on Ultra.
+const fast = {...fresh, limits: {...fresh.limits, session: {used: 55, reset: now + 3 * 3600}}}
+const slack = account("Ultra", 10, 3, 24)
+const paired = (u, m) => pace.summary({checked: now, routing: "auto", accounts: [u, m]}, now).rows[0].plans
+close(at(paired(slack, fresh)[0], 1 / 24), 90)
+close(at(paired(slack, fast)[0], 1 / 24), 89.5)
+close(at(paired(slack, fast)[1], 1 / 24), 99)
+close(at(paired(account("Ultra", 10, 1, 24), fresh)[0], 1 / 24), 89)
+close(at(route("auto", fast).plans[0], 0.5), 17)
 const outside = {...openai, split: {mine: 0, other: 10}}
 assert.equal(pace.summary({checked: now, accounts:[outside]}, now).rows[0].cut, undefined)
 assert.ok(pace.summary(report, now + 901).error)
