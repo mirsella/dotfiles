@@ -104,7 +104,8 @@ When a repository update adds new portable fields, rebuild the `t3-settings`
 helper before running `chezmoi apply` with the updated bundle.
 
 Capture writes a version 2 snapshot of all allowlisted persisted values,
-including explicit `false` and `null`. Apply resets omitted managed keys to
+including explicit `false` and `null`. Empty maps are omitted, since apply
+treats them like absent keys. Apply resets omitted managed keys to
 the destination T3 server's defaults. This also syncs switches that T3 turns
 off by deleting their saved value, rather than leaving an older machine's
 enabled setting untouched. Unknown fields and device-local exclusions stay

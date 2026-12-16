@@ -62,7 +62,6 @@
     "panelAnimationDurationMs": 200,
     "persistComposerContextStrip": true,
     "proactivePanelsEnabled": false,
-    "providerModelPreferences": {},
     "pullRequestLinksOpenInApp": true,
     "readAloud": {
       "backgroundPlayback": true,
@@ -80,7 +79,6 @@
     "sideThreadOpenTarget": "panel",
     "sidebarProjectGroupingMode": "repository",
     "sidebarProjectSortOrder": "updated_at",
-    "sidebarRowLayout": {},
     "sidebarThreadSortOrder": "updated_at",
     "sidebarWorkingShelfEnabled": true,
     "snapShotAnimations": true,

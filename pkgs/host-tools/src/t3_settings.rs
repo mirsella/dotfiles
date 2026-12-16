@@ -150,7 +150,12 @@ impl Policy {
                     excluded.ignored.insert(path);
                 }
                 Some(rule) => {
-                    selected.insert(key.clone(), self.select(value, rule, &path, excluded)?);
+                    let value = self.select(value, rule, &path, excluded)?;
+                    // `merge` applies an empty map like an absent key; omitting it
+                    // keeps captures identical across hosts that store either.
+                    if value.as_object().is_none_or(|map| !map.is_empty()) {
+                        selected.insert(key.clone(), value);
+                    }
                 }
                 None => {
                     excluded.unknown.insert(path);
@@ -3201,6 +3206,10 @@ mod tests {
             policy.merge_section("client", &mut current, &saved);
             assert_eq!(current, first);
         }
+        assert_eq!(
+            policy.capture("client", &saved, "client").unwrap(),
+            json!({"favorites": []})
+        );
     }
 
     fn sync_bundle(value: Value) -> Value {
