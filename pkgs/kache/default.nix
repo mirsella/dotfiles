@@ -34,6 +34,8 @@ rustPlatform.buildRustPackage rec {
   KACHE_VERSION = "${version}+local-build-id";
   CARGO_PROFILE_RELEASE_LTO = "thin";
   nativeBuildInputs = [ pkg-config ];
+  # Kache requires its bundled SQLite with allocation tracking disabled.
+  dontCargoUseSystemLibs = true;
   nativeCheckInputs = [ git cacert bashInteractive zsh ];
   KACHE_TEST_SLEEP = "${coreutils}/bin/sleep";
   RUSTC_WRAPPER = "";
