@@ -1,6 +1,7 @@
 //! Short-lived quota and routing requests. Caddy never proxies the management API.
 use super::{
-    Routing, apply_priority, grant, history_key, live_report, matches_report, subscriptions,
+    CLAUDE_USAGE, CODEX_USAGE, Routing, apply_priority, grant, history_key, live_report,
+    matches_report, subscriptions,
 };
 use crate::{agent_tools::home, cliproxy, util};
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -35,13 +36,13 @@ pub(in crate::cliproxy) fn configure_t3(dir: &Path) -> Result<()> {
     let token = feed_key(&read_token(&dir.join("pace-api-key"))?);
     let url = format!("{BASE}/t3");
     let feed: Value = cliproxy::local_agent()
-        .get(&url)
+        .get(format!("{url}/v0/management/auth-files"))
         .header("Authorization", format!("Bearer {token}"))
         .call()?
         .body_mut()
         .read_json()?;
     ensure!(
-        feed["version"] == 1 && feed["accounts"].as_array().is_some_and(|a| !a.is_empty()),
+        feed["files"].as_array().is_some_and(|a| !a.is_empty()),
         "empty Predator quota feed"
     );
     let base = crate::t3_settings::resolve_base_dir(&home()?, None);
@@ -145,50 +146,79 @@ fn snapshot(dir: &Path) -> Result<Value> {
     Ok(report)
 }
 
-fn quota(report: &Value, now: i64) -> Result<Value> {
-    let mut accounts = vec![];
+// T3 groups CLIProxy accounts by provider and merges matching endpoint + id
+// across environments. These are display aliases, never real auth files.
+// Only implement the quota reads: no forwarding, credentials or reset actions.
+#[derive(Deserialize)]
+struct QuotaRead {
+    auth_index: String,
+    method: String,
+    url: String,
+}
+
+impl QuotaRead {
+    fn allowed(&self) -> bool {
+        self.method == "GET"
+            && matches!(
+                (self.auth_index.as_str(), self.url.as_str()),
+                ("ultra" | "max", CLAUDE_USAGE) | ("codex", CODEX_USAGE)
+            )
+    }
+}
+
+fn quota(report: &Value, now: i64, read: Option<&QuotaRead>) -> Result<Value> {
+    let mut files = vec![];
     for row in report["accounts"].as_array().context("missing accounts")? {
         if row["unavailable"] == true {
             continue;
         }
         let plan = row["plan"].as_str().context("missing plan")?;
-        let (id, provider, label) = match (row["provider"].as_str(), plan) {
-            (Some("Claude"), "Ultra") => ("ultra", "claudeAgent", "Claude Ultra".to_owned()),
-            (Some("Claude"), "Max") => ("max", "claudeAgent", "Claude Max".to_owned()),
-            (Some("OpenAI"), _) => ("codex", "codex", format!("Codex {plan}")),
+        let (index, codex_plan) = match (row["provider"].as_str(), plan) {
+            (Some("Claude"), "Ultra") => ("ultra", None),
+            (Some("Claude"), "Max") => ("max", None),
+            (Some("OpenAI"), "Plus") => ("codex", Some("plus")),
+            (Some("OpenAI"), "Pro 100") => ("codex", Some("prolite")),
+            (Some("OpenAI"), "Pro 200") => ("codex", Some("pro")),
             _ => continue,
         };
+        if read.is_some_and(|r| r.auth_index != index) {
+            continue;
+        }
         let limits = super::Limits::deserialize(&row["limits"])?;
-        let mut windows = vec![];
-        for (kind, title, w) in [
-            ("session", "5h", limits.session),
-            ("weekly", "Weekly", limits.weekly),
-        ] {
-            let Some(w) = w.filter(|w| w.reset > now && (0.0..=100.0).contains(&w.used)) else {
-                continue;
+        let Ok(week) = limits.current_week(now) else {
+            continue;
+        };
+        if read.is_none() {
+            let provider = if codex_plan.is_some() {
+                "codex"
+            } else {
+                "claude"
             };
-            let reset =
-                chrono::DateTime::from_timestamp(w.reset, 0).context("invalid quota reset")?;
-            windows.push(
-                json!({"id":kind,"kind":kind,"label":title,"usedPercent":w.used,
-                "resetsAt":reset.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}),
-            );
+            files.push(json!({"id":plan,"auth_index":index,"provider":provider}));
+            continue;
         }
-        if !windows.is_empty() {
-            accounts.push(
-                json!({"id":id,"label":label,"providerInstanceId":provider,"windows":windows}),
-            );
-        }
+        let session = limits.session.filter(|w| {
+            w.reset > now
+                && w.reset <= now + 5 * super::HOUR + 60
+                && (0.0..=100.0).contains(&w.used)
+        });
+        let body = if let Some(plan_type) = codex_plan {
+            let window = |w: super::Window| json!({"used_percent":w.used,"reset_at":w.reset});
+            json!({"plan_type":plan_type,"rate_limit":{
+                "primary_window":session.map(window),"secondary_window":window(week)
+            }})
+        } else {
+            let window = |w: super::Window| {
+                let reset = chrono::DateTime::from_timestamp(w.reset, 0)
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                json!({"utilization":w.used,"resets_at":reset})
+            };
+            json!({"five_hour":session.map(window),"seven_day":window(week)})
+        };
+        return Ok(json!({"status_code":200,"body":body.to_string()}));
     }
-    ensure!(!accounts.is_empty(), "no current subscription quotas");
-    let grant = &report["grant"];
-    if let (Some(left), Some(total)) = (grant["left"].as_f64(), grant["total"].as_f64())
-        && total > 0.
-    {
-        accounts.push(json!({"id":"grant","label":"Anthropic grant","providerInstanceId":"opencode",
-            "windows":[{"id":"credit","label":format!("${left:.2} left"),"kind":"other","usedPercent":100.*(1.-left/total)}]}));
-    }
-    Ok(json!({"version":1,"accounts":accounts}))
+    ensure!(!files.is_empty(), "no current subscription quotas");
+    Ok(json!({"files":files}))
 }
 
 #[test]
@@ -198,19 +228,44 @@ fn t3_only_receives_live_windows_without_private_account_fields() -> Result<()> 
         {"provider":"Claude","plan":"Max","limits":{"weekly":{"used":100,"reset":200},"session":{"used":100,"reset":100},"scoped":{}}},
         {"provider":"OpenAI","plan":"Pro 100","limits":{"weekly":{"used":3,"reset":200},"scoped":{}}},
     ]});
-    let feed = quota(&report, 100)?;
-    let rows = feed["accounts"].as_array().unwrap();
+    let feed = quota(&report, 100, None)?;
+    let rows = feed["files"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0]["windows"][0]["kind"], "session");
     assert_eq!(
-        rows[0]["windows"][1]["resetsAt"],
-        "1970-01-01T00:03:20.000Z"
+        rows[0],
+        json!({"id":"Ultra","auth_index":"ultra","provider":"claude"})
     );
-    assert_eq!(rows[1]["windows"].as_array().unwrap().len(), 1);
-    assert_eq!(rows[1]["windows"][0]["usedPercent"], 100.);
-    assert_eq!(rows[2]["providerInstanceId"], "codex");
+    assert_eq!(rows[2]["provider"], "codex");
     assert!(!feed.to_string().contains("private"));
-    assert!(quota(&report, 200).is_err());
+    assert!(quota(&report, 200, None).is_err());
+    let read = |index: &str, url: &str| QuotaRead {
+        auth_index: index.into(),
+        method: "GET".into(),
+        url: url.into(),
+    };
+    let body = |r: QuotaRead| -> Result<Value> {
+        assert!(r.allowed());
+        let reply = quota(&report, 100, Some(&r))?;
+        Ok(serde_json::from_str(reply["body"].as_str().unwrap())?)
+    };
+    let ultra = body(read("ultra", CLAUDE_USAGE))?;
+    assert_eq!(ultra["five_hour"]["utilization"], 30.);
+    assert_eq!(ultra["seven_day"]["resets_at"], "1970-01-01T00:03:20Z");
+    let max = body(read("max", CLAUDE_USAGE))?;
+    assert!(max["five_hour"].is_null());
+    assert_eq!(max["seven_day"]["utilization"], 100.);
+    let codex = body(read("codex", CODEX_USAGE))?;
+    assert_eq!(codex["rate_limit"]["secondary_window"]["reset_at"], 200);
+    assert_eq!(codex["plan_type"], "prolite");
+    assert!(!read("max", CODEX_USAGE).allowed());
+    assert!(!read("codex", "https://example.com").allowed());
+    assert!(
+        !QuotaRead {
+            method: "POST".into(),
+            ..read("codex", CODEX_USAGE)
+        }
+        .allowed()
+    );
     Ok(())
 }
 
@@ -291,12 +346,31 @@ fn router(dir: PathBuf, keys: Keys, feeds: Keys) -> Router {
             .layer(DefaultBodyLimit::max(4096)),
         )
         .layer(middleware::from_fn_with_state(keys, authorize))
-        .route(
-            "/pace/v1/t3",
-            get(|State(dir): State<PathBuf>| {
-                run(move || quota(&snapshot(&dir)?, Utc::now().timestamp()))
-            })
-            .layer(middleware::from_fn_with_state(feeds, authorize)),
+        .nest(
+            "/pace/v1/t3/v0/management",
+            Router::new()
+                .route(
+                    "/auth-files",
+                    get(|State(dir): State<PathBuf>| {
+                        run(move || quota(&snapshot(&dir)?, Utc::now().timestamp(), None))
+                    }),
+                )
+                .route(
+                    "/api-call",
+                    post(
+                        |State(dir): State<PathBuf>, Json(read): Json<QuotaRead>| async move {
+                            if !read.allowed() {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            run(move || {
+                                quota(&snapshot(&dir)?, Utc::now().timestamp(), Some(&read))
+                            })
+                            .await
+                        },
+                    ),
+                )
+                .layer(DefaultBodyLimit::max(4096))
+                .layer(middleware::from_fn_with_state(feeds, authorize)),
         )
         .with_state(dir)
 }

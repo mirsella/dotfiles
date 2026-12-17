@@ -16,6 +16,8 @@ use workload::Workload;
 
 const DAY: i64 = 86400;
 const HOUR: i64 = 3600;
+const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 const BIN: i64 = 600;
 const HISTORY: i64 = 28 * DAY;
 
@@ -601,10 +603,7 @@ impl Gateway {
     }
 
     fn claude_usage(&self, file: &Value) -> Result<Limits> {
-        claude_limits(&self.claude(
-            auth_index(file)?,
-            "https://api.anthropic.com/api/oauth/usage",
-        )?)
+        claude_limits(&self.claude(auth_index(file)?, CLAUDE_USAGE)?)
     }
 
     fn account(
@@ -652,11 +651,7 @@ impl Gateway {
                 .as_str()
                 .context("missing ChatGPT account ID")?;
             let header = json!({"Authorization":"Bearer $TOKEN$", "Chatgpt-Account-Id":id, "User-Agent":"codex-tui/0.177.4"});
-            let body = self.get(
-                auth_index(file)?,
-                "https://chatgpt.com/backend-api/wham/usage",
-                &header,
-            )?;
+            let body = self.get(auth_index(file)?, CODEX_USAGE, &header)?;
             let (plan, price) = match body["plan_type"].as_str() {
                 Some("prolite") => ("Pro 100", 100),
                 Some("pro") => ("Pro 200", 200),

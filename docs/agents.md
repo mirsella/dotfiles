@@ -532,12 +532,14 @@ Predator. Neither inference nor CLIProxy management is exposed by this route.
 Use short HTTPS requests: a persistent SSH tunnel or an open connection on
 443 can keep the [nightly upgrade](rebuild.md#rebuild) waiting.
 
-Run `host-tools cliproxy t3` on each workstation after provisioning or
-rotating its Pace key. It checks `GET /pace/v1/t3`, installs a read-only
-HTTP source in T3 and enables usage in thread details. The device-specific
-feed key can't change routing, read the full report or update grant data.
-T3 sees the same current quota windows as Pace, even if a workstation
-switches to native logins. These meters always describe Predator.
+Run `host-tools cliproxy t3` on each workstation after provisioning,
+rotating its Pace key or replacing the old HTTP quota feed with the
+provider view. Both machines use the same `/pace/v1/t3` URL so T3
+groups the subscriptions under Claude and Codex and counts each plan once.
+Pace answers only the CLIProxy account list and quota reads from its current
+snapshot. It never forwards a requested URL. The device-specific feed key
+can't manage CLIProxy, change routing or read the full report. These limits
+describe Predator even in local mode. Promotional credit stays in Pace.
 
 #### Choosing a gateway
 

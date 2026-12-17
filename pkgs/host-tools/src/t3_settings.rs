@@ -1264,13 +1264,13 @@ pub(crate) fn configure_pace(base: &Path, url: &str, token: &str) -> Result<()> 
     let id = "predator-pace";
     if let Some(old) = sources.get(id) {
         ensure!(
-            old["kind"] == "http" && old["url"] == url,
+            matches!(old["kind"].as_str(), Some("http" | "cliproxy")) && old["url"] == url,
             "T3 source {id} is already in use"
         );
     }
     sources.insert(
         id.into(),
-        json!({"kind":"http","label":"Predator","url":url,"managementKey":token,"enabled":true}),
+        json!({"kind":"cliproxy","label":"Predator","url":url,"managementKey":token,"enabled":true}),
     );
     let mut client = SettingsFile::read(base.join("userdata/client-settings.json"), object())?;
     settings_map(&mut client.value, "threadDetailsItems")?.insert("usage".into(), json!(true));
