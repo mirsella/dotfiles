@@ -13,7 +13,12 @@
   ];
 
   systemd.user.services.gateway-selector = {
-    Unit.Description = "Relay Sleev inference to Predator";
+    Unit = {
+      Description = "Relay Sleev inference to Predator";
+      # sd-switch stops changed services before reloading. A failed switch
+      # would strand Sleev without its upstream and cut off active streams.
+      X-RestartIfChanged = false;
+    };
     Service = {
       ExecStart = "${lib.getExe pkgs.host-tools} cliproxy serve";
       Restart = "always";
@@ -48,7 +53,7 @@
   # The clients select CLIProxy per route. Other Sleev providers stay independent.
   xdg.configFile."systemd/user/sleeve-gateway.service.d/20-cliproxy.conf".text = ''
     [Unit]
-    Wants=gateway-selector.service
+    Upholds=gateway-selector.service
     After=gateway-selector.service
   '';
 }

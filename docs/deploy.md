@@ -50,6 +50,11 @@ Hosts with no target are skipped. Say which ones and why.
 
 - **Home Manager (main, laptop):**
   `out=$(nix build .#homeConfigurations.$(hostname).activationPackage --no-link --print-out-paths) && "$out/activate"`
+  Home Manager leaves the running Predator relay in place across switches.
+  Sleev's `Upholds` starts it again if it stops. Check `host-tools cliproxy status`
+  after activation. New relay code takes effect on the next start; if it must
+  run immediately, drain active inference before restarting the relay on one
+  workstation at a time.
 - **Local model server (main, laptop):** the switch leaves a running
   `llama-server` on its old binary and models so it cannot drop a model in
   the middle of a request. After a Home Manager switch, run
