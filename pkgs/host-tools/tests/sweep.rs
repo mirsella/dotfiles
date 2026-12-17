@@ -1091,22 +1091,16 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
         !preview.contains("edited") && !preview.contains("building"),
         "{preview}"
     );
-    let status = run(&["status", "--only", "builds"])?;
-    let line = |path: &str| {
-        status
-            .lines()
-            .find(|line| line.ends_with(path))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    assert!(
-        line("dev/scratch/edited/target").starts_with("in 12h"),
-        "{status}"
-    );
-    assert!(
-        line("dev/scratch/building/target").starts_with("waiting"),
-        "{status}"
-    );
+    let rows: Vec<Value> = serde_json::from_str(&run(&["status", "--only", "builds", "--json"])?)?;
+    let row = |path: &str| rows.iter().find(|row| row["path"] == path).unwrap();
+    let recent = row("dev/scratch/edited/target");
+    assert_eq!(recent["state"], "later");
+    // Eligibility is twelve hours after the edit. The hourly run can round up to 13h.
+    let eligible = chrono::DateTime::parse_from_rfc3339(recent["eligible_at"].as_str().unwrap())?;
+    let edit = fs::metadata(scratch.join("edited/main.rs"))?.modified()?;
+    let expected = chrono::DateTime::<chrono::Utc>::from(edit) + chrono::Duration::hours(12);
+    assert_eq!(eligible.timestamp(), expected.timestamp());
+    assert_eq!(row("dev/scratch/building/target")["state"], "waiting");
     assert!(idle.exists(), "a preview deletes nothing");
 
     run(&["auto"])?;
