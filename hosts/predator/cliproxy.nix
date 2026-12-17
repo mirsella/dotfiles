@@ -32,7 +32,9 @@ in
   systemd.services.cliproxy = {
     description = "Private Claude and Codex subscription gateway";
     wantedBy = [ "multi-user.target" ];
-    after = [ "network.target" ];
+    # The startup model catalog download needs a route and DNS; network.target has neither.
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
     startLimitIntervalSec = 0;
     # Keep serving during the activation itself, then restart on unit changes.
     stopIfChanged = false;
