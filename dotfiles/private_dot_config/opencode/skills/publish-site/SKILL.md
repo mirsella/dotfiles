@@ -1,9 +1,9 @@
 ---
-name: publish
+name: publish-site
 description: Share, host or publish by link. Beacon hosts static reports, files and media; Lakebed hosts small apps with data, live updates and Google sign-in.
 ---
 
-# Publish
+# Publish site
 
 ## Which one
 

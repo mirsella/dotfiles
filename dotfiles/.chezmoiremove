@@ -80,8 +80,8 @@
 # host-tools keyboard-battery replaced the Python BlueZ script.
 .local/bin/zmk_split_battery_level.py
 
-# The Beacon uploader is a shell script now.
-.config/opencode/skills/publish/scripts/beacon_upload.py
+# The publish skill is publish-site now.
+.config/opencode/skills/publish
 
 # PYTHON_HISTORY=/dev/null replaced the history-disabling startup file.
 .config/python/pythonrc.py
