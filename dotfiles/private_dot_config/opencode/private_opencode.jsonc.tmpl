@@ -133,19 +133,17 @@
       }
     },
     {{- end }}
-    {{- $codexProxy := stat (joinPath .chezmoi.homeDir ".cliproxy-rs/codex-enabled") }}
-    {{- $gatewayPort := 8317 }}
-    {{- if stat (joinPath .chezmoi.homeDir ".nix-profile/bin/gateway") }}{{ $gatewayPort = 18317 }}{{ end }}
+    {{- $predator := stat (joinPath .chezmoi.homeDir ".cliproxy-rs/gateway.json") }}
     "openai": {
-      {{- if $codexProxy }}
+      {{- if $predator }}
       // OpenCode's OAuth login takes precedence over settings.apiKey.
       "headers": { "x-api-key": "{file:~/.cliproxy-rs/client-key}" },
       {{- end }}
       "settings": {
         "chunkTimeout": 180000,
-        {{- if $codexProxy }}
+        {{- if $predator }}
         "transport": "http",
-        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:{{ $gatewayPort }}/v1"
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:18317/v1"
         {{- else }}
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/{{ ternary "codex" "openai" (eq .chezmoi.hostname "laptop") }}"
         {{- end }}
@@ -156,9 +154,9 @@
     },
     "claude-agent": {
       "settings": {
-        {{ if stat (joinPath .chezmoi.homeDir ".cliproxy-rs/claude-enabled") -}}
+        {{ if $predator -}}
         "authToken": "{file:~/.cliproxy-rs/client-key}",
-        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:{{ $gatewayPort }}"
+        "baseURL": "http://127.0.0.1:17321/sleev/opencode/http://127.0.0.1:18317"
         {{- else -}}
         "baseURL": "http://127.0.0.1:17321/sleev/opencode/anthropic"
         {{- end }}

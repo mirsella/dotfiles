@@ -31,13 +31,9 @@
   -}}
   {{- $local := "http://127.0.0.1:17321/sleev/claude-code/http://127.0.0.1:8317" -}}
   {{- $selector := "http://127.0.0.1:17321/sleev/claude-code/http://127.0.0.1:18317" -}}
-  {{- $base := $local -}}
-  {{- if stat (joinPath .chezmoi.homeDir ".nix-profile/bin/gateway") -}}
-    {{- $base = $selector -}}
-  {{- end -}}
   {{- $gateway := joinPath .chezmoi.homeDir ".cliproxy-rs" -}}
-  {{- if stat (joinPath $gateway "claude-enabled") -}}
-    {{- $_ := set $proxyEnv "ANTHROPIC_BASE_URL" $base -}}
+  {{- if stat (joinPath $gateway "gateway.json") -}}
+    {{- $_ := set $proxyEnv "ANTHROPIC_BASE_URL" $selector -}}
     {{- $_ := set $proxyEnv "ANTHROPIC_AUTH_TOKEN" (trim (include (joinPath $gateway "client-key"))) -}}
     {{- $_ := set $proxyEnv "CLAUDE_CODE_PROMPT_CACHE_TTL" "1h" -}}
     {{- $_ := set $proxyEnv "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL" "1h" -}}

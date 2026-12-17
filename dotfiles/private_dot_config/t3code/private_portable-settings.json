@@ -109,7 +109,8 @@
       "context": true,
       "machineLoad": true,
       "openIn": false,
-      "tasks": true
+      "tasks": true,
+      "usage": true
     },
     "threadDetailsOrder": [],
     "threadDetailsUsageEnabled": false,
