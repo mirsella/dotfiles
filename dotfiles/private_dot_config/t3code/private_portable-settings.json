@@ -59,6 +59,7 @@
     },
     "mathRenderingEnabled": true,
     "notificationMode": "notifications",
+    "openThreadsAtLastUserMessage": false,
     "panelAnimationDurationMs": 200,
     "persistComposerContextStrip": true,
     "proactivePanelsEnabled": false,
@@ -75,10 +76,12 @@
     "screenReaderAnnouncements": "status",
     "screenReaderWindowTitle": false,
     "sendShortcut": "enter",
-    "showSkillsInSlashMenu": true,
+    "showSkillsInSlashMenu": false,
     "sideThreadOpenTarget": "panel",
     "sidebarProjectGroupingMode": "repository",
     "sidebarProjectSortOrder": "updated_at",
+    "sidebarRowLayoutSetAt": "",
+    "sidebarThreadGroupTint": true,
     "sidebarThreadSortOrder": "updated_at",
     "sidebarWorkingShelfEnabled": true,
     "snapShotAnimations": true,
@@ -499,6 +502,7 @@
   "desktop": {
     "localEnvironmentEnabled": false,
     "serverExposureMode": "network-accessible",
+    "updateChannel": "nightly",
     "updateChannelConfiguredByUser": true
   },
   "providers": {
@@ -530,6 +534,16 @@
     }
   },
   "keybindings": [
+    {
+      "command": "thread.recent.next",
+      "key": "ctrl+tab",
+      "when": "isDesktop"
+    },
+    {
+      "command": "thread.recent.previous",
+      "key": "ctrl+shift+tab",
+      "when": "isDesktop"
+    },
     {
       "command": "thread.stop",
       "key": "escape",

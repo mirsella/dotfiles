@@ -44,6 +44,7 @@
     "confirmThreadArchive": true,
     "confirmThreadDelete": true,
     "confirmThreadUnpin": true,
+    "openThreadsAtLastUserMessage": true,
     "diffFilesCollapsed": true,
     "diffIgnoreWhitespace": true,
     "diffLayout": true,
@@ -72,6 +73,7 @@
     "threadDetailsItems": {"*": true},
     "threadDetailsUsageEnabled": true,
     "sidebarWorkingShelfEnabled": true,
+    "sidebarThreadGroupTint": true,
     "sidebarProjectGroupingMode": true,
     "sidebarProjectSortOrder": true,
     "sidebarThreadSortOrder": true,
@@ -102,6 +104,7 @@
     "threadPopoutWindowsEnabled": true,
     "usageLimitsShowUsed": true,
     "sidebarRowLayout": {"*": [true]},
+    "sidebarRowLayoutSetAt": true,
     "threadDetailsOrder": [true],
     "readAloud": {
       "backgroundPlayback": true,
