@@ -92,3 +92,6 @@
 # CodexBar shows the Codex quota; fail2ban and key-only sshd cover SSH attacks.
 .local/bin/codex_quota
 .local/bin/ssh-attack-report
+
+# The frontend-design skill was dropped; current models design well without it.
+.config/opencode/skills/frontend-design
