@@ -141,6 +141,10 @@
   # The authenticated boot module prunes the system profile before store GC.
   nix.gc.options = lib.mkForce "";
 
+  # The shared 1G cap held only about eight days here, so the boot log of a
+  # server that stays up for weeks was gone.
+  services.journald.settings.Journal.SystemMaxUse = lib.mkForce "4G";
+
   # Leave room for resident services; build large closures on another host.
   # Bound swap as well so memory-heavy builds cannot spend hours thrashing.
   systemd.services.nix-daemon.serviceConfig = {
