@@ -24,6 +24,8 @@ use tokio_util::io::{ReaderStream, StreamReader};
 const REMOTE: &str = "https://mirsella.mooo.com/inference";
 const LISTEN: &str = "127.0.0.1:18317";
 
+mod failover;
+
 #[derive(Default, clap::Subcommand)]
 pub enum Action {
     /// Show the active route, Predator limits and native login status.
@@ -73,6 +75,8 @@ pub enum Action {
     Server(Server),
     #[command(hide = true)]
     Serve,
+    #[command(hide = true)]
+    Watch,
 }
 
 #[derive(clap::Subcommand)]
@@ -109,7 +113,7 @@ impl Login {
         Err(Command::new(self.wrapper()?).args(args).exec()).context("launch native login")
     }
 
-    fn status(self) -> Result<&'static str> {
+    fn status(self) -> Result<Option<&'static str>> {
         let mut cmd = Command::new("/usr/bin/timeout");
         cmd.arg("8s").arg(self.wrapper()?);
         match self {
@@ -118,22 +122,22 @@ impl Login {
                 let auth: Value =
                     serde_json::from_slice(&out.stdout).context("Claude auth status")?;
                 if auth["loggedIn"] == false {
-                    return Ok("signed out");
+                    return Ok(None);
                 }
                 ensure!(
                     out.status.success() && auth["loggedIn"] == true,
                     "Claude auth status failed"
                 );
-                Ok(match auth["planTier"].as_str() {
+                Ok(Some(match auth["planTier"].as_str() {
                     Some("max_20x") => "Ultra (20×)",
                     Some("max_5x") => "Max (5×)",
                     _ => "signed in",
-                })
+                }))
             }
             Self::Codex => {
                 let out = cmd.args(["login", "status"]).output()?;
                 if out.status.success() {
-                    return Ok("signed in");
+                    return Ok(Some("signed in"));
                 }
                 ensure!(
                     [out.stderr, out.stdout]
@@ -142,7 +146,7 @@ impl Login {
                     "Codex login status failed: {}",
                     out.status
                 );
-                Ok("signed out")
+                Ok(None)
             }
         }
     }
@@ -363,7 +367,7 @@ fn status(dir: &Path, agent: &ureq::Agent) -> Result<()> {
         println!("\nLocal logins:");
         for (name, check) in [("Claude", claude), ("Codex", codex)] {
             match check.join().unwrap() {
-                Ok(state) => println!("  {name:9} {state}"),
+                Ok(state) => println!("  {name:9} {}", state.unwrap_or("signed out")),
                 Err(e) => println!("  {name:9} unknown ({e:#})"),
             }
         }
@@ -378,9 +382,7 @@ fn status(dir: &Path, agent: &ureq::Agent) -> Result<()> {
 
 // Render only the three managed clients. A full `chezmoi apply` also runs
 // unrelated hooks. Never overwrite local edits or leave half a switch behind.
-fn switch(dir: &Path, remote: bool) -> Result<()> {
-    let lock = fs::File::create(dir.join("gateway.lock"))?;
-    lock.lock()?;
+fn switch_locked(dir: &Path, remote: bool) -> Result<()> {
     let previous = central(dir)?;
     if previous == remote {
         return Ok(());
@@ -448,11 +450,18 @@ fn switch(dir: &Path, remote: bool) -> Result<()> {
     Ok(())
 }
 
+fn selection_lock(dir: &Path) -> Result<fs::File> {
+    let lock = fs::File::create(dir.join("gateway.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub fn run(action: Action) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
     let agent = local_agent();
     let remote = match action {
         Action::Serve => return serve(dir),
+        Action::Watch => return failover::watch(&dir, &agent),
         Action::Server(task) => {
             return match task {
                 Server::Init => super::init(),
@@ -485,7 +494,8 @@ pub fn run(action: Action) -> Result<()> {
             .context("catalog check failed; selection unchanged")?;
         meters(&dir, &agent).context("Pace check failed; selection unchanged")?;
     }
-    switch(&dir, remote)?;
+    let _lock = selection_lock(&dir)?;
+    switch_locked(&dir, remote)?;
     println!(
         "Selected: {}. Reopen Claude Code, Codex and OpenCode to pick up the route.",
         if remote {

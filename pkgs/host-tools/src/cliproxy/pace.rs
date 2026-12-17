@@ -17,7 +17,7 @@ use workload::Workload;
 const DAY: i64 = 86400;
 const HOUR: i64 = 3600;
 const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
-const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub(super) const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 const BIN: i64 = 600;
 const HISTORY: i64 = 28 * DAY;
 

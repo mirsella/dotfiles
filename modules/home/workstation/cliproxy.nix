@@ -28,6 +28,20 @@
     Install.WantedBy = [ "default.target" ];
   };
 
+  systemd.user.services.gateway-failover = {
+    Unit = {
+      Description = "Switch to native logins after a sustained Predator outage";
+      After = [ "sleeve-gateway.service" ];
+    };
+    Service = {
+      ExecStart = "${lib.getExe pkgs.host-tools} cliproxy watch";
+      Restart = "on-failure";
+      RestartSec = 20;
+      UMask = "0077";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   systemd.user.services.pace-grant = {
     Unit = {
       Description = "Share promotional balance and recent grant costs with Predator";

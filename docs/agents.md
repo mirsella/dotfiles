@@ -573,6 +573,15 @@ The switch checks for unapplied edits, then renders only the three managed
 client files. Reopen clients after switching. A failed check leaves the
 choice intact.
 
+Each workstation checks the authenticated catalog through its own relay
+every 15 seconds while Predator is selected. After three consecutive network
+or server failures, `gateway-failover.service` checks Sleev, both CLI logins
+and direct provider connectivity, then verifies the outage once more.
+It switches only that machine to local and shows a desktop notification.
+It also notifies if the switch is blocked. Reopen clients that cached the old
+route. Run `host-tools cliproxy predator` to switch back. Quota errors, failed
+generations and stale usage readings don't trigger a switch.
+
 To prepare a native Ultra login while using Predator, run
 `host-tools cliproxy login claude`, choose the Ultra account in the
 browser and check for Ultra (20×) in `host-tools cliproxy status`.
@@ -589,7 +598,7 @@ the decoded request. Upgrade the server before installing the new selector.
 Caddy forwards only model discovery, Messages, token counts, Responses and
 compact Responses under `/inference/`. On a refused connection it can wait
 up to 12 seconds for the gateway to listen before sending a generation.
-There is no automatic switch or replay after a stream starts.
+The watchdog cannot migrate an existing stream and never replays requests.
 
 #### Direct recovery
 
