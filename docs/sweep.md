@@ -1,13 +1,12 @@
 # Sweep
 
 `sweep` in `pkgs/host-tools` owns agent workspace cleanup, the Cargo build
-directories inside those workspaces and, on workstations, old desktop Trash
-and package cache leftovers. The timer in `modules/home/common/agent-tools.nix` runs
+directories inside those workspaces, package cache leftovers and, on workstations,
+old desktop Trash. The timer in `modules/home/common/agent-tools.nix` runs
 `sweep auto` hourly. Hosts without `programs.agent-tools.sweepDesktop` (set
-by `modules/home/workstation/default.nix`) set `SWEEP_ONLY=workspaces,builds` for the
-timer and the `sweep` command, so every command there leaves Trash and caches
-alone unless `--only` names them, and Predator's own 30-day Trash timers stay
-in charge. In T3 portable
+by `modules/home/workstation/default.nix`) set `SWEEP_ONLY=workspaces,builds,caches`
+for the timer and the `sweep` command. Predator keeps its own 30-day Trash
+timers and stores recovery bundles and their index on `fast/sweep`. In T3 portable
 settings, `server.storageCleanup` controls only logs and browser artifacts;
 leave T3's worktree cleanup rules unset.
 

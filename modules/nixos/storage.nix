@@ -8,14 +8,53 @@
 let
   physical = import ../../hosts/predator/disks.nix;
   pools = (import ../../disko.nix).disko.devices.zpool;
-  # Never include transient Nix build trees in Sanoid or restic.
-  fastDatasets = builtins.attrNames (removeAttrs pools.fast.datasets [ "builds" ]);
+  # Include Sweep's index and archives together. Caches and builds are disposable.
+  fastDatasets = builtins.attrNames (removeAttrs pools.fast.datasets [ "builds" "models" "packages" ]);
   fastDatasetNames = map (name: "fast/${name}") fastDatasets;
   fastMountpoints = map (name: pools.fast.datasets.${name}.mountpoint) fastDatasets;
   buildDir = pools.fast.datasets.builds.mountpoint;
+  packages = pools.fast.datasets.packages.mountpoint;
+  sweep = pools.fast.datasets.sweep.mountpoint;
+  userCaches = {
+    ".cache/nix" = "${packages}/nix";
+    ".cache/pnpm" = "${packages}/pnpm";
+    ".local/share/pnpm/package-manager-store" = "${packages}/package-manager-store";
+    ".local/share/pnpm/store" = "${packages}/store";
+    ".npm" = "${packages}/npm";
+  };
+  checkMount = name: "${pkgs.util-linux}/bin/findmnt --source fast/${name} --mountpoint ${pools.fast.datasets.${name}.mountpoint}";
   buildGuard = {
     unitConfig.RequiresMountsFor = [ buildDir ];
-    serviceConfig.ExecStartPre = "${pkgs.util-linux}/bin/findmnt --source fast/builds --mountpoint ${buildDir}";
+    serviceConfig.ExecStartPre = [ (checkMount "builds") ];
+  };
+  privateDirs = name: commands: {
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.RequiresMountsFor = [ pools.fast.datasets.${name}.mountpoint ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStartPre = checkMount name;
+      ExecStart = map (args: "${pkgs.coreutils}/bin/install -d -m0700 ${args}") commands;
+    };
+  };
+  repack = user: cache: {
+    description = "Compact ${user}'s Nix download cache";
+    startAt = "Sat 14:30";
+    requires = [ "fast-packages.service" ];
+    after = [ "fast-packages.service" "nixos-upgrade.service" ];
+    unitConfig = {
+      RequiresMountsFor = [ packages ];
+      ConditionPathIsDirectory = "${cache}/objects/pack";
+      OnFailure = [ "failure-alert@%n.service" ];
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      User = user;
+      Nice = 19;
+      IOSchedulingClass = "idle";
+      ExecStartPre = checkMount "packages";
+      ExecStart = "${pkgs.git}/bin/git -C ${cache} -c pack.threads=1 repack -d --geometric=3";
+    };
   };
   resticBackup = config.services.restic.backups.fast;
   zfs = "${config.boot.zfs.package}/bin/zfs";
@@ -73,7 +112,56 @@ in
   # handles unprivileged builds. Neither may build on the bare mountpoint.
   nix.settings.build-dir = buildDir;
   systemd.services.nix-daemon = buildGuard;
-  systemd.services.nixos-upgrade = buildGuard;
+  systemd.services.nixos-upgrade = lib.mkMerge [
+    buildGuard
+    {
+      requires = [ "fast-packages.service" ];
+      after = [ "fast-packages.service" ];
+      unitConfig.RequiresMountsFor = [ packages ];
+      serviceConfig.ExecStartPre = [ (checkMount "packages") ];
+      environment.XDG_CACHE_HOME = "${packages}/upgrade";
+    }
+  ];
+
+  # Leave the bare mountpoints root-owned and empty. All writable paths
+  # live below them so an unavailable SSD cannot redirect writes to root.
+  systemd.services.fast-packages = privateDirs "packages" [
+    "-o mirsella -g users ${lib.concatStringsSep " " (builtins.attrValues userCaches)}"
+    "-o root -g root ${packages}/upgrade"
+  ];
+  systemd.services.fast-sweep = privateDirs "sweep" [
+    "-o mirsella -g users ${sweep}/data ${sweep}/state"
+  ];
+
+  home-manager.users.mirsella = { config, ... }: {
+    home.file = lib.mapAttrs (_: target: {
+      source = config.lib.file.mkOutOfStoreSymlink target;
+    }) (userCaches // {
+      ".local/share/sweep" = "${sweep}/data";
+      ".local/state/sweep" = "${sweep}/state";
+    });
+    systemd.user.services.sweep.Service = {
+      # The service and interactive Sweep share the same linked state directory.
+      StateDirectory = lib.mkForce "";
+      ExecStartPre = [ (checkMount "sweep") (checkMount "packages") ];
+    };
+  };
+
+  # Tarball caches are Git object stores without refs. Geometric repacking
+  # removes superseded packs but preserves objects needed by Nix's fetcher.
+  systemd.services.nix-repack-upgrade = repack "root" "${packages}/upgrade/nix/tarball-cache-v2";
+  systemd.services.nix-repack-user = repack "mirsella" "${packages}/nix/tarball-cache-v2";
+
+  systemd.services.root-reserve = {
+    description = "Keep 2% of the encrypted ext4 root for privileged writes";
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStartPre = "${pkgs.util-linux}/bin/findmnt --types ext4 --source /dev/mapper/crypt-root --mountpoint /";
+      ExecStart = "${pkgs.e2fsprogs}/bin/tune2fs -m 2 /dev/mapper/crypt-root";
+    };
+  };
 
   services.zfs = {
     autoScrub = {
@@ -124,7 +212,10 @@ in
     repository = "/srv/backup/restic";
     passwordFile = config.sops.secrets."restic-password".path;
     paths = map (mountpoint: "${mountpoint}/.zfs/snapshot/restic-backup") fastMountpoints;
+    # This repository is dedicated to fast. Adding a dataset must not leave
+    # the previous set of paths in a separate retention group forever.
     pruneOpts = [
+      "--group-by host"
       "--keep-daily 7"
       "--keep-weekly 8"
       "--keep-monthly 6"

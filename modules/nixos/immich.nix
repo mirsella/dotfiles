@@ -2,6 +2,7 @@
 let
   version = "v3.4.2";
   mediaPath = "/srv/data/fast/Photos";
+  modelCache = "/srv/immich-models";
   passwordMount = "${config.sops.secrets.immich_db_password.path}:/run/secrets/db_password:ro";
   configFile = (pkgs.formats.json { }).generate "immich.json" {
     server.externalDomain = "https://photos.mirsella.mooo.com";
@@ -43,7 +44,13 @@ in
       serviceConfig.ExecStartPre = "${pkgs.host-tools}/bin/host-tools require-mount fast/data /srv/data/fast ${mediaPath}";
     };
     podman-immich_redis.serviceConfig.RestartSec = "5s";
-    podman-immich_ml.serviceConfig.RestartSec = "5s";
+    podman-immich_ml = {
+      unitConfig.RequiresMountsFor = [ modelCache ];
+      serviceConfig = {
+        RestartSec = "5s";
+        ExecStartPre = "${pkgs.util-linux}/bin/findmnt --source fast/models --mountpoint ${modelCache}";
+      };
+    };
   };
 
   virtualisation.oci-containers.containers = {
@@ -92,7 +99,7 @@ in
     };
     immich_ml = {
       image = "ghcr.io/immich-app/immich-machine-learning:${version}@sha256:739405742a79bd7447227c553bb62ed5491aa36acf00bc667af7f9c93b6fae91";
-      volumes = [ "immich-model-cache:/cache" ];
+      volumes = [ "${modelCache}:/cache:nosuid,nodev" ];
       networks = [ "podman" ];
       podman.sdnotify = "healthy";
       extraOptions = healthcheckOptions "python3 healthcheck.py";

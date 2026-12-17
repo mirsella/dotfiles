@@ -8,9 +8,8 @@ let
   skillsDir = ../../../dotfiles/private_dot_config/opencode/skills;
   skillDirs = lib.filterAttrs (_: type: type == "directory") (builtins.readDir skillsDir);
   cfg = config.programs.agent-tools;
-  # Hosts without desktop cleanup keep their own Trash policy, so every sweep
-  # command there, not only the timer, defaults to these categories.
-  desktopless = "workspaces,builds";
+  # Predator retains its independent 30-day Trash policy.
+  desktopless = "workspaces,builds,caches";
   sweepOnly = lib.optionalString (
     !cfg.sweepDesktop
   ) "export SWEEP_ONLY=\"\${SWEEP_ONLY-${desktopless}}\"\n";
@@ -28,7 +27,7 @@ in
     };
   };
   options.programs.agent-tools.sweepDesktop = lib.mkEnableOption ''
-    hourly pruning of old desktop Trash entries and package cache leftovers
+    hourly pruning of old desktop Trash entries
     by `sweep auto`, beside workspaces and Cargo build directories
   '';
 
@@ -96,7 +95,7 @@ in
         IOSchedulingClass = "idle";
         Environment = [
           # notify-send comes from the host; Nix supplies it where the host has none.
-          "PATH=/run/current-system/sw/bin:/usr/bin:/bin:${lib.makeBinPath [ pkgs.libnotify pkgs.coreutils ]}"
+          "PATH=/run/current-system/sw/bin:/usr/bin:/bin:${lib.makeBinPath [ pkgs.libnotify pkgs.coreutils ]}${lib.optionalString (!cfg.sweepDesktop) ":${config.home.profileDirectory}/bin"}"
           "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus"
           "XDG_DATA_HOME=${config.xdg.dataHome}"
           "XDG_CACHE_HOME=${config.xdg.cacheHome}"

@@ -6,12 +6,29 @@
 temporary Nix builds at `/srv/builds` (48 GiB quota, LZ4, no snapshots or
 backups). The Nix daemon and nightly upgrade check the mounted dataset before
 starting. If `fast` is unavailable, boot and SSH still work. The Nix store,
-swap and signed rollback generations stay on root.
+swap and signed rollback generations stay on root. The encrypted ext4
+root reserves 2% of its blocks for privileged writes.
+
+- `fast/models` at `/srv/immich-models` holds Immich's ML cache (8 GiB).
+- `fast/packages` at `/srv/packages` holds npm, pnpm and Nix download
+  caches (12 GiB). The upgrade uses a private cache; interactive root
+  commands keep their normal paths. On Saturdays at 14:30 Git repacks
+  the two Nix tarball caches without pruning unreferenced objects.
+- `fast/sweep` at `/srv/sweep` holds Sweep's recovery bundles and index.
+  Restore `data` and `state` together. Only this dataset of the three
+  needs snapshots and backups.
 
 On an existing pool, check `zfs list -r fast` before switching. If the
 dataset is missing, run `sudo zfs create -o mountpoint=legacy -o compression=lz4 -o quota=48G fast/builds`.
 After activation, verify `findmnt -M /srv/builds -S fast/builds` and
 `zfs get quota,compression fast/builds`. Never rerun disko on installed disks.
+Create missing `models`, `packages` and `sweep` datasets the same way
+with their respective quotas (none on `sweep`). Before switching, mount
+them, pause Sweep, copy its data and state and the package caches with
+`rsync -aH`, and check the copies by checksum. Move the originals aside
+so Home Manager can link the existing paths. Copy the `immich-model-cache`
+volume to the models mount before replacing it. Verify `sweep wip`, the
+backup and the healthy ML container's `/cache` bind before retiring originals.
 
 Four HDDs provide two LUKS-encrypted RAIDZ1 pools:
 
@@ -79,7 +96,7 @@ created over 30 days ago. Each must have just one name, no containers
 the same repository. It keeps configured pins, parent images and volumes.
 To preview, run the service's `ExecStart` command without `--apply`.
 
-A nightly restic backup copies `fast/data` and `fast/ncdata` from throwaway
+A nightly restic backup copies `fast/data`, `fast/ncdata` and `fast/sweep` from throwaway
 `.zfs/snapshot/restic-backup` snapshots to `/srv/backup/restic` nightly at
 23:50, keeping 7 daily, 8 weekly and 6 monthly snapshots; a monthly check reads
 10% of the repository data. Every scheduled backup job pings a healthchecks.io

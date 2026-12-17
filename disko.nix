@@ -51,6 +51,10 @@
         mountOptions = [ "nofail" ];
         options.mountpoint = "legacy";
       };
+      fastFs = mountpoint: options: extra: (zfsFs mountpoint) // {
+        mountOptions = [ "nofail" "nosuid" "nodev" ] ++ extra;
+        options = { mountpoint = "legacy"; compression = "lz4"; } // options;
+      };
       commonRootFsOptions = {
         compression = "lz4";
         atime = "off";
@@ -84,14 +88,10 @@
           datasets = {
             ncdata = zfsFs "/var/lib/nextcloud/data";
             data = zfsFs "/srv/data/fast";
-            builds = (zfsFs "/srv/builds") // {
-              mountOptions = [ "nofail" "x-systemd.automount" "nosuid" "nodev" ];
-              options = {
-                mountpoint = "legacy";
-                compression = "lz4";
-                quota = "48G";
-              };
-            };
+            builds = fastFs "/srv/builds" { quota = "48G"; } [ "x-systemd.automount" ];
+            models = fastFs "/srv/immich-models" { quota = "8G"; } [];
+            packages = fastFs "/srv/packages" { quota = "12G"; } [];
+            sweep = fastFs "/srv/sweep" {} [];
           };
         };
         tank = {

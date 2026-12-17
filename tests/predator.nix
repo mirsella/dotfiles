@@ -231,6 +231,7 @@ assert lib.assertMsg (
   server.services.restic.backups.fast.repository == "/srv/backup/restic"
   && server.services.restic.backups.fast.initialize
   && server.services.restic.backups.fast.pruneOpts == [
+    "--group-by host"
     "--keep-daily 7"
     "--keep-weekly 8"
     "--keep-monthly 6"
@@ -238,12 +239,13 @@ assert lib.assertMsg (
   && server.services.restic.backups.fast.paths == [
     "/srv/data/fast/.zfs/snapshot/restic-backup"
     "/var/lib/nextcloud/data/.zfs/snapshot/restic-backup"
+    "/srv/sweep/.zfs/snapshot/restic-backup"
   ]
   && lib.hasInfix "zfs snapshot" server.services.restic.backups.fast.backupPrepareCommand
   && lib.hasInfix "zfs destroy" server.services.restic.backups.fast.backupCleanupCommand
   && server.systemd.timers.restic-check.timerConfig.Persistent
   && lib.all (name: server.services.sanoid.datasets.${name}.autosnap)
-    [ "fast/data" "fast/ncdata" "tank/archive" "backups/data" ]
+    [ "fast/data" "fast/ncdata" "fast/sweep" "tank/archive" "backups/data" ]
   && lib.all (unit:
     builtins.elem "zfs-import-backups.service" server.systemd.services.${unit}.requires
     && !(builtins.elem "zfs-import-tank.service" server.systemd.services.${unit}.requires)
@@ -280,6 +282,29 @@ assert lib.assertMsg (
           (lib.toList service.serviceConfig.ExecStartPre)
     ) [ "nix-daemon" "nixos-upgrade" ]
 ) "Both the daemon and local upgrade must build on optional, bounded, unsnapshotted fast/builds";
+assert lib.assertMsg (
+  let
+    fast = layout.disko.devices.zpool.fast.datasets;
+    guarded = service: name:
+      let
+        path = fast.${name}.mountpoint;
+        unit = server.systemd.services.${service};
+      in
+      builtins.elem path unit.unitConfig.RequiresMountsFor
+      && lib.any (cmd: lib.hasInfix "findmnt --source fast/${name} --mountpoint ${path}" cmd)
+        (lib.toList unit.serviceConfig.ExecStartPre);
+  in
+    lib.all (name:
+      let fs = server.fileSystems.${fast.${name}.mountpoint}; in
+      fs.device == "fast/${name}" && !fs.neededForBoot && builtins.elem "nofail" fs.options
+    ) [ "models" "packages" "sweep" ]
+    && lib.all (name: !(builtins.hasAttr "fast/${name}" server.services.sanoid.datasets)
+      && fast.${name}.options ? quota) [ "models" "packages" ]
+    && guarded "podman-immich_ml" "models"
+    && guarded "fast-sweep" "sweep"
+    && guarded "fast-packages" "packages"
+    && guarded "nixos-upgrade" "packages"
+) "Optional SSD writers must verify the right dataset; disposable caches must be bounded and outside snapshots";
 assert lib.assertMsg (
   lib.all (name:
     server.systemd.services.${name}.serviceConfig.UMask == "0077"
@@ -336,7 +361,7 @@ assert lib.assertMsg (
   && !(server.systemd.timers.restic-backups-fast.unitConfig.X-OnlyManualStart or true)
   && lib.hasInfix "--read-data-subset=10%%" server.systemd.services.restic-check.serviceConfig.ExecStart
   && lib.all (mount: builtins.elem mount server.systemd.services."restic-backups-fast".unitConfig.RequiresMountsFor)
-    [ "/srv/backup" "/srv/data/fast" "/var/lib/nextcloud/data" ]
+    [ "/srv/backup" "/srv/data/fast" "/var/lib/nextcloud/data" "/srv/sweep" ]
 ) "Existing Healthchecks jobs must retain their success pings and restic must back up from mounted sources";
 assert lib.assertMsg (
   server.networking.resolvconf.enable
