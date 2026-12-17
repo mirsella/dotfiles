@@ -1,0 +1,129 @@
+diff --git a/crates/cpa-server/src/model_updater.rs b/crates/cpa-server/src/model_updater.rs
+index 24a7dc5..61765ab 100644
+--- a/crates/cpa-server/src/model_updater.rs
++++ b/crates/cpa-server/src/model_updater.rs
+@@ -2,7 +2,8 @@
+ //! for models.json, the Codex client catalog and the Devin catalog. Each reads its
+ //! effective source ([`effective_sources`]) now and every three hours, validates what it
+ //! read, and publishes it only while that source is still the configured one. A failed
+-//! read or an invalid catalog keeps the last valid one. A config reload that changes a
++//! read or an invalid catalog keeps the last valid one and is retried after 30 seconds,
++//! backing off to 10 minutes until a read succeeds. A config reload that changes a
+ //! source switches the updater at once; a read still running for the old source is
+ //! dropped.
+ //!
+@@ -45,6 +46,11 @@ const DEVIN_URLS: [&str; 2] = [
+ 
+ /// Go `ModelsRefreshInterval`.
+ const REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 3600);
++/// First retry after a failed catalog read: startup can race the network, and one failed
++/// read must not leave the embedded catalog in place until the next three-hour refresh.
++const RETRY_MIN: Duration = Duration::from_secs(30);
++/// Cap for the retry backoff while a catalog source stays unreachable.
++const RETRY_MAX: Duration = Duration::from_secs(600);
+ /// Go `maxCodexClientModelsSize`, the cap on every catalog read.
+ const MAX_SIZE: usize = 8 << 20;
+ // ponytail: Go's DefaultClient has no timeout, so a stalled source holds its updater
+@@ -150,15 +156,21 @@ impl Updater {
+         let this = self.clone();
+         tokio::spawn(async move {
+             let run = async {
+-                this.refresh(&token, &source, generation).await;
+-                if source == EMBED {
+-                    return;
+-                }
+-                let start = tokio::time::Instant::now() + REFRESH_INTERVAL;
+-                let mut ticker = tokio::time::interval_at(start, REFRESH_INTERVAL);
++                let mut retry = RETRY_MIN;
+                 loop {
+-                    ticker.tick().await;
+-                    this.refresh(&token, &source, generation).await;
++                    let refreshed = this.refresh(&token, &source, generation).await;
++                    if source == EMBED {
++                        return;
++                    }
++                    let wait = if refreshed {
++                        retry = RETRY_MIN;
++                        REFRESH_INTERVAL
++                    } else {
++                        let wait = retry;
++                        retry = (retry * 2).min(RETRY_MAX);
++                        wait
++                    };
++                    tokio::time::sleep(wait).await;
+                 }
+             };
+             token.run_until_cancelled(run).await;
+@@ -166,25 +178,28 @@ impl Updater {
+     }
+ 
+     /// Go `catalogUpdater.refresh`: publishes only while `generation` is current.
+-    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) {
++    /// Returns false when the read or its publication failed, so the caller retries sooner.
++    async fn refresh(&self, token: &CancellationToken, source: &str, generation: u64) -> bool {
+         let data = match (self.fetch)(source.to_owned()).await {
+             Ok(data) => data,
+-            Err(_) => {
++            Err(reason) => {
+                 if !token.is_cancelled() {
+-                    tracing::warn!("model catalog refresh failed; keeping last valid catalog");
++                    tracing::warn!(%reason, "model catalog refresh failed; keeping last valid catalog");
+                 }
+-                return;
++                return false;
+             }
+         };
+         let state = self.lock();
+         if state.generation != generation || token.is_cancelled() {
+-            return;
++            return true;
+         }
+         let published = (self.publish)(&data);
+         drop(state);
+         if published.is_err() {
+             tracing::warn!("model catalog rejected; keeping last valid catalog");
++            return false;
+         }
++        true
+     }
+ }
+ 
+@@ -265,14 +280,19 @@ fn fetcher(embedded: &'static [u8], defaults: Vec<String>, validate: Validate) -
+             } else {
+                 vec![source]
+             };
++            // Only ReadError categories go into the result, never a source or error text.
++            let mut reasons = Vec::new();
+             for candidate in candidates {
+                 let read = read_source(&candidate).await;
+                 match read.and_then(|data| validate(&data).map(|()| data).map_err(|_| ReadError::Invalid)) {
+                     Ok(data) => return Ok(data),
+-                    Err(reason) => tracing::debug!(?reason, "model catalog source failed"),
++                    Err(reason) => {
++                        tracing::debug!(?reason, "model catalog source failed");
++                        reasons.push(format!("{reason:?}"));
++                    }
+                 }
+             }
+-            Err("no valid model catalog source".to_owned())
++            Err(format!("no valid model catalog source: {}", reasons.join(", ")))
+         })
+     })
+ }
+@@ -468,7 +488,7 @@ pub async fn refresh(urls: &[String]) {
+                 tracing::warn!("model catalog rejected; keeping last valid catalog");
+             }
+         }
+-        Err(_) => tracing::warn!("model catalog refresh failed; keeping last valid catalog"),
++        Err(reason) => tracing::warn!(%reason, "model catalog refresh failed; keeping last valid catalog"),
+     }
+ }
+ 
+@@ -818,6 +838,7 @@ mod tests {
+         let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+         assert!(logs.contains("model catalog source failed"), "{logs}");
+         assert!(logs.contains("model catalog refresh failed"), "{logs}");
++        assert!(logs.contains("reason=no valid model catalog source: "), "{logs}");
+         assert!(!logs.contains("SECRET"), "{logs}");
+     }
+ 

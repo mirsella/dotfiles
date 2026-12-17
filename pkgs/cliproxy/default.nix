@@ -21,7 +21,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-iaaz5875qGYg7bzFvtc7TbMQfYWighutkRLf3t6QTb0=";
   };
   cargoHash = "sha256-Ei8vXR8u2aQlNcQ27mIIY6SpahrnBYuk/R8p5xc3+FY=";
-  patches = [ ./pace-affinity.patch ];
+  # model-catalog-retry: retry a failed models.json read with backoff and log why it
+  # failed. Drop it once upstream fixes
+  # https://github.com/vayungodara/cliproxy-rs/issues/306.
+  patches = [ ./pace-affinity.patch ./model-catalog-retry.patch ];
   nativeBuildInputs = [ cmake gitMinimal perl pkg-config rustPlatform.bindgenHook ];
   buildInputs = [ zstd ];
   dontUseCmakeConfigure = true;
