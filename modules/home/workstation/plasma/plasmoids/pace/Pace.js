@@ -1,4 +1,7 @@
 const day = 86400
+// Match PACED_LEAD. Never shift the actual refill or the bridge to it.
+const pacedLead = 15 * 60
+const pacedWeek = 7 * day - pacedLead
 const routes = [
     { id: "paced-reset", label: "Paced reset" },
     { id: "max-first", label: "Max first" },
@@ -13,7 +16,8 @@ function account(a, checked, now, start) {
     if (!week || a.unavailable || week.reset <= now)
         return { plan, missing: true }
     const left = 100 - week.used
-    const delta = left - 100 * (week.reset - checked) / (7 * day)
+    const target = week.reset - pacedLead
+    const delta = left - 100 * Math.max(0, target - checked) / pacedWeek
     const trace = (a.trace || []).filter(p => p[0] < checked)
     trace.push([checked, left])
     // Providers can round a fresh reset up by a minute. Always keep the
@@ -31,7 +35,7 @@ function account(a, checked, now, start) {
         if (left && w.reset > now && w.used > 0)
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
-    return { plan, price: a.capacity ? 200 * a.capacity : a.price, left, delta, reset: week.reset, points, source: a,
+    return { plan, price: a.capacity ? 200 * a.capacity : a.price, left, delta, reset: week.reset, target, points, source: a,
              empty: left === 0 ? checked : null, risk: false, details: details.join("   ·   ") }
 }
 
@@ -44,6 +48,37 @@ function usageSplit(split) {
     if (share === null) return "—"
     const mine = Math.round(100 * share)
     return "≈" + mine + "% / " + (100 - mine) + "%"
+}
+
+function directUsage(split) {
+    const devices = ["main", "laptop"]
+    const counts = (split.direct || []).map((n, i) => n == null ? "" : devices[i] + " " + n).filter(Boolean)
+    return counts.length ? "\nDirect Sleev calls in sample: " + counts.join(" · ") : ""
+}
+
+function weeklyTiming(plan, stamp) {
+    if (!plan?.target) return ""
+    const lines = ["Weekly target: " + stamp(plan.target)]
+    const weekly = plan.source.accuracy?.weekly
+    const last = weekly?.last
+    if (!last) return lines[0] + "\nCollecting the first weekly comparison."
+    const offset = s => s === 0 ? "on time" : duration(Math.abs(s)) + (s < 0 ? " early" : " late")
+    if (last.firstEmpty == null) {
+        lines.push("Last reading: " + percent(last.remaining) + " left at " + stamp(last.lastAvailable))
+    } else if (last.targetError == null) {
+        lines.push("Already empty or missing readings. Timing unknown.")
+    } else {
+        lines.push("First seen empty: " + stamp(last.firstEmpty) + " (" + offset(last.targetError) + " vs " + stamp(last.target) + ")")
+        lines.push("Last available: " + stamp(last.lastAvailable))
+    }
+    if (last.forecast) {
+        const predicted = last.forecast.empty
+        lines.push("Day-ahead forecast: " + (predicted == null ? "lasts to reset" : stamp(predicted)) +
+                   (last.forecastError == null ? "" : " (actual " + offset(last.forecastError) + ")"))
+    }
+    if (weekly.p80 != null)
+        lines.push("Day-ahead error (80th percentile): " + duration(weekly.p80) + " · " + weekly.checks + " weeks")
+    return lines.join("\n")
 }
 
 function rate(a, t) {
@@ -83,50 +118,60 @@ function jointDemand(load, plans, checked, end) {
     const base = totals(load.mine, checked, end + 7 * day)
     const mine = (a, b) => base(a, b) + surge(load.surge, load.observed, a, b)
     const outside = totals(load.external, checked, end + 7 * day)
+    const fixed = load.fixed_max ? totals(load.fixed_max, checked, end + 7 * day) : () => 0
+    const maxDemand = (a, b) => mine(a, b) / load.ratio + fixed(a, b)
     return (t, target) => {
         const max = plans[1].reset + (t >= plans[1].reset ? 7 * day : 0)
-        const firstReset = Math.min(max, target + 3600)
+        const firstReset = Math.min(max, target + pacedLead)
         const burst = load.burst * Math.max(0, Math.min(1, (load.until - t) / 3600))
         return {
             mine: mine(t, target), later: mine(max, target), outside: outside(t, target) + burst,
             incoming: mine(t, Math.min(t + 3600, target)), ratio: load.ratio, cost: load.cost, burst,
-            maxIncoming: mine(t, Math.min(t + 3600, max - 3600)) / load.ratio,
-            maxMine: mine(t, max - 3600) / load.ratio,
+            fixed: fixed(t, target), laterFixed: fixed(max, target),
+            maxIncoming: maxDemand(t, Math.min(t + 3600, max - pacedLead)),
+            maxMine: mine(t, max - pacedLead) / load.ratio,
+            maxFixed: fixed(t, max - pacedLead), maxBridge: maxDemand(t, firstReset),
             bridge: mine(t, firstReset), external: outside(t, firstReset) + burst,
-            windowDemand: reset => mine(t, Math.min(reset, firstReset)) / load.ratio
+            windowDemand: reset => maxDemand(t, Math.min(reset, firstReset))
         }
     }
 }
 
 // Keep the same protection as Workload::paced_demand in the controller.
-function protectedDemand(j, maxLeft, window, t, target) {
+function protectedDemand(j, maxLeft, window, t, target, share) {
     if (t >= target) return 0
     const {mine, later} = j
-    let absorb = Math.min(mine - later, maxLeft * j.ratio) + Math.min(later, 100 * j.ratio)
+    const room = left => Math.max(0, left) * j.ratio
+    let absorb = Math.min(mine - later, room(maxLeft - (j.fixed - j.laterFixed))) +
+                 Math.min(later, room(100 - j.laterFixed))
     if (j.cost > 0) {
         const reset = window.reset || t + 18000
         const allowance = 100 - window.used + Math.max(0, target - reset) / 180
-        absorb = Math.min(absorb, allowance * j.ratio / j.cost)
+        absorb = Math.min(absorb, room(allowance / j.cost - j.fixed))
     }
-    return j.outside + Math.max(mine - absorb, j.incoming)
+    const pinned = target - t <= 3600 ? Math.min(1, (share ?? 1) + (target - t) / 7200) : 1
+    return j.outside + Math.max(mine - absorb, j.incoming * pinned)
 }
 
 // Match Workload::rescue. A plan behind weekly pace can still help if
-// continuing chats would exhaust its partner before the final hour.
+// continuing chats would exhaust its partner before its target.
 function rescue(j, left, share, max, fast, gap, t, ultra, personal) {
     if (share == null) return null
     const soon = personal <= ultra ? 1 : 0
     for (let src = soon, i = 0; i < 2; ++i, src = 1 - src) {
         const remaining = (src ? personal : ultra) - t
-        if (remaining <= 3600 || remaining > 43200) continue
+        if (remaining <= pacedLead || remaining > 43200) continue
         if (src === 0) {
             const pinned = share * j.mine
             if (pinned > 0 && pinned + j.outside > left[0] && !fast &&
-                left[1] >= 2 + j.bridge / j.ratio &&
+                left[1] >= 2 + j.maxBridge &&
                 (!j.cost || j.windowDemand(max.reset || t + 18000) * j.cost <= 100 - max.used))
                 return 1
-        } else if ((1 - share) * j.maxMine > left[1] && gap >= 2 &&
-                   left[0] >= 2 + j.bridge + j.external) return 0
+        } else {
+            const pinned = (1 - share) * j.maxMine
+            if (pinned > 0 && pinned + j.maxFixed > left[1] && gap >= 2 &&
+                left[0] >= 2 + j.bridge + j.external) return 0
+        }
     }
     return null
 }
@@ -139,12 +184,23 @@ function schedule(plans, checked, end) {
     // Count that partial day in proportion to the hours actually observed.
     const coverage = plans.map(p => Math.min(day, p.source.sampleSeconds ?? day))
     const longest = Math.max(1, ...coverage)
-    const shares = plans.map(p => personalShare(p.source.split) ?? 1)
     const paired = plans.length === 2
+    const shares = plans.map(p => {
+        const s = p.source.split
+        if (paired && s?.routable != null && s.mine + s.other > 0)
+            return s.routable / (s.mine + s.other)
+        return personalShare(s) ?? 1
+    })
+    // Of the load fixed to this login, only my native calls respond to a cut.
+    const nativeShare = plans.map(p => {
+        const s = p.source.split
+        const native = paired && s?.routable != null ? s.mine - s.routable : 0
+        return native > 0 ? native / (native + s.other) : 0
+    })
     const interval = paired || plans[0].source.activeSessions ? 600 : 3600
     const times = [checked, end]
     for (const p of plans)
-        for (const t of [p.reset, p.reset - 3600, p.reset - 43200, p.reset - day])
+        for (const t of [p.reset, p.target, p.reset - 43200, p.reset - day])
             if (checked < t && t < end) times.push(t)
     times.sort((a,b) => a - b)
     const steps = []
@@ -162,42 +218,45 @@ function schedule(plans, checked, end) {
     }
     // Include the rest of the new week when Ultra resets before Max.
     const reset = plans[0].reset
-    for (let t = end; paired && !load && end > reset && t < reset + 7 * day - 3600;) {
-        const next = Math.min(reset + 7 * day - 3600, (Math.floor(t / 3600) + 1) * 3600)
+    const ultraTarget = plans[0].target
+    for (let t = end; paired && !load && end > reset && t < ultraTarget + 7 * day;) {
+        const next = Math.min(ultraTarget + 7 * day, (Math.floor(t / 3600) + 1) * 3600)
         reserve += rate(source, t) * (next - t)
         t = next
     }
     // Sample the local-hour profile once, not once per routing decision.
-    let hour, mine, other, sharedRate
+    let hour, mine, other, native, sharedRate
     let until = times.pop()
     while (until > checked) {
         while (times[times.length - 1] === until) times.pop()
         const t = Math.max(times[times.length - 1], (Math.ceil(until / interval) - 1) * interval)
-        if (load && hour !== Math.floor(t / 3600)) {
+        if (hour !== Math.floor(t / 3600)) {
             hour = Math.floor(t / 3600)
-            const h = new Date(t * 1000).getHours()
-            mine = load.mine[h] * plans[0].price / 3600
-            other = [load.external[h] / 3600, 0]
-        } else if (hour !== Math.floor(t / 3600)) {
-            hour = Math.floor(t / 3600)
-            mine = 0
-            other = plans.map((p, i) => {
-                const demand = rate(p.source, t)
-                if (i === 0) sharedRate = demand
-                const r = demand * coverage[i] / longest
-                mine += r * shares[i] * p.price
-                return r * (1 - shares[i])
-            })
+            if (load) {
+                const h = new Date(t * 1000).getHours()
+                mine = load.mine[h] * plans[0].price / 3600
+                other = [load.external[h] / 3600, (load.fixed_max?.[h] ?? 0) / 3600]
+            } else {
+                mine = 0
+                other = plans.map((p, i) => {
+                    const demand = rate(p.source, t)
+                    if (i === 0) sharedRate = demand
+                    const r = demand * coverage[i] / longest
+                    mine += r * shares[i] * p.price
+                    return r * (1 - shares[i])
+                })
+            }
+            native = other.map((fixed, i) => fixed * nativeShare[i])
         }
         if (until === reset) reserve = 0
-        const target = reset + (t >= reset ? 7 * day : 0) - 3600
+        const target = ultraTarget + (t >= reset ? 7 * day : 0)
         if (!load && t < target) reserve += sharedRate * (until - t)
         const margin = (target - t > 21600 ? source.dayMargin : null) ?? source.margin ?? 2
         const jointLoad = joint ? joint(t, target) : null
         let current = mine
         for (const [extra, observed] of bursts)
             current += surge(extra, observed, t, until) / (until - t)
-        steps.push({t, until, target, mine: current, other, demand: reserve, margin, jointLoad})
+        steps.push({t, until, target, mine: current, other, native, demand: reserve, margin, jointLoad})
         until = t
     }
     return steps.reverse()
@@ -214,11 +273,10 @@ function route(plans, left, mode, step, t, max, share) {
     const fast = max.used > 5 + Math.max(0, 100 - (max.reset - t) / 180)
     const j = step.jointLoad
     const m = reset(plans[1])
-    const a = Math.max(0, step.target - t), b = Math.max(0, m - t - 3600)
-    const floor = 100 / (7 * day - 3600)
-    const demand = j ? protectedDemand(j, left[1], max, t, step.target) : step.demand
-    const uGap = left[0] - Math.max(floor * a, demand) - step.margin * Math.min(1, a / 21600)
-    const mGap = left[1] - Math.max(floor * b, j ? j.maxIncoming : 0)
+    const a = Math.max(0, step.target - t), b = Math.max(0, m - t - pacedLead)
+    const demand = j ? protectedDemand(j, left[1], max, t, step.target, share) : step.demand
+    const uGap = left[0] - Math.max(100 * a / pacedWeek, demand) - step.margin * Math.min(1, a / 21600)
+    const mGap = left[1] - Math.max(100 * b / pacedWeek, j ? j.maxIncoming : 0)
     const dest = j && rescue(j, left, share, max, fast, uGap, t, ultra, m)
     if (dest != null) return dest
     if (uGap < 0 && mGap < 0)
@@ -292,7 +350,8 @@ function simulate(plans, mode, steps, fraction, record) {
                 const w = windows[i]
                 const share = i === 0 ? ultraShare : 1 - ultraShare
                 rates[i] = (i === 0 ? first : second)
-                    ? step.other[i] + step.mine * fraction * share / plans[i].price : 0
+                    ? step.other[i] - step.native[i] * (1 - fraction)
+                        + step.mine * fraction * share / plans[i].price : 0
                 zero[i] = rates[i] ? t + left[i] / rates[i] : Infinity
                 cap[i] = Infinity
                 if (w.cost && rates[i]) {
@@ -307,15 +366,17 @@ function simulate(plans, mode, steps, fraction, record) {
             }
             if (dest < 0) {
                 downtime += next - t
-                if (downtime > 1) short = true
+                // Show the real gap, but don't recommend a cut just to
+                // stretch an exhausted week through its final 15 minutes.
+                const onTarget = plans.some((p, i) => !left[i] && t >= p.target - 1 && t < p.reset)
+                if (!onTarget && downtime > 1) short = true
             }
             for (let i = 0; i < plans.length; ++i) {
                 const p = plans[i]
                 const w = windows[i]
                 w.used = cap[i] <= next ? 100 : w.used + rates[i] * w.cost * (next - t)
                 left[i] = zero[i] <= next ? 0 : Math.max(0, left[i] - rates[i] * (next - t))
-                const guard = p.plan === "Ultra" || (paired && mode === "paced-reset") ? 3600 : 0
-                if (guard && p.left && !left[i] && next < p.reset - guard - 1) short = true
+                if (p.left && !left[i] && next < p.target - 1) short = true
                 if (record) {
                     if (!left[i] && p.empty === null && next < p.reset) p.empty = next
                     addPoint(p.points, next, left[i], steps[0].t)
@@ -341,11 +402,10 @@ function forecast(row, mode, checked, end) {
     const result = simulate(plans, mode, steps, 1, true)
     if (result.routes.length) row.routes = result.routes
     row.downtime = result.downtime
-    row.paced = mode === "paced-reset" && plans.length === 2
     for (const p of plans)
-        p.risk = p.empty !== null && p.empty < p.reset - (row.paced || p.plan === "Ultra" ? 3601 : 1)
+        p.risk = p.empty !== null && p.empty < p.target - 1
     if (!result.short) return
-    if (plans.every(p => !p.left) || !steps.some(s => s.mine > 0)) {
+    if (plans.every(p => !p.left) || !steps.some(s => s.mine > 0 || s.native.some(n => n > 0))) {
         row.cut = null
         return
     }

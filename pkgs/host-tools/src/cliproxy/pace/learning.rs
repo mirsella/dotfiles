@@ -1,8 +1,7 @@
-use super::{BIN, DAY, HOUR, History, Pattern, Window};
+use super::{BIN, Counts, DAY, HOUR, History, Pattern, Window, direct};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 const HORIZON: i64 = 6 * HOUR;
 
@@ -133,8 +132,6 @@ impl Feedback {
     }
 }
 
-type Counts = BTreeMap<i64, u32>;
-
 // Compare the two meters over the same stretch of a five-hour window.
 // The first reading can be mid-window; neither reset nor a cap is a delta.
 #[derive(Serialize, Deserialize)]
@@ -206,8 +203,10 @@ pub(super) struct Split {
     until: i64,
     seconds: i64,
     mine: f64,
+    routable: f64,
     other: f64,
     hermes: Option<f64>,
+    direct: [Option<u32>; 2],
 }
 
 impl Traffic {
@@ -265,11 +264,18 @@ impl Traffic {
 impl History {
     // The meter is account-wide. Estimate background spending during quiet
     // intervals and subtract that rate from active ones in the same cycle.
-    pub(super) fn split(&self, current: Window, hermes: Option<&Counts>) -> Option<Split> {
+    pub(super) fn split(
+        &self,
+        current: Window,
+        hermes: Option<&Counts>,
+        devices: &direct::Activity,
+    ) -> Option<Split> {
         let mut spend = [0.; 4];
         let mut bins = [0; 4];
         let mut from = None;
         let mut until = 0;
+        let mut direct = devices.map(|d| d.map(|_| 0));
+        let mut relay = (0., 0);
         for (&t, &n) in &self.traffic.local {
             let Some((a, b)) = self.pair(t, t + BIN) else {
                 continue;
@@ -281,7 +287,18 @@ impl History {
                 continue;
             }
             let bot = hermes.is_some_and(|h| h.contains_key(&t));
-            let active = usize::from(n > 0) + 2 * usize::from(bot);
+            if n > 0 && !bot {
+                relay.0 += b.used - a.used;
+                relay.1 += 1;
+            }
+            let mut mine = n > 0;
+            for (device, total) in devices.iter().zip(&mut direct) {
+                if let (Some(count), Some(total)) = (device.and_then(|d| d.get(&t)), total) {
+                    *total += count;
+                    mine = true;
+                }
+            }
+            let active = usize::from(mine) + 2 * usize::from(bot);
             spend[active] += b.used - a.used;
             bins[active] += 1;
             from.get_or_insert(t);
@@ -294,15 +311,18 @@ impl History {
             return None;
         }
         // Simultaneous traffic cannot be assigned reliably. Leave it in rest.
-        let above_idle = |i: usize| (spend[i] - spend[0] * bins[i] as f64 / bins[0] as f64).max(0.);
-        let mine = above_idle(1);
+        let above_idle =
+            |points: f64, count: i64| (points - spend[0] * count as f64 / bins[0] as f64).max(0.);
+        let mine = above_idle(spend[1], bins[1]);
         Some(Split {
             from: from?,
             until,
             seconds,
             mine,
+            routable: above_idle(relay.0, relay.1).min(mine),
             other: total - mine,
-            hermes: hermes.map(|_| above_idle(2)),
+            hermes: hermes.map(|_| above_idle(spend[2], bins[2])),
+            direct,
         })
     }
 }
@@ -356,26 +376,39 @@ mod tests {
             samples: (0..=48).map(|i| (i * BIN, meter(i))).collect(),
             ..Default::default()
         };
-        assert!(h.split(meter(48), None).is_none());
+        let none = [None, None];
+        assert!(h.split(meter(48), None, &none).is_none());
         h.traffic.local = (0..48).map(|i| (i * BIN, (i % 2) as u32)).collect();
         assert_eq!(h.traffic.recent(48 * BIN), 1);
-        let split = h.split(meter(48), None).unwrap();
+        let split = h.split(meter(48), None, &none).unwrap();
         assert!((split.mine - 7.2).abs() < 0.001);
         assert!((split.other - 4.8).abs() < 0.001);
-        let bot = BTreeMap::from([(BIN, 1)]);
-        let overlap = h.split(meter(48), Some(&bot)).unwrap();
+        let bot = Counts::from([(BIN, 1)]);
+        let overlap = h.split(meter(48), Some(&bot), &none).unwrap();
         assert!(overlap.mine < split.mine);
         assert_eq!(overlap.hermes, Some(0.));
         h.traffic.local.values_mut().for_each(|n| *n = 0);
-        let alone = h.split(meter(48), Some(&bot)).unwrap();
+        let alone = h.split(meter(48), Some(&bot), &none).unwrap();
         assert!(alone.hermes.unwrap() > 0.);
+        let main = (0..24).map(|i| ((2 * i + 1) * BIN, 3)).collect();
+        let direct = [Some(&main), Some(&bot)];
+        let native = h.split(meter(48), None, &direct).unwrap();
+        assert_eq!(native.direct, [Some(72), Some(1)]);
+        assert_eq!(native.mine, split.mine);
+        assert_eq!(native.routable, 0.);
+        assert_eq!(split.routable, split.mine);
+        assert_eq!(
+            h.split(meter(48), Some(&bot), &direct).unwrap().mine,
+            overlap.mine
+        );
         assert!(
             h.split(
                 Window {
                     used: 0.,
                     reset: 14 * DAY
                 },
-                None
+                None,
+                &direct
             )
             .is_none()
         );

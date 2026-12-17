@@ -52,6 +52,8 @@ pub enum Action {
     Predator,
     /// Print the current Pace report as JSON.
     Pace,
+    /// Share direct subscription request counts from this workstation.
+    Direct,
     /// Set how Predator assigns new Claude chats.
     Route {
         #[arg(value_enum)]
@@ -472,6 +474,7 @@ pub fn run(action: Action) -> Result<()> {
             };
         }
         Action::Pace => return pace::report(),
+        Action::Direct => return pace::direct::sync(&dir),
         Action::Route { mode } => return pace::route_claude(mode),
         Action::ClaudeReset => return pace::claude_reset(),
         Action::Grant { action } => {

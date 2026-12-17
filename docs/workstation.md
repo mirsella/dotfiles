@@ -29,9 +29,10 @@ fresh when Plasma restarts.
 In [local mode](agents.md#choosing-a-gateway), each app uses its own login.
 Pace hides shared balances and account controls. On Predator, the panel
 shows Claude and OpenAI. `40% −10%` means 40% remains where
-50% would be on pace. Each plan's target falls from 100% to 0% at a
-constant rate over its own seven-day window. Past habits never change
-this target. Claude combines balances and differences by estimated capacity.
+50% would be on pace. Each plan's target balance falls at a constant
+rate from 100% at the start of the week to 0% fifteen minutes before
+its reported reset. A 21:00 reset means a 20:45 target. Past habits
+never change this target. Claude combines balances and differences by estimated capacity.
 Max starts at half of Ultra. Pace compares the median token workload per
 weekly point after eight qualifying hours on each plan for the same model.
 Predator recomputes the estimate hourly. `host-tools cliproxy status`
@@ -51,16 +52,19 @@ along the curve. Between readings, the chart interpolates. If a meter
 is missing, the combined balance stays blank.
 
 The shaded area under the Claude forecast shows how much each plan
-contributes to the balance: peach for Ultra, mint for Max. Hover over the
-forecast to see which plan would take a new chat. Changing modes can move work between plans without changing
+contributes to the balance: peach for Ultra, mint for Max. In the open
+applet, **New chats** shows which plan would take a session at each point.
+Red means neither plan is available. The compact previews omit this strip.
+Changing modes can move work between plans without changing
 the total. If Max is empty, every mode uses Ultra until Max refills.
 
 **Runs out** predicts when each plan will run out. **Downtime** adds up
 the time when weekly or five-hour limits block every plan for a provider
 through the end of the chart, including after a refill. **Est. cut**
-estimates how much less of your usual work would avoid that gap and keep
-Ultra available until its final hour. Paced reset aims to keep both
-plans available until their respective final hours. A dash means no cut is suggested. **Unavoidable**
+estimates how much less work you can do to keep each plan available
+until its target. If a weekly balance runs out in the last 15 minutes,
+Pace still shows any downtime but suggests no cut for that gap.
+For OpenAI, Pace only forecasts usage. A dash means no cut is suggested. **Unavoidable**
 means even stopping your own usage wouldn't meet the target.
 The graph and estimates use the same simulation. It
 rechecks the selected policy every ten minutes and at caps and resets.
@@ -79,7 +83,14 @@ then it uses only the known window and lets the clock catch up to usage.
 **You / rest** splits measured consumption into two shares totaling 100%.
 Hover for the original weekly quota points, dates and coverage. Pace compares
 ten-minute periods with successful requests to quiet periods. Predator
-counts both workstations together. Native requests can count toward "rest".
+counts both workstations together. Hover to see how many direct Sleev calls
+each workstation contributed to those periods. Every five minutes while
+Predator is selected, `pace-direct` sends a week of completed ten-minute
+counts and hashed login IDs. It skips relay traffic, failed calls and calls
+without output. Sleev doesn't record the login for each call. Pace assumes
+the current login for the initial week and starts fresh on a login change.
+Direct usage counts as yours. When there were no relay calls on a plan,
+its spending stays on that plan in the forecast, even if you switch routes.
 Pace subtracts the quiet rate from active periods. The remainder
 can include other users, untracked clients and delayed meter updates.
 On Predator the tooltip estimates the part of "rest" due to Hermes when
@@ -89,6 +100,15 @@ and Hermes activity stay in "rest" without assigning either a share.
 Pace needs at least six hours of paired readings, including an hour of
 quiet, in the current cycle. Without a split the forecast treats the
 account's demand as yours.
+
+Hover over **Runs out** to compare the first empty reading with the
+15-minute target and the forecast made about a day earlier. The actual
+depletion happened between the last available and first empty readings.
+Pace skips timing errors across gaps over ten minutes or when it first
+sees a plan already empty. If a plan lasts, it shows the last balance
+before refill. Pace keeps twelve completed weeks per account. After four
+weeks with comparable times it shows the 80th percentile of the absolute
+day-ahead errors, so you can judge how precise the estimate is.
 
 Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The panel and
 desktop share one refresh timer, report, forecast and routing selection.
@@ -126,7 +146,7 @@ points of temporary protection, fading over an hour.
 
 **Paced reset** starts with the plan that refills first, but diverts
 new chats if that plan looks likely to run out too soon. If ongoing chats
-would still empty it before its last hour, Pace can move a small chat on
+would still empty it before its target, Pace can move a small chat on
 its next turn. For example, Max can help Ultra make it through the next
 six hours even if Max is behind its own weekly pace. Moves work both ways,
 but Pace keeps a reserve for other Ultra users. A confirmed Max five-hour
@@ -153,8 +173,8 @@ metadata it simulates new chats only. `--calls file.json` accepts a JSON
 array of `[unixSeconds, numericSessionId, requestBytes, cacheReadTokens]`
 for a combined trace. `lastDayScenarios` needs a full day and assumes
 12% Ultra and 30% Max left, varying Max's five-hour cost from 10 to 20
-points per weekly point. `earlySeconds` measures time before Ultra's
-last hour. `emptyBeforeResetSeconds` reports how long each newly depleted
+points per weekly point. `earlySeconds` measures time without Ultra before
+its final 15 minutes. `emptyBeforeResetSeconds` reports how long each newly depleted
 plan was empty before reset, in Ultra, Max order. `cacheReadsAtRisk` counts reads on simulated moves, not lost
 tokens. The simulation never writes live routing state.
 

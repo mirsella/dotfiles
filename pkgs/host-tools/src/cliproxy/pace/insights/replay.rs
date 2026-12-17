@@ -84,12 +84,12 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
             if p.session.is_some_and(|w| w.reset <= t) {
                 p.session = None;
             }
-            let personal = if i == 1 {
-                b.spend[i]
-            } else if b.active[i] {
+            let personal = if !b.active[i] {
+                0.
+            } else if i == 0 {
                 (b.spend[i] - quiet.0 / quiet.1.max(1) as f64).max(0.)
             } else {
-                0.
+                b.spend[i]
             };
             mine += personal * weights[i];
             external[i] = b.spend[i] - personal;
@@ -185,7 +185,7 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
             }
         }
         if ultra.used >= 100. {
-            early = early.max((ultra.reset - HOUR - t - BIN).max(0))
+            early = early.max((ultra.reset - PACED_LEAD - t - BIN).max(0))
         }
         if plans[0].available(t)?.is_none() && plans[1].available(t)?.is_none() {
             capped += BIN

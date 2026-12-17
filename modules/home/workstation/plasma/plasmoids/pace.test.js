@@ -44,7 +44,7 @@ assert.equal(shared.left, 80)
 assert.equal(pace.signed(shared.delta), "−5.7%")
 assert.equal(shared.risk, false)
 assert.equal(personal.empty, now)
-assert.equal(pace.signed(personal.delta), "−28.6%")
+assert.equal(pace.signed(personal.delta), "−28.5%")
 const at = (row, days, before) => pace.valueAt(row.points, now + days * day, before)
 const close = (a,b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} vs ${b}`)
 close(at(claude, 0), 80)
@@ -93,15 +93,30 @@ assert.equal(simultaneous.points.filter(p => p[0] === now + 2 * day).length, 2)
 assert.equal(pro.risk, true)
 assert.equal(pace.signed(pro.delta), "−15.7%")
 const project = a => pace.summary({checked: now, accounts: [a]}, now).rows[0].plans[0]
-assert.equal(pace.signed(project(account("Max", 40, 3.5, 10)).delta), "+10.0%")
+assert.equal(pace.signed(project(account("Max", 40, 3.5, 10)).delta), "+10.1%")
 assert.equal(pro.empty, now + 56 * 3600)
 assert.equal(pace.duration(pro.empty - now), "2d 8h")
 assert.equal(pace.summary(report, now + 300).rows[1].plans[0].empty, pro.empty)
-assert.equal(project(account("Ultra", 77, 1, 24)).risk, false)
+assert.equal(project(account("Ultra", 76, 1, 24)).risk, false)
 assert.equal(project(account("ChatGPT", 77, 1, 24)).risk, true)
-assert.equal(project(account("Ultra", 78, 1, 24)).risk, true)
+assert.equal(project(account("Ultra", 77, 1, 24)).risk, true)
 assert.equal(project(account("Ultra", 98, 1, null)).points.length, 1)
 assert.equal(project(account("Ultra", 98, 1, 0)).empty, null)
+// At one point per hour, a 45-minute balance covers a reset an hour
+// away. Moving the reported reset a minute later should trigger a cut.
+for (const plan of ["Ultra", "Max", "ChatGPT"]) {
+    const solo = minutes => pace.summary({checked: now, accounts: [
+        account(plan, 99.25, minutes / 1440, 24)
+    ]}, now).rows[0]
+    const exact = solo(60)
+    assert.equal(exact.plans[0].risk, false)
+    assert.equal(exact.cut, undefined)
+    close(exact.downtime, 900)
+    close(at(exact.plans[0], 1/24), 100)
+    assert.equal(solo(61).plans[0].risk, true)
+    assert.equal(solo(61).cut, 3)
+    assert.equal(solo(10).delta, 0.75)
+}
 const hourly = Array(24).fill(0)
 hourly[new Date((now + 5 * 3600) * 1000).getHours()] = 12
 const burst = project({ ...account("ChatGPT", 94, 1, 12), hourly })
@@ -118,6 +133,14 @@ assert.ok(pace.rate(quiet, sat - day) > 0)
 const busy = {...account("Ultra", 80, 3, 24), split: {mine: 3, other: 1}}
 const route = (routing, m) => pace.summary({checked: now, routing, accounts: [busy, m]}, now).rows[0]
 const fresh = account("Max", 0, 2, 0)
+const nativeOnly = {...account("Ultra", 0, 3, 24), split: {mine: 24, other: 0, routable: 0}}
+const direct = pace.summary({checked: now, routing:"max-first", accounts:[nativeOnly, fresh]}, now).rows[0]
+close(at(direct.plans[0], 1), 76)
+close(at(direct.plans[1], 1), 100)
+const tightNative = {...account("Ultra", 88, 1, 24), split: nativeOnly.split}
+const nativeCut = a => pace.summary({checked: now, routing:"max-first", accounts:[a, fresh]}, now).rows[0].cut
+assert.equal(nativeCut(tightNative), 50)
+assert.equal(nativeCut({...tightNative, split: {mine: 6, other: 18, routable: 0}}), null)
 const defaultRoute = route("paced-reset", fresh)
 const warmup = route("paced-reset", {...account("Max", 0, 7, null), sampleSeconds: null})
 close(at(warmup.plans[1], 0.5), 82)
@@ -151,7 +174,7 @@ assert.equal(firstRoute(account("Ultra", 21, 5, 9.6)), "Ultra")
 assert.equal(firstRoute(account("Ultra", 21, 5, 16)), "Max")
 assert.equal(firstRoute(account("Ultra", 32, 5, null)), "Max")
 assert.equal(firstRoute(account("Ultra", 85, 1, 9.6)), "Max")
-assert.equal(firstRoute(account("Ultra", 99, 1/24, 80)), "Ultra")
+assert.equal(firstRoute(account("Ultra", 99, 1/24, 80)), "Max")
 const paired = (u, m) => pace.summary({checked: now, routing: "paced-reset", accounts: [u, m]}, now).rows[0].plans
 close(at(paired(slack, fresh)[0], 1 / 24), 90)
 const diversion = pace.summary({checked: now, routing: "paced-reset", accounts: [slack, fast]}, now).rows[0]
@@ -186,7 +209,7 @@ uneven[1].limits.session = {used: 57, reset: now + 3600}
 assert.equal(pace.summary({checked: now, routing: "paced-reset", accounts: [
     {...uneven[0], sessionCost: 18, recentRequests: 8},
     {...uneven[1], sessionCost: 7, recentRequests: 10}
-]}, now).rows[0].cut, 35)
+]}, now).rows[0].cut, 36)
 assert.equal(pace.routeAt(forecast("paced-reset", fresh), now + 2 * day), "Ultra")
 close(at(paired(account("Ultra", 10, 1, 24), fresh)[0], 1 / 24), 89)
 close(at(route("paced-reset", fast).plans[0], 0.5), 17)
@@ -199,7 +222,7 @@ const joint = {mine: Array(24).fill(1), external: Array(24).fill(0.25),
 const sharedLoad = {...account("Ultra", 78, 1, 50), workload: joint, recentRequests: 1}
 const pairRow = (u, m, routing="paced-reset") => pace.summary({checked:now, accounts:[u, m], routing}, now).rows[0]
 const spare = pairRow(sharedLoad, {...fresh, recentRequests: 1})
-const target = now + 23 * 3600
+const target = now + day - 900
 const parallel = {...joint, surge:4, observed:now}
 const peak = pace.jointDemand(parallel, spare.plans, now, now + 2 * day)
 close(peak(now, target).incoming, 3)
@@ -208,13 +231,14 @@ close(peak(now + 3600, target).incoming, 1)
 const hot = pace.schedule([{...spare.plans[0],source:{...sharedLoad,workload:parallel}},spare.plans[1]],now,now+7200)
 close(hot.reduce((sum,s)=>sum+s.mine*(s.until-s.t),0)/spare.plans[0].price,4)
 const demand = pace.jointDemand(joint, spare.plans, now, now + 2 * day)(now, target)
-close(pace.protectedDemand(demand, 100, {}, now, target), 0.25 * 23 + 1 + 2)
-close(pace.protectedDemand(demand, 10, {}, now, target), 0.25 * 23 + 18 + 2)
+close(demand.bridge, 24) // Max still has to cover the full interval to refill.
+close(pace.protectedDemand(demand, 100, {}, now, target), 0.25 * 23.75 + 1 + 2)
+close(pace.protectedDemand(demand, 10, {}, now, target), 0.25 * 23.75 + 18.75 + 2)
 assert.equal(pace.routeAt(spare, now), "Ultra")
 const earliest = u => pace.routeAt(pairRow(u, fresh, "paced-reset"), now)
 assert.equal(earliest(account("Ultra", 60, 1, 10)), "Ultra")
 assert.equal(earliest(account("Ultra", 95, 1, 10)), "Max")
-assert.equal(earliest(account("Ultra", 99, 1/24, 50)), "Ultra")
+assert.equal(earliest(account("Ultra", 99, 1/24, 50)), "Max")
 assert.equal(pace.routeAt(pairRow(account("Ultra", 88, 1, 10), account("Max", 70, 3, 10), "paced-reset"), now), "Max")
 // At 1.2 points per hour, Ultra runs out two hours early. Max is behind
 // weekly pace but has enough to cover the six hours until Ultra refills.
@@ -233,18 +257,30 @@ assert.equal(pace.routeAt(pacedRow({...shortUltra, workload: {...hourlyLoad, cos
 const shortMax = {...account("Max", 95.2, 6/24, 0), recentRequests: 1}
 const room = {...slack, workload: {...hourlyLoad, pinned: 0}}
 assert.equal(pace.routeAt(pacedRow(room, shortMax), now), "Ultra")
-// The other plan is capped for five hours. Emptying at the start of the
-// final hour is fine, but running out 75 minutes early needs a 5% cut.
+// The other plan is capped for five hours. Both plans need to last longer.
 for (const plan of ["Ultra", "Max"]) {
     const other = account(plan === "Ultra" ? "Max" : "Ultra", 0, 6/24, 0)
     other.limits.session = {used: 100, reset: now + 5 * 3600}
     const only = left => pacedRow(account(plan, 100 - left, 6/24, 24), other)
     const i = plan === "Ultra" ? 0 : 1
-    assert.equal(only(5).plans[i].risk, false)
-    assert.equal(only(5).cut, undefined)
+    assert.equal(only(5).plans[i].risk, true)
+    assert.ok(only(5).cut > 0)
+    assert.equal(only(6).plans[i].risk, false)
+    assert.equal(only(6).cut, undefined)
     assert.equal(only(4.75).plans[i].risk, true)
-    assert.equal(only(4.75).cut, 5)
+    assert.ok(only(4.75).cut > 5)
 }
+// External use of 0.6 points/hour needs 0.45 at 20:00 to reach 20:45.
+const last = {...account("Ultra", 99.6, 1/24, 24), workload: hourlyLoad}
+assert.equal(pace.routeAt(pacedRow(last, bridge), now), "Max")
+assert.equal(pacedRow(last, bridge).cut, null)
+const outsideOnly = left => pacedRow({...account("Ultra", 100 - left, 1/24, 24),
+    workload: {...hourlyLoad, mine: Array(24).fill(0)}}, bridge)
+const atTarget = outsideOnly(0.45)
+close(atTarget.plans[0].empty, now + 45 * 60)
+assert.equal(atTarget.plans[0].risk, false)
+assert.equal(atTarget.cut, undefined)
+assert.equal(outsideOnly(0.44).plans[0].risk, true)
 // The shaded split can change even when the total and measured pace match.
 const onMax = forecast("max-first", fresh), onUltra = forecast("ultra-first", fresh)
 close(at(onMax, 0.5), at(onUltra, 0.5))

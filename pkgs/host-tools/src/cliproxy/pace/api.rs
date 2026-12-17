@@ -1,6 +1,6 @@
 //! Short-lived quota and routing requests. Caddy never proxies the management API.
 use super::{
-    CLAUDE_USAGE, CODEX_USAGE, Routing, apply_priority, grant, history_key, live_report,
+    CLAUDE_USAGE, CODEX_USAGE, Routing, apply_priority, direct, grant, history_key, live_report,
     matches_report, subscriptions,
 };
 use crate::{agent_tools::home, cliproxy, util};
@@ -331,6 +331,17 @@ fn router(dir: PathBuf, keys: Keys, feeds: Keys) -> Router {
             ),
         )
         .layer(DefaultBodyLimit::max(256))
+        .route(
+            "/pace/v1/direct",
+            put(
+                |State(dir): State<PathBuf>,
+                 Extension(device): Extension<usize>,
+                 Json(update): Json<direct::Update>| {
+                    run(move || direct::store(&dir, device, update, Utc::now().timestamp()))
+                },
+            )
+            .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/pace/v1/grant",
             get(|State(dir): State<PathBuf>| {

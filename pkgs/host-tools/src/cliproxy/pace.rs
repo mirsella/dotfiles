@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub mod api;
+pub(super) mod direct;
 pub mod grant;
 pub mod insights;
 mod learning;
+mod weekly;
 mod workload;
 use learning::{Feedback, SessionCost, Traffic};
 use workload::Workload;
@@ -40,6 +42,8 @@ struct History {
     traffic: Traffic,
     #[serde(default)]
     session_cost: SessionCost,
+    #[serde(default)]
+    weekly: weekly::Tracker,
     samples: Vec<(i64, Window)>,
 }
 
@@ -91,7 +95,7 @@ impl Pattern {
 
     fn demand(&self, mut start: i64, end: i64) -> f64 {
         if let Some(load) = &self.workload {
-            let (mine, external) = load.demand(start, end);
+            let (mine, external, _) = load.demand(start, end);
             return mine + external;
         }
         // A flat warmup or replay profile needs no timezone lookups.
@@ -383,9 +387,9 @@ pub enum Routing {
     UltraFirst,
 }
 
-// Compare the cost of keeping the current chats where they are with the
-// budget to reach each account's final hour. As a reset approaches
-// the same shortfall per remaining hour becomes more urgent.
+// Each weekly spending target follows the provider's actual reset time.
+const PACED_LEAD: i64 = 15 * 60;
+
 struct Decision {
     choice: i64,
     reason: &'static str,
@@ -404,8 +408,8 @@ fn paced_reset(
     let load = p.and_then(|p| p.workload.as_ref());
     let gaps = [0, 1].map(|i| {
         let w = weeks[i];
-        let until = w.reset - HOUR;
-        let floor = 100. * (until - now).max(0) as f64 / (7 * DAY - HOUR) as f64;
+        let until = w.reset - PACED_LEAD;
+        let floor = 100. * (until - now).max(0) as f64 / (7 * DAY - PACED_LEAD) as f64;
         let forecast = load.map_or_else(
             || {
                 if i == 0 {
@@ -418,7 +422,7 @@ fn paced_reset(
                 if i == 0 {
                     l.paced_demand(now, until, personal)
                 } else {
-                    l.demand(now, until.min(now + HOUR)).0 / l.ratio
+                    l.max_demand(now, until.min(now + HOUR))
                 }
             },
         );
@@ -439,7 +443,7 @@ fn paced_reset(
     } else if gaps[0] < 0. && gaps[1] < 0. && load.is_none() {
         1
     } else if gaps[0] < 0. && gaps[1] < 0. {
-        let pressure = |i: usize| gaps[i] / (weeks[i].reset - now - HOUR).max(HOUR) as f64;
+        let pressure = |i: usize| gaps[i] / (weeks[i].reset - now - PACED_LEAD).max(HOUR) as f64;
         usize::from(pressure(0) <= pressure(1))
     } else if gaps[0] < 0. {
         1
@@ -454,11 +458,11 @@ fn paced_reset(
             if dest == 1 && !l.can_move_to_max(now, weeks[dest].reset, personal) {
                 return false;
             }
-            let (mine, external) = l.demand(now, weeks[dest].reset);
+            let (mine, external, fixed) = l.demand(now, weeks[dest].reset);
             let all = if dest == 0 {
                 mine + external + l.extra(now)
             } else {
-                mine / l.ratio
+                fixed + mine / l.ratio
             };
             l.has_chats(1 - dest) && 100. - weeks[dest].used - all >= 2.
         });
@@ -610,6 +614,7 @@ impl Gateway {
         &self,
         file: &Value,
         history: &mut History,
+        direct: &direct::Activity,
         now: i64,
         previous: Option<(&Value, i64)>,
     ) -> Result<Value> {
@@ -685,7 +690,6 @@ impl Gateway {
         } else {
             None
         };
-        let split = history.split(week, hermes.as_ref());
         let mut trace = BTreeMap::new();
         for &(at, w) in &history.samples {
             if (w.reset - week.reset).abs() <= 60 {
@@ -693,7 +697,8 @@ impl Gateway {
             }
         }
         Ok(
-            json!({"plan":plan,"price":price,"limits":limits,"measured":measured,"split":split,
+            json!({"plan":plan,"price":price,"limits":limits,"measured":measured,
+            "split":history.split(week, hermes.as_ref(), direct),
             "recentRequests":history.traffic.recent(now), "sessionCost":session_cost,
             "checks":history.feedback.checks, "error6h":history.feedback.error,
             "accuracy":history.feedback.accuracy(),
@@ -799,6 +804,18 @@ fn linked_reset(dir: &std::path::Path) -> Result<Option<i64>> {
     Ok(exhausted_reset(gateway.claude_usage(file)?.session, now))
 }
 
+type Counts = BTreeMap<i64, u32>;
+
+fn account_digest(id: &Value) -> Option<String> {
+    id.as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{:x}", Sha256::digest(s)))
+}
+
+fn account_id(key: &str) -> &str {
+    key.split_once(':').map_or("", |(_, id)| id)
+}
+
 // CLIProxy derives auth_index from the credential path. Relinking that
 // path must not carry the old account's plan or consumption into the new one.
 fn history_key(file: &Value) -> Option<String> {
@@ -808,8 +825,7 @@ fn history_key(file: &Value) -> Option<String> {
     } else {
         &file["id_token"]["chatgpt_account_id"]
     };
-    let id = identity.as_str().filter(|s| !s.is_empty())?;
-    Some(format!("{index}:{:x}", Sha256::digest(id)))
+    Some(format!("{index}:{}", account_digest(identity)?))
 }
 
 pub fn route_claude(mode: Routing) -> Result<()> {
@@ -1049,7 +1065,7 @@ pub fn collect() -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
     let path = dir.join("claude-routing.json");
     let before: Routing = util::load_json(&path)?;
-    let (gateway, files, snapshot) = read_meters(&dir)?;
+    let (gateway, files, snapshot) = read_meters(&dir, before)?;
     let _lock = super::lock_claude(&dir)?;
     let mode: Routing = util::load_json(&path)?;
     if mode == before {
@@ -1058,7 +1074,7 @@ pub fn collect() -> Result<()> {
     Ok(())
 }
 
-fn read_meters(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>, Value)> {
+fn read_meters(dir: &std::path::Path, mode: Routing) -> Result<(Gateway, Vec<Value>, Value)> {
     // Reuse recent readings across controller ticks until a window resets.
     let lock = std::fs::File::create(dir.join("pace.lock"))?;
     lock.lock()?;
@@ -1080,6 +1096,7 @@ fn read_meters(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>, Value)> {
     }
     let path = dir.join("pace-history.json");
     let mut history: BTreeMap<String, History> = util::load_json(&path)?;
+    let devices = direct::load(dir, now);
     let mut rows = vec![];
     history.retain(|key, _| keys.iter().flatten().any(|k| k == key));
     for (file, key) in files.iter().zip(&keys) {
@@ -1098,7 +1115,14 @@ fn read_meters(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>, Value)> {
             .and_then(|key| {
                 let previous =
                     cached_row(&saved, file, now).zip(saved["report"]["checked"].as_i64());
-                gateway.account(file, history.entry(key.clone()).or_default(), now, previous)
+                let direct = direct::activity(&devices, key);
+                gateway.account(
+                    file,
+                    history.entry(key.clone()).or_default(),
+                    &direct,
+                    now,
+                    previous,
+                )
             })
             .unwrap_or_else(|e| {
                 eprintln!("Pace: {provider} quota unavailable: {e:#}");
@@ -1112,6 +1136,7 @@ fn read_meters(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>, Value)> {
         eprintln!("Pace: optional usage diagnostics unavailable: {e:#}");
     }
     workload::attach(&mut rows, &history, now);
+    weekly::record(&mut rows, &keys, &mut history, now, mode);
     util::atomic_write(&path, &serde_json::to_vec(&history)?)?;
     let mut snapshot = json!({"keys":keys,"report":{"checked":now}});
     snapshot["report"]["accounts"] = Value::Array(rows);
@@ -1197,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn default_pacing_respects_demand_caps_and_the_final_hour() -> Result<()> {
+    fn default_pacing_respects_demand_caps_and_the_final_quarter_hour() -> Result<()> {
         let week = |reset| Limits {
             weekly: Some(Window { used: 50.0, reset }),
             ..Limits::default()
@@ -1229,7 +1254,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(paced(&max, &low, 0)?, 1);
-        assert_eq!(paced(&max, &low, HOUR)?, -1);
+        assert_eq!(paced(&max, &low, HOUR)?, 1);
+        assert_eq!(paced(&max, &low, 2 * HOUR - 30 * 60)?, 1);
+        assert_eq!(paced(&max, &low, 2 * HOUR - 15 * 60)?, -1);
+        assert_eq!(paced(&max, &low, 2 * HOUR - 60)?, -1);
+        assert_eq!(paced(&low, &max, HOUR)?, -1);
+        assert_eq!(paced(&low, &max, 2 * HOUR - 15 * 60)?, 1);
         assert!(paced(&max, &week(0), 0).is_err());
         assert_eq!(
             decide(Routing::MaxFirst, &max, &week(DAY), 0, None)?.choice,

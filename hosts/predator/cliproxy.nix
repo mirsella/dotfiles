@@ -4,6 +4,20 @@ let
   state = "${home}/.cliproxy-rs";
   # Resolve helpers against the active system, even across a nightly switch.
   tools = "/run/current-system/sw/bin/host-tools";
+  # Score the applet's actual forecast, including paired routing and 5h caps.
+  forecast = pkgs.writeText "pace-forecast.js" (
+    builtins.readFile ../../modules/home/workstation/plasma/plasmoids/pace/Pace.js
+    + ''
+      const report = JSON.parse(std.in.readAsString())
+      const result = report.accounts.map(() => null)
+      for (const row of summary(report, report.checked).rows) {
+          if (row.missing || row.downtime == null) continue
+          for (const p of row.plans)
+              if (p.left > 0) result[report.accounts.indexOf(p.source)] = { empty: p.empty }
+      }
+      print(JSON.stringify(result))
+    ''
+  );
   probe = "/run/current-system/sw/bin/curl --noproxy '*' -fsS --max-time 4 --retry 3 --retry-delay 2 --retry-connrefused --retry-all-errors -o /dev/null http://127.0.0.1:8317/healthz";
   sandbox = {
     User = "cliproxy";
@@ -117,6 +131,10 @@ in
     description = "Update shared subscription readings and Claude priority";
     after = [ "cliproxy.service" "cliproxy-hermes-counts.service" ];
     requisite = [ "cliproxy.service" ];
+    environment = {
+      PACE_QJS = "${pkgs.quickjs}/bin/qjs";
+      PACE_FORECAST = "${forecast}";
+    };
     unitConfig.ConditionPathExists = "${state}/auth/claude-native.json";
     serviceConfig = sandbox // {
       Type = "oneshot";

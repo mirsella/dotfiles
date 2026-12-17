@@ -148,7 +148,7 @@ Rectangle {
                             HoverHandler { id: explanation }
                             QQC.ToolTip.visible: explanation.hovered && (text === "Downtime" || text === "Runs out")
                             QQC.ToolTip.text: text === "Downtime" ? "Total time no plan is usable due to a weekly or five-hour limit." :
-                                "When each plan is expected to run out before reset."
+                                "Red means the plan may run out more than 15 minutes before its weekly reset."
                         }
                     }
                 }
@@ -212,6 +212,10 @@ Rectangle {
                                         time: sub.modelData.empty
                                         empty: sub.modelData.left === 0
                                         risk: !!sub.modelData.risk
+                                        HoverHandler { id: timingInfo }
+                                        QQC.ToolTip.visible: timingInfo.hovered && !sub.modelData.missing
+                                        QQC.ToolTip.text: Pace.weeklyTiming(sub.modelData,
+                                            t => Qt.formatDateTime(new Date(t * 1000), "ddd d hh:mm"))
                                     }
                                     Timing { time: sub.modelData.reset }
                                     Item {
@@ -232,8 +236,9 @@ Rectangle {
                                             Pace.duration(split.seconds) + " sampled · " +
                                             Qt.formatDateTime(new Date(split.from * 1000), "ddd d hh:mm") + " – " +
                                             Qt.formatDateTime(new Date(split.until * 1000), "ddd d hh:mm") +
+                                            Pace.directUsage(split) +
                                             (split.hermes == null ? "" : "\nOf the rest: ≈" + split.hermes.toFixed(1) + " points from Hermes.") +
-                                            "\nRest includes other users and meter delays."
+                                            "\nRest includes untracked use and meter delays."
                                     }
                                 }
                             }
@@ -251,9 +256,7 @@ Rectangle {
                             QQC.ToolTip.visible: slowdown.hovered && card.row.cut !== undefined
                             QQC.ToolTip.text: !visible ? "" : card.row.cut === null ?
                                 "Even if you stop now, a limit or early depletion is still expected." :
-                                "Estimated cut to your usage to avoid downtime" +
-                                (card.row.paced ? "\nand reach the last hour of both plans." :
-                                    card.row.label === "Claude" ? "\nand keep Ultra until its last hour." : " until reset.")
+                                "Estimated cut to keep each plan available until\n15 minutes before its weekly reset."
                         }
                         Row {
                             width: parent.width
@@ -287,7 +290,7 @@ Rectangle {
             colors: view.colors
             visible: rows.length > 0
             Layout.fillWidth: true
-            Layout.preferredHeight: 132
+            Layout.preferredHeight: 132 + routeHeight
         }
         RowLayout {
             id: routing
@@ -376,7 +379,7 @@ Rectangle {
             y: 10
             spacing: 4
             Label {
-                text: "Aim to reach the last hour of each plan."
+                text: "Aim to run out 15 minutes before each weekly reset."
                 font.weight: Font.DemiBold
             }
             Label { text: "Start on the plan that resets first, unless it's running short." }

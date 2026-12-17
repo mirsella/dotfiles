@@ -60,6 +60,8 @@ impl Limits {
 pub(super) struct Workload {
     mine: [f64; 24],
     external: [f64; 24],
+    #[serde(default)]
+    fixed_max: [f64; 24],
     pub(super) ratio: f64,
     // Ultra's share of recent calls. Silence is not evidence of Max chats.
     pinned: Option<f64>,
@@ -88,6 +90,7 @@ impl Workload {
         let mut idle = 0.;
         let mut exposure = [0.; 24];
         let mut outside = [0.; 24];
+        let mut fixed_max = [0.; 24];
         let mut personal = [0.; 24];
         let mut recent = 0.;
         let mut recent_bins = 0;
@@ -115,9 +118,11 @@ impl Workload {
                 b.spend[0]
             };
             outside[h] += weight * other;
-            // Max is personal. A five-hour cap just shifts these same calls
-            // onto Ultra; it must not increase the combined workload.
-            personal[h] += weight * (b.spend[0] - other + b.spend[1] * ratio);
+            // A complete, silent relay counter means the spend stays on
+            // this login, even when Sleev identifies it as personal.
+            let fixed = if b.active[1] { 0. } else { b.spend[1] };
+            fixed_max[h] += weight * fixed;
+            personal[h] += weight * (b.spend[0] - other + (b.spend[1] - fixed) * ratio);
             exposure[h] += weight / 6.;
             covered += 1;
             last = b.at + BIN;
@@ -140,6 +145,7 @@ impl Workload {
         Some(Self {
             mine: profile(personal),
             external: profile(outside),
+            fixed_max: profile(fixed_max),
             ratio,
             pinned,
             cost,
@@ -154,8 +160,9 @@ impl Workload {
         self.burst * ((self.until - now) as f64 / HOUR as f64).clamp(0., 1.)
     }
 
-    pub(super) fn demand(&self, mut t: i64, end: i64) -> (f64, f64) {
-        let (mut mine, mut external) = (0., 0.);
+    // Movable Ultra-equivalent points, then fixed points on each login.
+    pub(super) fn demand(&self, mut t: i64, end: i64) -> (f64, f64, f64) {
+        let (mut mine, mut external, mut fixed_max) = (0., 0., 0.);
         // Integrate only the excess over normal personal demand. Fade it
         // linearly to zero in one hour, including across a weekly refill.
         if end > t && self.surge > 0. {
@@ -172,9 +179,15 @@ impl Workload {
             let fraction = (next - t) as f64 / HOUR as f64;
             mine += fraction * self.mine[h];
             external += fraction * self.external[h];
+            fixed_max += fraction * self.fixed_max[h];
             t = next;
         }
-        (mine, external)
+        (mine, external, fixed_max)
+    }
+
+    pub(super) fn max_demand(&self, now: i64, end: i64) -> f64 {
+        let (mine, _, fixed) = self.demand(now, end);
+        mine / self.ratio + fixed
     }
 
     // Budget one hour of incoming and already pinned work. Extrapolating the
@@ -184,24 +197,32 @@ impl Workload {
         if end <= now {
             return 0.;
         }
-        let (mine, external) = self.demand(now, end);
+        let (mine, external, fixed) = self.demand(now, end);
         let Some(w) = max.weekly else {
             return mine + external + self.extra(now);
         };
-        let later = self.demand(w.reset, end).0;
-        let mut absorb =
-            (mine - later).min((100. - w.used) * self.ratio) + later.min(100. * self.ratio);
+        let (later, _, later_fixed) = self.demand(w.reset, end);
+        let room = |left: f64| left.max(0.) * self.ratio;
+        let mut absorb = (mine - later).min(room(100. - w.used - (fixed - later_fixed)))
+            + later.min(room(100. - later_fixed));
         if let Some(cost) = self.cost.filter(|c| *c > 0.) {
             let window = max.projected_session(now);
             let windows =
                 100. - window.used + 100. * (end - window.reset).max(0) as f64 / (5 * HOUR) as f64;
-            absorb = absorb.min(windows * self.ratio / cost);
+            absorb = absorb.min(room(windows / cost - fixed));
         }
-        let pinned = self.demand(now, end.min(now + HOUR)).0;
+        // In the final hour, Max chats don't all move to Ultra immediately.
+        // Budget their gradual shift using the same hourly ramp as the graph.
+        let share = if end - now <= HOUR {
+            (self.pinned.unwrap_or(1.) + (end - now) as f64 / (2 * HOUR) as f64).min(1.)
+        } else {
+            1.
+        };
+        let pinned = self.demand(now, end.min(now + HOUR)).0 * share;
         external + (mine - absorb).max(pinned) + self.extra(now)
     }
 
-    // Would continuing chats alone empty a plan before its final hour?
+    // Would continuing chats alone empty a plan before its target?
     // Only move if the destination can carry the work until the first refill.
     // Max is personal: it can bridge a short gap even when behind weekly pace.
     pub(super) fn rescue(
@@ -215,10 +236,11 @@ impl Workload {
         let soon = usize::from(weeks[1].reset <= weeks[0].reset);
         for src in [soon, 1 - soon] {
             let w = weeks[src];
-            if !(HOUR + 1..=12 * HOUR).contains(&(w.reset - now)) {
+            let target = w.reset - PACED_LEAD;
+            if target <= now || w.reset > now + 12 * HOUR {
                 continue;
             }
-            let (mine, other) = self.demand(now, w.reset - HOUR);
+            let (mine, other, fixed) = self.demand(now, target);
             let pinned = if src == 0 { share } else { 1. - share };
             if pinned * mine <= 0. {
                 continue;
@@ -226,14 +248,14 @@ impl Workload {
             let spend = if src == 0 {
                 other + self.extra(now) + mine * pinned
             } else {
-                mine * pinned / self.ratio
+                fixed + mine * pinned / self.ratio
             };
             if spend <= 100. - w.used {
                 continue;
             }
-            let (bridge, outside) = self.demand(now, weeks[soon].reset);
+            let (bridge, outside, fixed) = self.demand(now, weeks[soon].reset);
             let safe = if src == 0 {
-                100. - weeks[1].used >= 2. + bridge / self.ratio
+                100. - weeks[1].used >= 2. + fixed + bridge / self.ratio
                     && self.can_move_to_max(now, weeks[soon].reset, max)
             } else {
                 ultra_gap >= 2. && 100. - weeks[0].used >= 2. + bridge + outside + self.extra(now)
@@ -253,7 +275,7 @@ impl Workload {
         }
         let Some(cost) = self.cost else { return true };
         let window = max.projected_session(now);
-        self.demand(now, until.min(window.reset)).0 * cost / self.ratio <= 100. - window.used
+        self.max_demand(now, until.min(window.reset)) * cost <= 100. - window.used
     }
 
     pub(super) fn has_chats(&self, plan: usize) -> bool {
@@ -310,6 +332,18 @@ mod tests {
                 calls: vec![],
             })
             .collect()
+    }
+
+    #[test]
+    fn spend_without_relay_calls_stays_on_max() {
+        let now = 8 * HOUR;
+        let mut data = bins();
+        for b in &mut data {
+            b.active[1] = false;
+        }
+        let load = Workload::learn(&data, now, 0.5, None, None).unwrap();
+        assert_eq!(load.demand(now, now + HOUR).0, 0.);
+        assert!((load.max_demand(now, now + HOUR) - 1.2).abs() < 1e-8);
     }
 
     #[test]
@@ -403,6 +437,10 @@ mod tests {
         );
         assert_eq!(
             load.rescue(now, [Window { used: 94., ..u }, m], &max, -1.),
+            Some(1)
+        );
+        assert_eq!(
+            load.rescue(now, [Window { used: 92., ..u }, m], &max, -1.),
             None
         );
         assert_eq!(
@@ -418,7 +456,7 @@ mod tests {
                 &max,
                 -1.
             ),
-            None
+            Some(1)
         );
         load.cost = Some(20.);
         max.session = Some(Window {
@@ -431,6 +469,13 @@ mod tests {
         load.pinned = Some(0.);
         assert_eq!(load.rescue(now, [m, u], &max, 5.), Some(0));
         assert_eq!(load.rescue(now, [m, u], &max, 1.), None);
+        // Max has 30 minutes of work left at 1.2 points/hour.
+        let max_week = |minutes: i64| Window {
+            used: 99.4,
+            reset: now + minutes * 60,
+        };
+        assert_eq!(load.rescue(now, [m, max_week(46)], &max, 5.), Some(0));
+        assert_eq!(load.rescue(now, [m, max_week(44)], &max, 5.), None);
     }
 
     #[test]

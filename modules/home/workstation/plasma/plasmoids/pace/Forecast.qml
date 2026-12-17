@@ -9,12 +9,13 @@ Item {
     property bool compact: false
     readonly property var rows: (summary.rows || []).filter(r => !r.missing)
     readonly property var claude: rows.find(r => r.routes)
+    readonly property int routeHeight: !compact && claude ? 21 : 0
     readonly property bool tiny: height <= 40
     readonly property real start: summary.start || 0
     readonly property real end: summary.end || 0
     readonly property real inset: compact ? 4 : 36
     readonly property real span: width - inset - (compact ? 4 : 16)
-    readonly property real depth: height - (compact ? 9 : 34)
+    readonly property real depth: height - (compact ? 9 : 34) - routeHeight
     readonly property int ceiling: summary.ceiling || 150
     readonly property var levels: [0, 50, 100, ceiling]
     function px(t) { return inset + span * (t - start) / (end - start) }
@@ -32,6 +33,7 @@ Item {
         return times
     }
     onRowsChanged: chart.requestPaint()
+    onRouteHeightChanged: chart.requestPaint()
     Connections {
         target: graph.colors
         function onDarkChanged() { chart.requestPaint() }
@@ -61,6 +63,22 @@ Item {
             c.fillStyle = Qt.alpha(graph.colors.mint, 0.20)
             c.fill()
         }
+        function newChats(c, row) {
+            const y = height - graph.routeHeight
+            c.font = "11px sans-serif"
+            c.textAlign = "center"
+            for (let i = 0; i < row.routes.length; ++i) {
+                const [start, dest] = row.routes[i]
+                const end = i + 1 < row.routes.length ? row.routes[i + 1][0] : graph.end
+                const x = graph.px(start), w = graph.px(end) - x
+                c.fillStyle = dest < 0 ? graph.colors.negative : dest ? graph.colors.mint : graph.colors.peach
+                c.fillRect(x, y, w, 16)
+                const label = dest < 0 ? "Limited" : row.plans[dest].plan
+                if (w < 30 || c.measureText(label).width + 8 > w) continue
+                c.fillStyle = graph.colors.surface
+                c.fillText(label, x + w / 2, y + 12)
+            }
+        }
         onPaint: {
             const c = getContext("2d")
             c.clearRect(0, 0, width, height)
@@ -81,6 +99,7 @@ Item {
             }
             const nowX = graph.px(graph.summary.checked)
             if (graph.claude && !graph.tiny) allocation(c, graph.claude)
+            if (graph.routeHeight) newChats(c, graph.claude)
             c.strokeStyle = graph.colors.soft
             c.beginPath()
             c.moveTo(nowX, graph.py(graph.ceiling))
@@ -134,6 +153,13 @@ Item {
                 }
             }
         }
+    }
+    Text {
+        visible: graph.routeHeight > 0
+        y: graph.height - graph.routeHeight + 1
+        color: graph.colors.soft
+        font.pixelSize: 11
+        text: graph.px(graph.summary.checked) >= 70 ? "New chats" : "New"
     }
     Repeater {
         model: graph.compact || !graph.rows.length ? [] : graph.levels

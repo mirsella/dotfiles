@@ -635,16 +635,18 @@ takes effect on Predator immediately for both workstations. Predator saves
 it in `/var/lib/cliproxy/.cliproxy-rs/claude-routing.json`.
 
 `paced-reset` favors the earlier reset when both plans can last until
-their final hour. It budgets the next hour of personal work on each plan.
+15 minutes before their own weekly resets. It budgets the next hour of
+personal work. In the hour before Ultra's target it accounts for the time it takes
+to shift ongoing Max chats to Ultra.
 Ultra also needs room for other users and work Max can't cover. Its error
-margin tapers off over the six hours before the final hour. If one plan
+margin tapers to zero over the six hours before Ultra's target. If one plan
 falls behind, new chats go to the other. If both fall behind, Pace compares
 the shortfall per hour left. Without enough joint history it uses Max first
 when both are behind.
 
 With recent calls on the source plan, Paced reset can move a chat either
-way. Between one and twelve hours before reset, it checks whether ongoing
-chats would empty that plan before its last hour. The other plan must be
+way. In the twelve hours before reset, it checks whether ongoing
+chats would empty that plan before its target. The other plan must be
 able to cover demand until the first refill with two points to spare.
 Ultra must also have two points above its reserve. For Max, Pace checks
 that the extra work fits the current five-hour window once it knows the

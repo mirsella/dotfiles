@@ -1,4 +1,15 @@
 { lib, pkgs, ... }:
+let
+  paceTimer = {
+    Timer = {
+      OnStartupSec = "1min";
+      OnUnitActiveSec = "5min";
+      RandomizedDelaySec = "20s";
+      AccuracySec = "5s";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+in
 {
   home.packages = [
     (pkgs.writeShellScriptBin "codex-direct" ''
@@ -54,15 +65,22 @@
       UMask = "0077";
     };
   };
-  systemd.user.timers.pace-grant = {
-    Timer = {
-      OnStartupSec = "1min";
-      OnUnitActiveSec = "5min";
-      RandomizedDelaySec = "20s";
-      AccuracySec = "5s";
+  systemd.user.services.pace-direct = {
+    Unit = {
+      Description = "Share direct Sleev request counts with Pace";
+      ConditionPathExists = [
+        "%h/.cliproxy-rs/pace-api-key"
+        "%h/.local/share/sleev/sleeve.sqlite"
+      ];
     };
-    Install.WantedBy = [ "timers.target" ];
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe pkgs.host-tools} cliproxy direct";
+      UMask = "0077";
+    };
   };
+  systemd.user.timers.pace-direct = paceTimer;
+  systemd.user.timers.pace-grant = paceTimer;
 
   # The clients select CLIProxy per route. Other Sleev providers stay independent.
   xdg.configFile."systemd/user/sleeve-gateway.service.d/20-cliproxy.conf".text = ''

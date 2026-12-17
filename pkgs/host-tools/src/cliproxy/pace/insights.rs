@@ -12,9 +12,8 @@ const BOT: &str = "/run/pace-hermes/counts.json";
 
 pub fn hermes() -> Result<()> {
     let account: Value = util::load_json(&home()?.join(".claude.json"))?;
-    let email = account["oauthAccount"]["emailAddress"]
-        .as_str()
-        .context("missing Hermes login")?;
+    let id =
+        account_digest(&account["oauthAccount"]["emailAddress"]).context("missing Hermes login")?;
     let rows = util::output(
         "sqlite3",
         &[
@@ -35,21 +34,20 @@ pub fn hermes() -> Result<()> {
     let path = Path::new(BOT);
     util::store_json(
         path,
-        &json!({"checked":Utc::now().timestamp(),
-        "account":format!("{:x}",Sha256::digest(email)), "bins":bins}),
+        &json!({"checked":Utc::now().timestamp(), "account":id, "bins":bins}),
     )?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o640))?;
     Ok(())
 }
 
-pub(super) fn hermes_bins(file: &Value, now: i64) -> Result<Option<BTreeMap<i64, u32>>> {
+pub(super) fn hermes_bins(file: &Value, now: i64) -> Result<Option<Counts>> {
     let data: Value = util::load_json(Path::new(BOT))?;
-    let email = file["email"].as_str().context("missing Ultra email")?;
+    let id = account_digest(&file["email"]).context("missing Ultra email")?;
     ensure!(
         (0..600).contains(&(now - data["checked"].as_i64().unwrap_or_default())),
         "missing or stale export"
     );
-    if data["account"] != format!("{:x}", Sha256::digest(email)) {
+    if data["account"] != id {
         return Ok(None);
     }
     let mut bins = BTreeMap::new();
@@ -153,10 +151,6 @@ fn events(dir: &Path, now: i64, horizon: i64) -> Result<Vec<Event>> {
         result.sort_by_key(|e| e.at);
     }
     Ok(result)
-}
-
-fn account_id(key: &str) -> &str {
-    key.split_once(':').map_or("", |(_, id)| id)
 }
 
 // Estimate the share of the last metered hour still running. Use token
@@ -355,7 +349,11 @@ pub fn report(calls: Option<&Path>) -> Result<()> {
     let decisions: Vec<Value> = util::load_json(&dir.join("pace-decisions.json"))?;
     let accuracy: BTreeMap<_, _> = history
         .values()
-        .filter_map(|h| Some((h.plan.as_deref()?, h.feedback.accuracy())))
+        .filter_map(|h| {
+            let mut accuracy = h.feedback.accuracy();
+            accuracy["weekly"] = h.weekly.report();
+            Some((h.plan.as_deref()?, accuracy))
+        })
         .collect();
     let cap = capacity(&log, &history)?;
     let replay = replay::run(&history, &log, calls)?;
