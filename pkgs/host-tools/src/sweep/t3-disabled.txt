@@ -1,0 +1,1 @@
+T3 does not run on Predator. Agents reach this host over plain SSH from Main or the laptop.

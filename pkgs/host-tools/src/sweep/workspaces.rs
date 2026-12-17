@@ -3,22 +3,10 @@ use super::*;
 /// Discover the removal units without loading session, process, or owner state.
 pub(super) fn discover(home: &Path) -> (Vec<Candidate>, Vec<String>) {
     let t3 = home.join(".t3");
-    let lists = [
+    let mut lists = vec![
         (
             "task scratch",
             worktree_prune::folder_candidates(Kind::TaskScratch, &home.join("dev/scratch"), 1),
-        ),
-        (
-            "T3 scratch",
-            worktree_prune::folder_candidates(Kind::T3Scratch, &t3.join("scratch"), 1),
-        ),
-        (
-            "T3 worktrees",
-            worktree_prune::folder_candidates(
-                Kind::T3Worktree,
-                &home.join(worktree_prune::T3_WORKTREES),
-                2,
-            ),
         ),
         (
             "OpenCode worktrees",
@@ -33,6 +21,20 @@ pub(super) fn discover(home: &Path) -> (Vec<Candidate>, Vec<String>) {
             worktree_prune::dev_candidates(&home.join("dev")),
         ),
     ];
+    if !matches!(Sources::t3_present(&t3), Ok(false)) {
+        lists.push((
+            "T3 scratch",
+            worktree_prune::folder_candidates(Kind::T3Scratch, &t3.join("scratch"), 1),
+        ));
+        lists.push((
+            "T3 worktrees",
+            worktree_prune::folder_candidates(
+                Kind::T3Worktree,
+                &home.join(worktree_prune::T3_WORKTREES),
+                2,
+            ),
+        ));
+    }
     let (mut candidates, mut failures) = (Vec::new(), Vec::new());
     for (label, list) in lists {
         match list {
@@ -364,12 +366,19 @@ impl Sources {
 
     pub(super) fn t3_present(base: &Path) -> Result<bool> {
         match base.symlink_metadata() {
-            Ok(_) => {
-                ensure!(
-                    base.metadata()?.is_dir(),
-                    "{} is not a directory",
-                    base.display()
-                );
+            Ok(entry) => {
+                // Predator's Home Manager marker prevents T3 SSH installation.
+                // Other non-directory entries still block ownership checks.
+                let target = base.metadata()?;
+                let disabled = include_bytes!("t3-disabled.txt");
+                if entry.is_symlink()
+                    && target.is_file()
+                    && target.len() == disabled.len() as u64
+                    && fs::read(base)? == disabled
+                {
+                    return Ok(false);
+                }
+                ensure!(target.is_dir(), "{} is not a directory", base.display());
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),

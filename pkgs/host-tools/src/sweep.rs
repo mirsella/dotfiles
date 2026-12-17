@@ -1127,6 +1127,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mounted_task_scratch_respects_trash_and_the_managed_t3_blocker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        for folder in ["task", ".Trash", ".Trash-1000", "lost+found"] {
+            fs::create_dir_all(home.join("dev/scratch").join(folder))?;
+        }
+        let base = home.join(".t3");
+        let marker = home.join("marker");
+        std::os::unix::fs::symlink(&marker, &base)?;
+        assert!(Sources::t3_present(&base).is_err());
+        fs::write(&marker, "unexpected file")?;
+        assert!(Sources::t3_present(&base).is_err());
+        fs::write(&marker, include_bytes!("sweep/t3-disabled.txt"))?;
+        assert!(!Sources::t3_present(&base)?);
+        let (found, errors) = discover(home);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, home.join("dev/scratch/task"));
+        Ok(())
+    }
+
+    #[test]
     fn durations_need_units() -> Result<()> {
         assert_eq!(parse_duration("30m")?, Duration::from_secs(1_800));
         assert_eq!(parse_duration("1h")?, Duration::from_secs(3_600));

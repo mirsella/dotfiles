@@ -84,6 +84,14 @@
           datasets = {
             ncdata = zfsFs "/var/lib/nextcloud/data";
             data = zfsFs "/srv/data/fast";
+            builds = (zfsFs "/srv/builds") // {
+              mountOptions = [ "nofail" "x-systemd.automount" "nosuid" "nodev" ];
+              options = {
+                mountpoint = "legacy";
+                compression = "lz4";
+                quota = "48G";
+              };
+            };
           };
         };
         tank = {

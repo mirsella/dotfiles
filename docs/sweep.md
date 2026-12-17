@@ -75,6 +75,13 @@ and tells you how to reconnect the remote. Additional repositories go under
 
 ## Cleanup and retention
 
+On Predator the Home Manager `~/.t3` marker means T3 is deliberately
+absent. Any other unexpected file or broken link still blocks owner checks.
+Only `tank/scratch` mounted at `~/dev/scratch` is allowed as a mounted
+parent of a task. A mount at or inside a task still blocks removal.
+Sweep skips `.Trash`, `.Trash-*` and `lost+found` at the root of task
+scratch. The mounted filesystem's Trash has its own retention policy.
+
 - After three idle days, sweep removes every managed workspace: scratch with
   a settled T3 owner or none (including `~/dev/scratch`), T3 workspaces whose
   thread is gone, OpenCode worktrees, and linked worktrees under `~/dev`.

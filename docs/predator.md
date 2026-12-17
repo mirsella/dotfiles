@@ -2,8 +2,18 @@
 
 ## Predator storage
 
-`fast` is the separate 240 GB encrypted SSD. Four HDDs provide two LUKS-encrypted
-RAIDZ1 pools:
+`fast` is the separate 240 GB encrypted SSD. Its `fast/builds` dataset holds
+temporary Nix builds at `/srv/builds` (48 GiB quota, LZ4, no snapshots or
+backups). The Nix daemon and nightly upgrade check the mounted dataset before
+starting. If `fast` is unavailable, boot and SSH still work. The Nix store,
+swap and signed rollback generations stay on root.
+
+On an existing pool, check `zfs list -r fast` before switching. If the
+dataset is missing, run `sudo zfs create -o mountpoint=legacy -o compression=lz4 -o quota=48G fast/builds`.
+After activation, verify `findmnt -M /srv/builds -S fast/builds` and
+`zfs get quota,compression fast/builds`. Never rerun disko on installed disks.
+
+Four HDDs provide two LUKS-encrypted RAIDZ1 pools:
 
 - `tank` uses a roughly 750 GB section of each HDD: the Seagate 1 TB, Toshiba
   750 GB and two WD 1 TB drives. Nominal usable capacity is about 2.25 TB before
@@ -43,6 +53,9 @@ SMART checks all six physical disks, runs daily short self-tests at noon and
 weekly long tests on Sunday: SSDs and `tank3` at 13:00, `tank1` at 14:00,
 `tank2` at 15:00 and `tank4` at 16:00.
 Temperature emails start at 55 C for HDDs and 80 C for SSDs.
+`smartd` saves its baseline in `/var/lib/smartd`. On the Hynix root SSD it
+logs changes to raw attribute 179 and emails on changes to 5, 187, 198 or
+199. Compare vendor-specific changes with self-tests and kernel I/O errors.
 SMART sends warnings through Cloudflare Email Sending to
 `mirsella@protonmail.com`. USB disks can reconnect
 without stopping monitoring of the other disks. ZED emails device faults,
@@ -59,6 +72,12 @@ at 70% and 90% usage for `/`, and at 75% and 90% for each pool. Usage is
 Persistent alerts repeat daily; each alert level clears five percentage points
 below its threshold. State is root-only under `/var/lib/zfs-capacity-alerts`.
 The monitor never deletes data or changes retention.
+
+On Saturdays at 10:00, `podman-retire-images` removes superseded images
+created over 30 days ago. Each must have just one name, no containers
+(even stopped ones), and a container using a configured replacement from
+the same repository. It keeps configured pins, parent images and volumes.
+To preview, run the service's `ExecStart` command without `--apply`.
 
 A nightly restic backup copies `fast/data` and `fast/ncdata` from throwaway
 `.zfs/snapshot/restic-backup` snapshots to `/srv/backup/restic` nightly at

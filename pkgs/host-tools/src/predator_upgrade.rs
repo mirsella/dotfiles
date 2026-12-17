@@ -17,6 +17,7 @@ const MAINTENANCE: &[&str] = &[
     "zpool-trim.service",
     "fstrim.service",
     "nix-gc.service",
+    "podman-retire-images.service",
 ];
 
 /// Flake inputs the nightly upgrade keeps at their locked revisions.
@@ -171,10 +172,19 @@ impl Window {
     }
 }
 
+fn root_free() -> Result<u64> {
+    available_bytes(&capture("df", &["-B1", "--output=avail", "/"])?)
+}
+
+fn collect_unused() -> Result<()> {
+    // Store GC alone: generation retirement belongs to predator-boot.
+    util::run("nix", &["store", "gc"]).context("collect unused Nix build inputs")
+}
+
 pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
     loop {
         if window.open(Local::now().hour())? {
-            let bytes = available_bytes(&capture("df", &["-B1", "--output=avail", "/"])?)?;
+            let bytes = root_free()?;
             ensure!(
                 bytes >= MIN_FREE,
                 "root has {:.1} GiB free; the daily upgrade requires at least 30 GiB",
@@ -273,6 +283,11 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     let system = result.canonicalize()?;
     let candidate = util::read(system.join("etc/hermes-release-revision"))?;
     let current = util::read("/etc/hermes-release-revision")?;
+    // The out-link protects the candidate throughout both activation checks.
+    if root_free()? < MIN_FREE {
+        eprintln!("Build crossed the root free-space floor; collecting before the idle check");
+        collect_unused()?;
+    }
     wait_until_idle(user, ACTIVATION).context("defer activation after the build")?;
     if candidate != current {
         eprintln!("Hermes revision changed; backing up and verifying its state before activation");
@@ -280,12 +295,12 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         wait_until_idle(user, ACTIVATION).context("defer activation after the Hermes backup")?;
     }
     match predator_boot::switch(&system)? {
-        predator_boot::SwitchOutcome::Activated => Ok(()),
+        predator_boot::SwitchOutcome::Activated => {}
         predator_boot::SwitchOutcome::RebootRequired => {
             eprintln!("Predator's new system is installed and will take effect after reboot");
-            Ok(())
         }
     }
+    collect_unused()
 }
 
 #[cfg(test)]

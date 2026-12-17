@@ -52,6 +52,10 @@ idle slot or free space before the build, the run skips the day; after the
 build, it fails. The idle check runs before the build, after the build, and
 again after any pre-switch Hermes backup. A failed run, but not a skipped one,
 emails its recent log through `failure-alert@`.
+The upgrade runs `nix store gc` after a successful switch. If the build
+leaves less than 30 GiB free, it also collects before the activation check
+while the result link protects the new system. Only the existing midnight
+job prunes generations under the signed boot policy.
 A successful switch restarts affected services without rebooting. NixOS
 keeps CLIProxy running until the restart step when its unit or executable
 changes. `nix run .#update-packages` on a workstation tracks stable releases;

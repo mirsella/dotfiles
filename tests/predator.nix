@@ -177,6 +177,8 @@ assert lib.assertMsg (
     && lib.hasInfix "-s (S/../.././12|L/../../7/13)" smartOptions.${device}
   ) (builtins.attrValues physical.ssds)
   && lib.hasInfix "-i 194 " smartOptions.${physical.ssds.fast}
+  && lib.hasInfix "-R 187!" smartOptions.${physical.ssds.root}
+  && builtins.elem "--savestates=/var/lib/smartd/" server.services.smartd.extraOptions
   && lib.all (device: !(lib.hasInfix "-i 194" smartOptions.${device}))
     ([ physical.ssds.root ] ++ builtins.attrValues physical.hdds)
   && lib.all (name:
@@ -261,6 +263,23 @@ assert lib.assertMsg (
     && !(dataset.options ? quota)
     && !(server.services.sanoid.datasets ? "tank/scratch")
 ) "Build scratch must have a direct legacy mount without a dataset quota, outside the boot, snapshot and backup requirements";
+assert lib.assertMsg (
+  let
+    path = server.nix.settings.build-dir;
+    builds = server.fileSystems.${path};
+  in
+    builds.device == "fast/builds" && !builds.neededForBoot
+    && builtins.elem "nofail" builds.options
+    && builtins.elem "x-systemd.automount" builds.options
+    && layout.disko.devices.zpool.fast.datasets.builds.options.quota == "48G"
+    && !(server.services.sanoid.datasets ? "fast/builds")
+    && lib.all (name:
+      let service = server.systemd.services.${name}; in
+        builtins.elem path service.unitConfig.RequiresMountsFor
+        && lib.any (cmd: lib.hasInfix "findmnt --source fast/builds --mountpoint ${path}" cmd)
+          (lib.toList service.serviceConfig.ExecStartPre)
+    ) [ "nix-daemon" "nixos-upgrade" ]
+) "Both the daemon and local upgrade must build on optional, bounded, unsnapshotted fast/builds";
 assert lib.assertMsg (
   lib.all (name:
     server.systemd.services.${name}.serviceConfig.UMask == "0077"

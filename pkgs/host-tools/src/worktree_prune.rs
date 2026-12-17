@@ -355,10 +355,23 @@ pub(crate) fn mount_path(field: &[u8]) -> Result<PathBuf> {
 }
 
 fn local_mounts() -> Result<Vec<PathBuf>> {
+    mounts_except_scratch_parent(None)
+}
+
+fn mounts_except_scratch_parent(parent: Option<&Path>) -> Result<Vec<PathBuf>> {
     let mountinfo = fs::read("/proc/self/mountinfo").context("read local mounts")?;
+    let scratch = parent.filter(|path| {
+        std::env::var_os("HOME")
+            .is_some_and(|home| PathBuf::from(home).join("dev/scratch") == *path)
+    });
     mountinfo
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
+        .filter(|line| {
+            // Only the root of Predator's dedicated dataset may host tasks.
+            // Bind-mounted subtrees, workspaces and nested mounts still block.
+            !scratch.is_some_and(|path| scratch_mount(line, path))
+        })
         .map(|line| {
             let field = line
                 .split(|&b| b == b' ')
@@ -367,6 +380,15 @@ fn local_mounts() -> Result<Vec<PathBuf>> {
             mount_path(field)
         })
         .collect()
+}
+
+fn scratch_mount(line: &[u8], parent: &Path) -> bool {
+    let mut fields = line.split(|&b| b == b' ');
+    fields.nth(3) == Some(b"/")
+        && fields.next() == Some(parent.as_os_str().as_encoded_bytes())
+        && fields.any(|f| f == b"-")
+        && fields.next() == Some(b"zfs")
+        && fields.next() == Some(b"tank/scratch")
 }
 
 fn check_in_use(folder: &Path) -> Result<()> {
@@ -390,7 +412,7 @@ fn check_usage(folder: &Path, paths: &[tree_scan::ProcessPath]) -> Result<()> {
             process.name, process.pid
         )));
     }
-    for mount in local_mounts()? {
+    for mount in mounts_except_scratch_parent(folder.parent())? {
         keep_unless!(
             !mount.starts_with(folder) && folder.parent() != Some(&mount),
             "it or its parent is a mount point"
@@ -2366,6 +2388,15 @@ pub(crate) fn folder_candidates(kind: Kind, root: &Path, depth: usize) -> Result
     };
     Ok(folders
         .into_iter()
+        // A dedicated scratch filesystem can have its own Trash. Its contents
+        // have a separate retention policy and are never workspaces.
+        .filter(|path| {
+            kind != Kind::TaskScratch
+                || !path.file_name().is_some_and(|s| {
+                    let name = s.as_encoded_bytes();
+                    name == b".Trash" || name.starts_with(b".Trash-") || name == b"lost+found"
+                })
+        })
         .map(|path| Candidate {
             kind,
             path,
@@ -2663,6 +2694,20 @@ pub(crate) fn session_activity(database: &Path) -> Result<Vec<(PathBuf, SystemTi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_dedicated_scratch_root_can_be_a_mounted_parent() {
+        let parent = std::path::Path::new("/home/test/dev/scratch");
+        let record = "1466 166 0:100 / /home/test/dev/scratch rw shared:1 - zfs tank/scratch rw";
+        assert!(super::scratch_mount(record.as_bytes(), parent));
+        for other in [
+            record.replace(" / ", " /subtree "),
+            record.replace("tank/scratch", "tank/archive"),
+            record.replace("scratch rw shared", "scratch/task rw shared"),
+        ] {
+            assert!(!super::scratch_mount(other.as_bytes(), parent));
+        }
+    }
+
     use super::*;
     use std::sync::Mutex;
 

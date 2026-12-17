@@ -1,15 +1,22 @@
 {
   lib,
   config,
+  pkgs,
   utils,
   ...
 }:
 let
   physical = import ../../hosts/predator/disks.nix;
   pools = (import ../../disko.nix).disko.devices.zpool;
-  fastDatasets = builtins.attrNames pools.fast.datasets;
+  # Never include transient Nix build trees in Sanoid or restic.
+  fastDatasets = builtins.attrNames (removeAttrs pools.fast.datasets [ "builds" ]);
   fastDatasetNames = map (name: "fast/${name}") fastDatasets;
   fastMountpoints = map (name: pools.fast.datasets.${name}.mountpoint) fastDatasets;
+  buildDir = pools.fast.datasets.builds.mountpoint;
+  buildGuard = {
+    unitConfig.RequiresMountsFor = [ buildDir ];
+    serviceConfig.ExecStartPre = "${pkgs.util-linux}/bin/findmnt --source fast/builds --mountpoint ${buildDir}";
+  };
   resticBackup = config.services.restic.backups.fast;
   zfs = "${config.boot.zfs.package}/bin/zfs";
   zpool = "${config.boot.zfs.package}/bin/zpool";
@@ -61,6 +68,12 @@ in
       options = dataset.mountOptions;
     }) (lib.filterAttrs (_: dataset: dataset ? mountpoint) spec.datasets)
   ) pools));
+
+  # Root's unattended upgrade opens the local store directly. The daemon
+  # handles unprivileged builds. Neither may build on the bare mountpoint.
+  nix.settings.build-dir = buildDir;
+  systemd.services.nix-daemon = buildGuard;
+  systemd.services.nixos-upgrade = buildGuard;
 
   services.zfs = {
     autoScrub = {

@@ -50,9 +50,7 @@
     # A file where T3's home would be: a saved T3 SSH environment cannot create
     # ~/.t3/ssh-launch, so its launch script exits before installing a server.
     # Agents reach Predator over plain SSH instead.
-    ".t3".text = ''
-      T3 does not run on Predator. Agents reach this host over plain SSH from Main or the laptop.
-    '';
+    ".t3".source = ../../pkgs/host-tools/src/sweep/t3-disabled.txt;
   };
 
   boot = {
@@ -140,6 +138,26 @@
 
   # The authenticated boot module prunes the system profile before store GC.
   nix.gc.options = lib.mkForce "";
+
+  systemd.services.podman-retire-images = {
+    description = "Retire unused digest pins superseded by deployed containers";
+    path = [ config.virtualisation.podman.package ];
+    unitConfig.OnFailure = [ "failure-alert@%n.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = lib.escapeShellArgs (
+        [ (lib.getExe pkgs.host-tools) "retire-images" "--apply" ]
+        ++ map (container: container.image) (builtins.attrValues config.virtualisation.oci-containers.containers)
+      );
+    };
+  };
+  systemd.timers.podman-retire-images = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "Sat 10:00";
+      Persistent = true;
+    };
+  };
 
   # The shared 1G cap held only about eight days here, so the boot log of a
   # server that stays up for weeks was gone.

@@ -56,6 +56,7 @@ in
 
   services.smartd = {
     enable = true;
+    extraOptions = [ "--savestates=/var/lib/smartd/" ];
     autodetect = false;
     # Mail through Cloudflare Email Sending instead of the module's wall callback.
     notifications.wall.enable = false;
@@ -63,12 +64,13 @@ in
     # Avoid toggling vendor-specific offline collection.
     # Missing data disks must not stop health monitoring of available disks.
     defaults.monitored = "-a -d sat -d removable -S on -m <nomailer> -M daily -M exec ${lib.getExe alert}";
-    # BX500 retains a past temperature failure in attribute 194. Ignore that
-    # latched Usage Attribute warning only; keep live 80°C alerts and all other
-    # SMART checks. Attribute 194 is an ID, not a Celsius reading.
-    devices = lib.mapAttrsToList (name: device:
-      smartDevice "${lib.optionalString (name == "fast") "-i 194 "}-W 0,0,80" "13" device
-    ) physical.ssds
+    devices = [
+      # The Hynix raw counters can change while their normalized values stay
+      # at 100. Log reserve usage; mail on new errors or retired blocks.
+      (smartDevice "-R 5! -R 179 -R 187! -R 198! -R 199! -W 0,0,80" "13" physical.ssds.root)
+      # Ignore the BX500's latched temperature failure, not live 80°C alerts.
+      (smartDevice "-i 194 -W 0,0,80" "13" physical.ssds.fast)
+    ]
       ++ lib.mapAttrsToList (name: device:
         smartDevice "-W 0,0,55" hddLongHours.${name} device
       ) physical.hdds;
@@ -78,6 +80,8 @@ in
     wants = [ "network-online.target" ];
     after = [ "network-online.target" "sops-install-secrets.service" ];
     serviceConfig = {
+      StateDirectory = "smartd";
+      StateDirectoryMode = "0700";
       Restart = "on-failure";
       RestartSec = "1min";
     };

@@ -28,6 +28,7 @@ mod pear_settings;
 mod portable_settings;
 mod predator_boot;
 mod predator_upgrade;
+mod retire_images;
 mod salvage;
 mod setup;
 mod sweep;
@@ -175,6 +176,13 @@ enum Commands {
     PredatorUpgrade {
         flake: String,
         user: String,
+    },
+    /// List or remove obsolete Podman digests replaced by these deployed pins.
+    RetireImages {
+        #[arg(long)]
+        apply: bool,
+        #[arg(required = true)]
+        pins: Vec<String>,
     },
     BrowserControl {
         #[arg(long)]
@@ -371,6 +379,7 @@ fn run() -> Result<()> {
             predator_upgrade::wait_until_idle(&user, predator_upgrade::BUILD)
         }
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
+        Commands::RetireImages { apply, pins } => retire_images::run(&pins, apply),
         Commands::BrowserControl { config } => browser::run(&config),
         Commands::BrowserSecret(options) => browser_secret::run(options),
         Commands::Hermes { action } => hermes::operations(action),
