@@ -28,10 +28,8 @@ Caddy runs as the system user `caddy`; its configuration is `root:caddy`, mode
 
 The optional HTTP homepage uses `/srv/mirsella-home`. Its files need to be
 readable by `caddy`; directories can use mode `0755` and static files `0644`.
-The Machine Room CLIProxy card links to `http://localhost/cliproxy/`.
-Only loopback requests reach the dashboard and its v8 management API.
-Laptop uses the same `cliproxy.caddy` file with `import cliproxy.caddy laptop`
-in its `homepage` block. Use the `CLIProxy – main & laptop` login in Proton Pass.
+CLIProxy runs on [Predator](../../docs/agents.md#cliproxy). Neither workstation
+exposes a management dashboard. Check the route with `host-tools cliproxy status`.
 
 ## Install or restore
 
@@ -41,7 +39,6 @@ Run from the repository root on main:
 sudo pacman -S --needed caddy &&
 sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/caddy.conf &&
 sudo install -d -o root -g caddy -m 0750 /etc/caddy &&
-sudo install -o root -g caddy -m 0640 arch/main-caddy/cliproxy.caddy /etc/caddy/cliproxy.caddy &&
 caddy adapt --config arch/main-caddy/Caddyfile | sudo -u caddy env XDG_DATA_HOME=/var/lib XDG_CONFIG_HOME=/etc caddy validate --config - &&
 sudo install -o root -g caddy -m 0640 arch/main-caddy/Caddyfile /etc/caddy/Caddyfile &&
 sudo install -D -o root -g root -m 0644 arch/main-caddy/caddy.service.d/recovery.conf /etc/systemd/system/caddy.service.d/recovery.conf &&

@@ -16,7 +16,6 @@
 }
 
 http://:80 {
-	import cliproxy.caddy main
 	encode zstd gzip
 	header {
 		Referrer-Policy no-referrer

@@ -1,8 +1,4 @@
-use super::{
-    URL, home, key,
-    preference::{self, Packet, Preference, Sync},
-    util,
-};
+use super::{URL, home, key, util};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,19 +7,17 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub mod api;
+pub mod grant;
+pub mod insights;
 mod learning;
+mod workload;
 use learning::{Feedback, SessionCost, Traffic};
+use workload::Workload;
 
 const DAY: i64 = 86400;
 const HOUR: i64 = 3600;
+const BIN: i64 = 600;
 const HISTORY: i64 = 28 * DAY;
-
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct Samples {
-    samples: BTreeMap<String, Vec<(i64, Window)>>,
-    #[serde(default)]
-    requests: BTreeMap<String, Vec<(i64, u32)>>,
-}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Window {
@@ -57,12 +51,21 @@ struct Activity {
 
 #[derive(Serialize, Deserialize)]
 struct Pattern {
+    #[serde(default)]
+    workload: Option<Workload>,
+    #[serde(default = "initial_margin")]
+    margin: f64,
+    #[serde(default, rename = "dayMargin")]
+    day_margin: Option<f64>,
     daily: f64,
     #[serde(rename = "sampleSeconds")]
     seconds: i64,
     hourly: [f64; 24],
     #[serde(default)]
     weekend: Option<[f64; 24]>,
+}
+fn initial_margin() -> f64 {
+    2.
 }
 
 fn slot(at: i64) -> (usize, usize) {
@@ -76,7 +79,23 @@ fn slot(at: i64) -> (usize, usize) {
 }
 
 impl Pattern {
+    fn margin_for(&self, horizon: i64) -> f64 {
+        if horizon > 6 * HOUR {
+            self.day_margin.unwrap_or(self.margin)
+        } else {
+            self.margin
+        }
+    }
+
     fn demand(&self, mut start: i64, end: i64) -> f64 {
+        if let Some(load) = &self.workload {
+            let (mine, external) = load.demand(start, end);
+            return mine + external;
+        }
+        // A flat warmup or replay profile needs no timezone lookups.
+        if self.weekend.is_none() && self.hourly.iter().all(|&r| r == self.hourly[0]) {
+            return self.hourly[0] * (end - start).max(0) as f64 / HOUR as f64;
+        }
         let mut total = 0.;
         while start < end {
             let until = end.min(start - start.rem_euclid(HOUR) + HOUR);
@@ -94,6 +113,21 @@ impl Pattern {
 }
 
 impl History {
+    // At most one poll away. Never interpolate a missing reset or correction.
+    fn pair(&self, start: i64, end: i64) -> Option<(Window, Window)> {
+        let nearest = |t: i64| {
+            let i = self.samples.partition_point(|(at, _)| *at < t);
+            self.samples[i.saturating_sub(1)..]
+                .iter()
+                .take(2)
+                .min_by_key(|(at, _)| (at - t).abs())
+                .filter(|(at, _)| (at - t).abs() <= 210)
+                .map(|(_, w)| *w)
+        };
+        let (a, b) = (nearest(start)?, nearest(end)?);
+        ((a.reset - b.reset).abs() <= 60 && b.used >= a.used).then_some((a, b))
+    }
+
     fn prior(&self, now: i64) -> [f64; 24] {
         let uniform = 1. / 24.;
         let Some(activity) = &self.activity else {
@@ -144,6 +178,9 @@ impl History {
             (cycle >= HOUR && elapsed >= HOUR).then(|| {
                 let daily = current.used * DAY as f64 / cycle as f64;
                 Pattern {
+                    workload: None,
+                    margin: initial_margin(),
+                    day_margin: None,
                     daily,
                     seconds: cycle,
                     hourly: prior.map(|share| share * daily),
@@ -160,6 +197,7 @@ impl History {
         let mut by_kind = [[0.; 24]; 2];
         let mut hours = [[0.; 24]; 2];
         let mut seconds = 0;
+        let mut last_hour = None;
         let mut prev = self.samples[0];
         for &(end, next) in self
             .samples
@@ -185,8 +223,16 @@ impl History {
             let mut t = from.max(start);
             seconds += end - t;
             while t < end {
-                let until = end.min(t - t.rem_euclid(HOUR) + HOUR);
-                let (kind, h) = slot(t);
+                let hour = t.div_euclid(HOUR);
+                let until = end.min((hour + 1) * HOUR);
+                let (kind, h) = match last_hour {
+                    Some((previous, s)) if previous == hour => s,
+                    _ => {
+                        let s = slot(t);
+                        last_hour = Some((hour, s));
+                        s
+                    }
+                };
                 let span = weight * (until - t) as f64;
                 let amount = consumed * span / (end - from) as f64;
                 exposure[h] += span / HOUR as f64;
@@ -216,6 +262,9 @@ impl History {
             std::array::from_fn(|h| (by_kind[kind][h] + 2. * hourly[h]) / (hours[kind][h] + 2.))
         };
         Some(Pattern {
+            workload: None,
+            margin: initial_margin(),
+            day_margin: None,
             daily,
             seconds,
             hourly: if split { rates(0) } else { hourly },
@@ -254,13 +303,23 @@ impl Limits {
     fn max_running_fast(&self, now: i64) -> bool {
         self.session.is_some_and(|s| {
             let remaining = s.reset - now;
-            // Five points of slack (15 minutes) absorb short initial bursts.
             (1..=5 * HOUR + 60).contains(&remaining)
                 && s.used > 100. * (1. - remaining.min(5 * HOUR) as f64 / (5 * HOUR) as f64) + 5.
         })
     }
 
-    fn merge_session(&mut self, file: &Value, now: i64) {
+    // Display and routing must see the same fresh signals. Don't let a
+    // delayed response undo consumption or revive a previous week's cap.
+    fn merge_signals(&mut self, file: &Value, now: i64) {
+        if let Some(week) = quota_signal(file, "7d", now)
+            && week.reset <= now + 7 * DAY + 60
+            && (0.0..=100.0).contains(&week.used)
+            && self.weekly.is_none_or(|old| {
+                old.reset <= now || ((week.reset - old.reset).abs() <= 60 && week.used > old.used)
+            })
+        {
+            self.weekly = Some(week);
+        }
         if let Some(s) = quota_signal(file, "5h", now)
             && s.reset <= now + 5 * HOUR + 60
             && (0.0..=100.0).contains(&s.used)
@@ -298,16 +357,16 @@ pub(super) fn check_remote_accounts(report: &Value, now: i64) -> Result<()> {
                     && plan.is_none_or(|p| r["plan"] == p && r["native"] == native)
                     && r["unavailable"] != true
             })
-            .with_context(|| format!("missing {label} quota on Predator"))?;
+            .with_context(|| format!("missing {label} quota on gateway"))?;
         if plan == Some("Ultra") {
             ensure!(
                 row["priority"] == 0,
-                "expected default Ultra priority on Predator"
+                "expected default Ultra priority on gateway"
             );
         }
         Limits::deserialize(&row["limits"])?
             .current_week(now)
-            .with_context(|| format!("invalid {label} quota on Predator"))?;
+            .with_context(|| format!("invalid {label} quota on gateway"))?;
     }
     Ok(())
 }
@@ -316,71 +375,122 @@ pub(super) fn check_remote_accounts(report: &Value, now: i64) -> Result<()> {
 #[serde(rename_all = "kebab-case")]
 pub enum Routing {
     #[default]
-    Auto,
+    PacedReset,
     SoonestReset,
     MaxFirst,
     UltraFirst,
 }
 
-// Equal tiers delegate to CLIProxy's soonest-reset strategy. Priority
-// applies only after the proxy checks session affinity and cooldowns.
-fn max_priority(
+// Compare the cost of keeping the current chats where they are with the
+// budget to reach each account's final hour. As a reset approaches
+// the same shortfall per remaining hour becomes more urgent.
+struct Decision {
+    choice: i64,
+    reason: &'static str,
+    move_by: Option<i64>,
+}
+
+fn paced_reset(
+    now: i64,
+    ultra: Window,
+    max: Window,
+    personal: &Limits,
+    p: Option<&Pattern>,
+) -> Decision {
+    let fast = personal.max_running_fast(now);
+    let weeks = [ultra, max];
+    let load = p.and_then(|p| p.workload.as_ref());
+    let gaps = [0, 1].map(|i| {
+        let w = weeks[i];
+        let until = w.reset - HOUR;
+        let floor = 100. * (until - now).max(0) as f64 / (7 * DAY - HOUR) as f64;
+        let forecast = load.map_or_else(
+            || {
+                if i == 0 {
+                    p.map_or(0., |p| p.demand(now, until))
+                } else {
+                    0.
+                }
+            },
+            |l| {
+                if i == 0 {
+                    l.paced_demand(now, until, personal)
+                } else {
+                    l.demand(now, until.min(now + HOUR)).0 / l.ratio
+                }
+            },
+        );
+        // Other Ultra users can still spend during the next polling gap.
+        // Release this protection as we reach the spending window.
+        let margin = if i == 0 && until > now {
+            p.map_or_else(initial_margin, |p| p.margin_for(until - now))
+                * ((until - now) as f64 / (6 * HOUR) as f64).min(1.)
+        } else {
+            0.
+        };
+        100. - w.used - floor.max(forecast) - margin
+    });
+    let soon = usize::from(max.reset <= ultra.reset);
+    let rescue = load.and_then(|l| l.rescue(now, weeks, personal, gaps[0]));
+    let dest = if let Some(dest) = rescue {
+        dest
+    } else if gaps[0] < 0. && gaps[1] < 0. && load.is_none() {
+        1
+    } else if gaps[0] < 0. && gaps[1] < 0. {
+        let pressure = |i: usize| gaps[i] / (weeks[i].reset - now - HOUR).max(HOUR) as f64;
+        usize::from(pressure(0) <= pressure(1))
+    } else if gaps[0] < 0. {
+        1
+    } else if gaps[1] < 0. || (fast && gaps[0] > 2.) {
+        0
+    } else {
+        soon
+    };
+    let waste = dest == soon
+        && weeks[dest].reset <= now + 2 * HOUR
+        && load.is_some_and(|l| {
+            if dest == 1 && !l.can_move_to_max(now, weeks[dest].reset, personal) {
+                return false;
+            }
+            let (mine, external) = l.demand(now, weeks[dest].reset);
+            let all = if dest == 0 {
+                mine + external + l.extra(now)
+            } else {
+                mine / l.ratio
+            };
+            l.has_chats(1 - dest) && 100. - weeks[dest].used - all >= 2.
+        });
+    Decision {
+        choice: if dest == 0 { -1 } else { 1 },
+        reason: "paced-reset",
+        move_by: (rescue.is_some() || waste).then_some(weeks[soon].reset),
+    }
+}
+
+// Priority applies only after session affinity and cooldowns.
+fn decide(
     mode: Routing,
     max: &Limits,
     other: &Limits,
     now: i64,
     pattern: Option<&Pattern>,
-) -> Result<i64> {
-    Ok(match (max.available(now)?, other.available(now)?) {
-        (None, None) => 0,
-        (None, Some(_)) => -1,
-        (Some(_), Some(ultra)) if mode == Routing::Auto => {
-            // Max is personal. Only spend shared headroom to relieve a fast
-            // five-hour window or to avoid wasting Ultra's last day.
-            let until = ultra.reset - HOUR;
-            let even = 100. * (until - now).max(0) as f64 / (7 * DAY - HOUR) as f64;
-            let reserve = pattern.map_or(even, |p| even.max(p.demand(now, until)));
-            let surplus = 100. - ultra.used > reserve + 2.;
-            if now >= until || (surplus && (ultra.reset <= now + DAY || max.max_running_fast(now)))
-            {
-                -1
-            } else {
-                1
-            }
+) -> Result<Decision> {
+    let (choice, reason) = match (max.available(now)?, other.available(now)?) {
+        (None, None) => (0, "both-limited"),
+        (None, Some(_)) => (-1, "max-limited"),
+        (Some(_), None) => (1, "ultra-limited"),
+        (Some(m), Some(u)) if mode == Routing::PacedReset => {
+            return Ok(paced_reset(now, u, m, max, pattern));
         }
-        (Some(_), Some(_)) if mode == Routing::UltraFirst => -1,
-        _ => 1,
+        _ if mode == Routing::UltraFirst => (-1, "manual"),
+        _ if mode == Routing::MaxFirst => (1, "manual"),
+        _ => (0, "soonest-reset"),
+    };
+    Ok(Decision {
+        choice,
+        reason,
+        move_by: None,
     })
-}
-
-// A change of priority alone never moves a bound session. Issue a short
-// permit only with a fresh forecast and both plans available. Request bytes
-// are a cost proxy, not a conversion from tokens to subscription points.
-fn transfer_permit(
-    now: i64,
-    checked: i64,
-    max: &Limits,
-    other: &Limits,
-    target: &str,
-    pattern: &Pattern,
-) -> Result<Option<Value>> {
-    let (Some(_), Some(ultra)) = (max.available(now)?, other.available(now)?) else {
-        return Ok(None);
-    };
-    if !(0..360).contains(&(now - checked)) || ultra.reset > now + HOUR {
-        return Ok(None);
-    }
-    let unused = 100. - ultra.used - pattern.demand(now, ultra.reset);
-    if unused < 1. {
-        return Ok(None);
-    }
-    let max_bytes = if unused >= 3. {
-        1024 * 1024
-    } else {
-        256 * 1024
-    };
-    Ok(Some(json!({"target":target, "reset":ultra.reset,
-        "expires":ultra.reset.min(now + 90).min(checked + 360), "max_bytes":max_bytes})))
 }
 
 fn claude_limits(body: &Value) -> Result<Limits> {
@@ -458,13 +568,12 @@ fn codex_limits(body: &Value) -> Result<Limits> {
 struct Gateway {
     agent: ureq::Agent,
     bearer: String,
-    is_server: bool,
 }
 
 impl Gateway {
     // Only CLIProxy substitutes the login token. Never expose it to Plasma.
     fn get(&self, index: &str, url: &str, header: &Value) -> Result<Value> {
-        let response: Value = self
+        let mut response: Value = self
             .agent
             .post(format!("{URL}/v0/management/api-call"))
             .header("Authorization", &self.bearer)
@@ -478,7 +587,7 @@ impl Gateway {
         );
         Ok(match response["body"].as_str() {
             Some(body) => serde_json::from_str(body)?,
-            None => response["body"].clone(),
+            None => response["body"].take(),
         })
     }
 
@@ -498,9 +607,15 @@ impl Gateway {
         )?)
     }
 
-    fn account(&self, file: &Value, history: &mut History, now: i64) -> Result<Value> {
-        let (plan, price, limits) = if file["provider"] == "claude" {
-            let limits = self.claude_usage(file)?;
+    fn account(
+        &self,
+        file: &Value,
+        history: &mut History,
+        now: i64,
+        previous: Option<(&Value, i64)>,
+    ) -> Result<Value> {
+        let mut measured = now;
+        let (plan, price, mut limits) = if file["provider"] == "claude" {
             if history
                 .profile
                 .as_ref()
@@ -521,6 +636,16 @@ impl Gateway {
                 Some("default_claude_pro") => ("Pro", 20),
                 _ => bail!("unknown Claude plan; check the weekly weight"),
             };
+            // A confirmed weekly cap cannot be spent down further. Recheck
+            // periodically for provider corrections, and immediately at reset.
+            let limits =
+                match previous.and_then(|(row, checked)| capped_limits(row, plan, checked, now)) {
+                    Some((limits, at)) => {
+                        measured = at;
+                        limits
+                    }
+                    None => self.claude_usage(file)?,
+                };
             (plan, price, limits)
         } else {
             let id = file["id_token"]["chatgpt_account_id"]
@@ -548,13 +673,24 @@ impl Gateway {
             };
         }
         history.plan = Some(plan.to_owned());
+        // Learn from the same five-hour signals used for live routing,
+        // even when the OAuth endpoint only returns weekly windows.
+        if file["provider"] == "claude" && measured == now {
+            limits.merge_signals(file, now);
+        }
         let week = limits.current_week(now)?;
         let rate = history.observe(now, week);
         history.traffic.record(now, file);
         let session_cost = history.session_cost.observe(now, week, limits.session);
-        let split = history
-            .traffic
-            .split(&history.samples, week, self.is_server);
+        let hermes = if plan == "Ultra" {
+            insights::hermes_bins(file, now).unwrap_or_else(|e| {
+                eprintln!("Pace: Hermes counts unavailable; included in rest: {e:#}");
+                None
+            })
+        } else {
+            None
+        };
+        let split = history.split(week, hermes.as_ref());
         let mut trace = BTreeMap::new();
         for &(at, w) in &history.samples {
             if (w.reset - week.reset).abs() <= 60 {
@@ -562,15 +698,32 @@ impl Gateway {
             }
         }
         Ok(
-            json!({"plan":plan,"price":price,"limits":limits,"split":split,
+            json!({"plan":plan,"price":price,"limits":limits,"measured":measured,"split":split,
             "recentRequests":history.traffic.recent(now), "sessionCost":session_cost,
             "checks":history.feedback.checks, "error6h":history.feedback.error,
+            "accuracy":history.feedback.accuracy(),
+            "margin":rate.as_ref().map_or(initial_margin(),|p|p.margin),
+            "dayMargin":rate.as_ref().and_then(|p|p.day_margin),
             "weekend":rate.as_ref().and_then(|p|p.weekend),
             "observedActive":history.samples.iter().any(|(t,w)| *t>=now-DAY && w.used<100.),
             "daily":rate.as_ref().map(|p|p.daily), "sampleSeconds":rate.as_ref().map(|p|p.seconds),
             "hourly":rate.map(|p|p.hourly),"trace":trace.into_values().collect::<Vec<_>>()}),
         )
     }
+}
+
+fn capped_limits(row: &Value, plan: &str, checked: i64, now: i64) -> Option<(Limits, i64)> {
+    let at = row["measured"].as_i64().unwrap_or(checked);
+    if row["plan"] != plan || !(0..1800).contains(&(now - at)) {
+        return None;
+    }
+    let mut limits = Limits::deserialize(&row["limits"]).ok()?;
+    if limits.current_week(now).ok()?.used != 100. {
+        return None;
+    }
+    limits.session = limits.session.filter(|w| w.reset > now);
+    limits.scoped.retain(|_, w| w.reset > now);
+    Some((limits, at))
 }
 
 fn auth_index(file: &Value) -> Result<&str> {
@@ -582,12 +735,11 @@ fn auth_index(file: &Value) -> Result<&str> {
 
 fn credentials(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>)> {
     let keys = util::read(dir.join("keys.env"))?;
+    // Reject old workstation credentials before querying or mutating state.
+    key(&keys, "CLIPROXY_LAPTOP_KEY=")?;
     let gateway = Gateway {
         agent: super::local_agent(),
         bearer: format!("Bearer {}", key(&keys, "CLIPROXY_MANAGEMENT_KEY=")?),
-        is_server: keys
-            .lines()
-            .any(|line| line.starts_with("CLIPROXY_LAPTOP_KEY=")),
     };
     #[derive(Deserialize)]
     struct Auth {
@@ -628,11 +780,10 @@ fn exhausted_reset(window: Option<Window>, now: i64) -> Option<i64> {
 // but unexhausted window is not evidence that it caused the failure.
 pub fn claude_reset() -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
-    let reset = match api::Client::configured(&dir)? {
-        Some(client) => client.claude_reset()?,
-        None => linked_reset(&dir)?,
-    }
-    .context("no exhausted five-hour window on the linked Claude account")?;
+    let reset = api::Client::configured(&dir)?
+        .context("local mode uses the native Claude login")?
+        .claude_reset()?
+        .context("no exhausted five-hour window on the linked Claude account")?;
     println!("{reset}");
     Ok(())
 }
@@ -666,258 +817,136 @@ fn history_key(file: &Value) -> Option<String> {
     Some(format!("{index}:{:x}", Sha256::digest(id)))
 }
 
-// Fill holes from when a workstation slept. Never add two devices' readings:
-// both see the same account-wide meter. Only request counts are device-local.
-fn exchange_samples(
-    dir: &std::path::Path,
-    incoming: Samples,
-    mut outgoing: Option<&mut Samples>,
-) -> Result<()> {
-    let lock = std::fs::File::create(dir.join("pace.lock"))?;
-    lock.lock()?;
-    let path = dir.join("pace-history.json");
-    let mut history: BTreeMap<String, History> = util::load_json(&path)?;
-    let mut changed = false;
-    let now = Utc::now().timestamp();
-    for (key, h) in &mut history {
-        let Some((_, hash)) = key.split_once(':') else {
-            continue;
-        };
-        let Some(plan) = &h.plan else { continue };
-        let id = format!("{hash}:{plan}");
-        let mut hours = BTreeMap::new();
-        for &(t, w) in &h.samples {
-            if t >= now - HISTORY {
-                hours.insert(t / HOUR, (t, w));
-            }
-        }
-        if let Some(out) = outgoing.as_deref_mut() {
-            out.samples
-                .insert(id.clone(), hours.values().copied().collect());
-            out.requests.insert(
-                id.clone(),
-                h.traffic.local.iter().map(|(&at, &n)| (at, n)).collect(),
-            );
-        }
-        if let Some(counts) = incoming.requests.get(&id) {
-            changed |= h.traffic.receive(now, counts);
-        }
-        if let Some(samples) = incoming.samples.get(&id) {
-            let before = h.samples.len();
-            for &(t, w) in samples {
-                if (now - HISTORY..=now).contains(&t)
-                    && (0.0..=100.0).contains(&w.used)
-                    && w.reset > t
-                    && w.reset <= t + 7 * DAY + 60
-                    && hours.insert(t / HOUR, (t, w)).is_none()
-                {
-                    h.samples.push((t, w));
-                }
-            }
-            if h.samples.len() != before {
-                h.samples.sort_by_key(|s| s.0);
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        util::store_json(&path, &history)?;
-    }
+pub fn route_claude(mode: Routing) -> Result<()> {
+    let dir = home()?.join(".cliproxy-rs");
+    let client = api::Client::configured(&dir)?
+        .context("local mode uses native logins; Claude routing is available on Predator only")?;
+    println!("{}", client.set_mode(mode)?);
     Ok(())
 }
 
-fn outgoing_packet(dir: &std::path::Path, pref: &Preference, incoming: Samples) -> Result<Packet> {
-    let choice = pref.shared().cloned();
-    let mut samples = Samples::default();
-    if choice.is_some() {
-        exchange_samples(dir, incoming, Some(&mut samples))?;
-    }
-    Ok(Packet { choice, samples })
+fn apply_priority(dir: &std::path::Path, mode: Routing) -> Result<i64> {
+    let (gateway, files) = credentials(dir)?;
+    let snapshot = util::load_json(&dir.join("pace-report.json"))?;
+    gateway.reconcile(dir, &files, &snapshot, mode)
 }
 
-pub fn route_claude(
-    requested: Option<Routing>,
-    sync: Option<bool>,
-    export: bool,
-    receive: bool,
-) -> Result<()> {
-    let dir = home()?.join(".cliproxy-rs");
-    if let Some(client) = api::Client::configured(&dir)? {
+impl Gateway {
+    fn reconcile(
+        &self,
+        dir: &std::path::Path,
+        files: &[Value],
+        snapshot: &Value,
+        mode: Routing,
+    ) -> Result<i64> {
+        let active = files
+            .iter()
+            .filter(|f| f["provider"] == "claude" && f["disabled"] != true);
+        let max = active
+            .clone()
+            .find(|f| f["name"] == "claude-native.json")
+            .context("no active linked Claude account")?;
+        let mut others = active.filter(|f| f["name"] != max["name"]);
+        let other = others.next().context("no active second Claude account")?;
         ensure!(
-            !receive && !export && sync.is_none(),
-            "peer sync is disabled for centralized Pace"
+            others.next().is_none(),
+            "Claude priority policy expects two active subscriptions"
         );
-        // Predator's timer reconciles priority. A local timer must never
-        // forward an old desktop choice or initiate a peer exchange.
-        if let Some(mode) = requested {
-            println!("{}", client.set_mode(mode)?);
-        }
-        return Ok(());
-    }
-    if export {
-        println!("{}", json!(Preference::read(&dir)?.shared()));
-        return Ok(());
-    }
-    let packet = receive
-        .then(|| Packet::read(std::io::stdin().lock()))
-        .transpose()?;
-    let mut lock = super::lock_claude(&dir)?;
-    let path = dir.join("claude-routing.json");
-    let old = Preference::read(&dir)?;
-    let mut pref = old.clone();
-    if let Some(peer) = packet {
-        ensure!(peer.choice.is_some(), "missing peer choice");
-        pref.accept(peer.choice);
-        if pref != old {
-            util::store_json(&path, &pref)?;
-        }
-        // The local minute timer applies the saved choice. Never make the SSH
-        // reply wait for a quota request on the receiving machine.
-        drop(lock);
-        println!("{}", json!(outgoing_packet(&dir, &pref, peer.samples)?));
-        return Ok(());
-    }
-    let interactive = requested.is_some() || sync.is_some();
-    let push = pref.update(requested, sync)?;
-    if pref != old {
-        util::store_json(&path, &pref)?;
-    }
-    // Neither end holds its local lock over SSH. A simultaneous later edit
-    // supersedes this acknowledgement, and incoming changes never echo.
-    if push || (!interactive && pref.periodic_sync(&crate::monitoring::hostname()?)) {
-        drop(lock);
-        let reply = preference::send(outgoing_packet(&dir, &pref, Samples::default())?);
-        lock = super::lock_claude(&dir)?;
-        let current = Preference::read(&dir)?;
-        if current.choice != pref.choice || current.sync == Sync::Off {
-            pref = current;
-        } else {
-            match reply {
-                Ok(peer) => {
-                    pref.accept(peer.choice);
-                    if pref.sync == Sync::Connected {
-                        exchange_samples(&dir, peer.samples, None)?;
+        ensure!(
+            other["priority"].as_i64().unwrap_or(0) == 0,
+            "expected default priority on second Claude subscription"
+        );
+
+        // Reuse identity-checked readings and advance them with fresh headers.
+        let now = Utc::now().timestamp();
+        let limits = |file: &Value| -> Result<Limits> {
+            let mut limits = cached_limits(snapshot, file, now).unwrap_or_default();
+            limits.merge_signals(file, now);
+            if limits.weekly.is_none() {
+                eprintln!(
+                    "CLIProxy: no current weekly reset in Pace or response headers; checking Claude usage"
+                );
+                limits = self.claude_usage(file)?;
+                limits.merge_signals(file, now);
+            }
+            Ok(limits)
+        };
+        let mirror: Value = util::load_json(&dir.join("auth/claude-native.json"))?;
+        let mut permit = None;
+        let mut expiry = None;
+        let mut reason = "soonest-reset";
+        let priority = match mode {
+            Routing::SoonestReset => 0,
+            _ => {
+                let row = cached_row(snapshot, other, now);
+                let personal = limits(max)?;
+                let shared = limits(other)?;
+                let pattern = row
+                    .filter(|row| mode == Routing::PacedReset && row["hourly"].is_array())
+                    .map(Pattern::deserialize)
+                    .transpose()?;
+                let decision = decide(mode, &personal, &shared, now, pattern.as_ref())?;
+                let priority = decision.choice;
+                reason = decision.reason;
+                if priority == -1 && mode == Routing::PacedReset {
+                    expiry = Some((now + 300).min(shared.current_week(now)?.reset));
+                }
+                if let Some(reset) = decision.move_by
+                    && max["unavailable"] != true
+                    && other["unavailable"] != true
+                    && cached_row(snapshot, max, now).is_some_and(|r| r["plan"] == "Max")
+                    && row.is_some_and(|r| r["plan"] == "Ultra")
+                {
+                    let checked = snapshot["report"]["checked"]
+                        .as_i64()
+                        .context("missing meter timestamp")?;
+                    let ultra_id = other["id"]
+                        .as_str()
+                        .context("missing Ultra credential ID")?;
+                    if (0..360).contains(&(now - checked)) {
+                        let max_id = max["id"].as_str().context("missing Max credential ID")?;
+                        let (source, target) = if priority == 1 {
+                            (ultra_id, max_id)
+                        } else {
+                            (max_id, ultra_id)
+                        };
+                        permit = Some(json!({"source":source, "target":target,
+                            "reset":reset, "checked":checked, "expires":reset.min(now+90).min(checked+360),
+                            "max_bytes":256*1024}));
                     }
                 }
-                Err(error) => {
-                    eprintln!("Pace: keeping local routing; peer sync failed: {error:#}");
-                    pref.sync = Sync::Offline;
-                }
+                priority
             }
-            if pref != current {
-                util::store_json(&path, &pref)?;
-            }
-        }
-    }
-    // A Claude API outage must not block sharing the other accounts' data.
-    let priority = apply_priority(&dir, pref.choice.mode, interactive)?;
-    drop(lock);
-    if interactive {
-        println!(
-            "{}",
-            json!({"routing":pref.choice.mode,"sync":pref.sync,"priority":priority})
-        );
-    }
-    Ok(())
-}
-
-fn apply_priority(dir: &std::path::Path, mode: Routing, interactive: bool) -> Result<i64> {
-    let (gateway, files) = credentials(dir)?;
-    let active = files
-        .iter()
-        .filter(|f| f["provider"] == "claude" && f["disabled"] != true);
-    let Some(max) = active.clone().find(|f| f["name"] == "claude-native.json") else {
-        ensure!(!interactive, "no active linked Claude account");
-        return Ok(0);
-    };
-    let mut others = active.filter(|f| f["name"] != max["name"]);
-    let Some(other) = others.next() else {
-        ensure!(!interactive, "no active second Claude account");
-        return Ok(0);
-    };
-    ensure!(
-        others.next().is_none(),
-        "Claude priority policy expects two active subscriptions"
-    );
-    ensure!(
-        other["priority"].as_i64().unwrap_or(0) == 0,
-        "expected default priority on second Claude subscription"
-    );
-
-    // Reuse Pace's identity-checked readings. Without a running desktop, the
-    // weekly resets and exhausted windows also come from CLIProxy's headers.
-    let now = Utc::now().timestamp();
-    let snapshot: Value = util::load_json(&dir.join("pace-report.json"))?;
-    let limits = |file: &Value| -> Result<Limits> {
-        let mut limits = cached_limits(&snapshot, file, now).unwrap_or_default();
-        if let Some(week) = quota_signal(file, "7d", now)
-            && limits
-                .weekly
-                .is_none_or(|old| (week.reset - old.reset).abs() <= 60 && week.used > old.used)
+        };
+        // The management listing omits custom metadata. Explicitly revoke a
+        // previous permit even if a manual mode keeps the same priority.
+        let permit = permit.unwrap_or(Value::Null);
+        let previous = mirror["pace_until"].as_i64();
+        let renew = match (previous, expiry) {
+            (Some(old), Some(end)) => old <= now + 120 || old > end,
+            _ => previous != expiry,
+        };
+        if max["priority"].as_i64().unwrap_or(0) != priority
+            || mirror["pace_transfer"] != permit
+            || renew
         {
-            limits.weekly = Some(week);
-        }
-        if limits.weekly.is_none() {
-            eprintln!(
-                "CLIProxy: no current weekly reset in Pace or response headers; checking Claude usage"
-            );
-            limits = gateway.claude_usage(file)?;
-        }
-        limits.merge_session(file, now);
-        Ok(limits)
-    };
-    let mut permit = None;
-    let priority = match mode {
-        Routing::SoonestReset => 0,
-        _ => {
-            let row = cached_row(&snapshot, other, now);
-            let pattern = row
-                .filter(|row| row["hourly"].is_array())
-                .map(|row| serde_json::from_value::<Pattern>(row.clone()))
-                .transpose()?;
-            let personal = limits(max)?;
-            let shared = limits(other)?;
-            let priority = max_priority(mode, &personal, &shared, now, pattern.as_ref())?;
-            if mode == Routing::Auto
-                && priority == -1
-                && max["unavailable"] != true
-                && other["unavailable"] != true
-                && cached_row(&snapshot, max, now).is_some_and(|r| r["plan"] == "Max")
-                && row.is_some_and(|r| r["plan"] == "Ultra")
-                && let Some(pattern) = &pattern
-            {
-                permit = transfer_permit(
-                    now,
-                    snapshot["report"]["checked"]
-                        .as_i64()
-                        .context("missing meter timestamp")?,
-                    &personal,
-                    &shared,
-                    other["id"]
-                        .as_str()
-                        .context("missing Ultra credential ID")?,
-                    pattern,
+            self.agent
+                .patch(format!("{URL}/v8/management/credentials/fields"))
+                .header("Authorization", &self.bearer)
+                .send_json(
+                    json!({"name":max["name"], "priority":priority, "pace_transfer":permit,
+                "pace_until":expiry}),
                 )?;
-            }
-            priority
+            eprintln!(
+                "CLIProxy: Max priority {priority}, transfer permitted: {}",
+                !permit.is_null()
+            );
         }
-    };
-    // The management listing omits custom metadata. Explicitly revoke a
-    // previous permit even if a manual mode keeps the same priority.
-    let mirror: Value = util::load_json(&dir.join("auth/claude-native.json"))?;
-    let permit = permit.unwrap_or(Value::Null);
-    if max["priority"].as_i64().unwrap_or(0) != priority || mirror["pace_transfer"] != permit {
-        gateway
-            .agent
-            .patch(format!("{URL}/v8/management/credentials/fields"))
-            .header("Authorization", &gateway.bearer)
-            .send_json(json!({"name":max["name"], "priority":priority, "pace_transfer":permit}))?;
-        eprintln!(
-            "CLIProxy: Max priority {priority}, final-hour transfer permitted: {}",
-            !permit.is_null()
-        );
+        if let Err(e) = insights::decision(dir, now, mode, priority, reason, !permit.is_null()) {
+            eprintln!("Pace: decision history unavailable: {e:#}");
+        }
+        Ok(priority)
     }
-    Ok(priority)
 }
 
 fn cached_row<'a>(snapshot: &'a Value, file: &Value, now: i64) -> Option<&'a Value> {
@@ -947,9 +976,8 @@ fn live_report(
     now: i64,
 ) -> Result<Value> {
     // A routing change must be visible even when the quota snapshot is cached.
-    let pref = Preference::read(dir)?;
-    report["routing"] = json!(pref.choice.mode);
-    report["sync"] = json!(pref.sync);
+    let mode: Routing = util::load_json(&dir.join("claude-routing.json"))?;
+    report["routing"] = json!(mode);
     for (row, file) in report["accounts"]
         .as_array_mut()
         .context("missing accounts")?
@@ -964,22 +992,30 @@ fn live_report(
         row["native"] = json!(file["name"] == "claude-native.json");
         if row["unavailable"] != true {
             let mut limits = Limits::deserialize(&row["limits"])?;
-            limits.merge_session(file, now);
-            row["limits"]["session"] = json!(limits.session);
-            if let Some(w) = quota_signal(file, "7d", now).filter(|w| w.used >= 100.) {
-                row["limits"]["weekly"] = json!(w);
+            limits.merge_signals(file, now);
+            if row["native"] == true {
+                let mirror: Value = util::load_json(&dir.join("auth/claude-native.json"))?;
+                if mirror["pace_until"].as_i64().is_some_and(|end| end <= now) {
+                    row["priority"] = json!(1);
+                }
             }
+            row["limits"]["session"] = json!(limits.session);
+            row["limits"]["weekly"] = json!(limits.weekly);
         }
     }
     Ok(report)
 }
 
-pub fn report(cached: bool) -> Result<()> {
+pub fn report() -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
-    let report = match api::Client::configured(&dir)? {
+    let mut report = match api::Client::configured(&dir)? {
         Some(client) => client.report()?,
-        None => local_report(&dir, cached)?,
+        None => {
+            println!("{}", json!({"gateway":"Local","accounts":[]}));
+            return Ok(());
+        }
     };
+    report["gateway"] = json!("Predator");
     println!("{report}");
     Ok(())
 }
@@ -994,33 +1030,50 @@ fn subscriptions(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>)> {
 
 // Never reuse readings from before a credential was relinked. The collector
 // refreshes sooner than the API's deadline so clients can read during a poll.
-fn cached_report(
-    mut snapshot: Value,
-    keys: &[Option<String>],
-    now: i64,
-    ttl: i64,
-) -> Option<Value> {
-    let report = snapshot["report"].take();
-    let age = now - report["checked"].as_i64()?;
-    (keys.iter().all(Option::is_some)
-        && snapshot["keys"] == json!(keys)
-        && report["accounts"].as_array()?.len() == keys.len()
-        && (0..ttl).contains(&age))
-    .then_some(report)
+fn matches_report(snapshot: &Value, keys: &[Option<String>], now: i64, ttl: i64) -> bool {
+    let report = &snapshot["report"];
+    report["checked"]
+        .as_i64()
+        .is_some_and(|at| (0..ttl).contains(&(now - at)))
+        && report["accounts"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == keys.len())
+        && snapshot["keys"].as_array().is_some_and(|saved| {
+            saved.len() == keys.len()
+                && saved
+                    .iter()
+                    .zip(keys)
+                    .all(|(a, b)| b.as_ref().is_some_and(|key| a == key))
+        })
 }
 
-fn local_report(dir: &std::path::Path, cached: bool) -> Result<Value> {
-    // Both applets start together. Serialize the history update and reuse
-    // the first reading, except on an explicit refresh or a window reset.
+// Predator has one writer. Share a credential listing, HTTP connection pool
+// and snapshot between collection and routing. A manual edit during a slow
+// provider request wins and already applied its own priority.
+pub fn collect() -> Result<()> {
+    let dir = home()?.join(".cliproxy-rs");
+    let path = dir.join("claude-routing.json");
+    let before: Routing = util::load_json(&path)?;
+    let (gateway, files, snapshot) = read_meters(&dir)?;
+    let _lock = super::lock_claude(&dir)?;
+    let mode: Routing = util::load_json(&path)?;
+    if mode == before {
+        gateway.reconcile(&dir, &files, &snapshot, mode)?;
+    }
+    Ok(())
+}
+
+fn read_meters(dir: &std::path::Path) -> Result<(Gateway, Vec<Value>, Value)> {
+    // Reuse recent readings across controller ticks until a window resets.
     let lock = std::fs::File::create(dir.join("pace.lock"))?;
     lock.lock()?;
     let now = Utc::now().timestamp();
     let cache = dir.join("pace-report.json");
     let (gateway, files) = subscriptions(dir)?;
     let keys: Vec<_> = files.iter().map(history_key).collect();
-    if cached
-        && let Some(report) = cached_report(util::load_json(&cache)?, &keys, now, 240)
-        && report["accounts"].as_array().is_some_and(|rows| {
+    let saved: Value = util::load_json(&cache)?;
+    if matches_report(&saved, &keys, now, 240)
+        && saved["report"]["accounts"].as_array().is_some_and(|rows| {
             rows.iter().all(|row| {
                 row["limits"]["weekly"]["reset"]
                     .as_i64()
@@ -1028,7 +1081,7 @@ fn local_report(dir: &std::path::Path, cached: bool) -> Result<Value> {
             })
         })
     {
-        return live_report(dir, report, &files, now);
+        return Ok((gateway, files, saved));
     }
     let path = dir.join("pace-history.json");
     let mut history: BTreeMap<String, History> = util::load_json(&path)?;
@@ -1047,7 +1100,11 @@ fn local_report(dir: &std::path::Path, cached: bool) -> Result<Value> {
         let mut row = key
             .as_ref()
             .context("missing subscription identity")
-            .and_then(|key| gateway.account(file, history.entry(key.clone()).or_default(), now))
+            .and_then(|key| {
+                let previous =
+                    cached_row(&saved, file, now).zip(saved["report"]["checked"].as_i64());
+                gateway.account(file, history.entry(key.clone()).or_default(), now, previous)
+            })
             .unwrap_or_else(|e| {
                 eprintln!("Pace: {provider} quota unavailable: {e:#}");
                 json!({"unavailable":true})
@@ -1056,10 +1113,15 @@ fn local_report(dir: &std::path::Path, cached: bool) -> Result<Value> {
         row["name"] = json!(name);
         rows.push(row);
     }
-    util::store_json(&path, &history)?;
-    let report = json!({"checked":now,"accounts":rows});
-    util::store_json(&cache, &json!({"keys":keys,"report":report}))?;
-    live_report(dir, report, &files, now)
+    if let Err(e) = insights::enrich(dir, &mut rows, &keys, &history, now) {
+        eprintln!("Pace: optional usage diagnostics unavailable: {e:#}");
+    }
+    workload::attach(&mut rows, &history, now);
+    util::atomic_write(&path, &serde_json::to_vec(&history)?)?;
+    let mut snapshot = json!({"keys":keys,"report":{"checked":now}});
+    snapshot["report"]["accounts"] = Value::Array(rows);
+    util::atomic_write(&cache, &serde_json::to_vec(&snapshot)?)?;
+    Ok((gateway, files, snapshot))
 }
 
 #[cfg(test)]
@@ -1093,142 +1155,108 @@ mod tests {
     }
 
     #[test]
-    fn peer_packet_round_trips_activity_and_accepts_older_meters() -> Result<()> {
-        let mut packet =
-            Packet::read(br#"{"choice":null,"samples":{"user:Ultra":[]}}"#.as_slice())?;
-        packet
-            .samples
-            .requests
-            .insert("user:Ultra".into(), vec![(600, 12)]);
-        let data = serde_json::to_vec(&packet)?;
-        assert_eq!(
-            Packet::read(data.as_slice())?.samples.requests["user:Ultra"],
-            vec![(600, 12)]
-        );
-        Ok(())
+    fn capped_reuse_expires_from_measurement_and_never_crosses_resets() {
+        let mut row = json!({"plan":"Max", "measured":100, "limits":{
+            "weekly":{"used":100., "reset":3000}, "session":{"used":100., "reset":500},
+            "scoped":{"Opus":{"used":80., "reset":500}}
+        }});
+        let (limits, at) = capped_limits(&row, "Max", 1700, 1899).unwrap();
+        assert_eq!(at, 100);
+        assert!(limits.scoped.is_empty() && limits.session.is_none());
+        assert!(capped_limits(&row, "Ultra", 1700, 1899).is_none());
+        assert!(capped_limits(&row, "Max", 1700, 1900).is_none());
+        row["limits"]["weekly"]["reset"] = json!(600);
+        assert!(capped_limits(&row, "Max", 500, 600).is_none());
+        row["limits"]["weekly"]["used"] = json!(99.9);
+        assert!(capped_limits(&row, "Max", 500, 501).is_none());
     }
 
     #[test]
-    fn auto_protects_shared_usage_until_the_final_hour() -> Result<()> {
+    fn fresh_quota_headers_only_advance_matching_windows() {
+        let mut limits = Limits {
+            weekly: Some(Window {
+                used: 35.,
+                reset: 50000,
+            }),
+            session: Some(Window {
+                used: 40.,
+                reset: 1200,
+            }),
+            ..Default::default()
+        };
+        let mut file = json!({"quota":{"signals":{
+            "Anthropic-Ratelimit-Unified-7d-Reset":"50003",
+            "Anthropic-Ratelimit-Unified-7d-Utilization":"0.5",
+            "Anthropic-Ratelimit-Unified-5h-Reset":"1200",
+            "Anthropic-Ratelimit-Unified-5h-Utilization":"0.25"
+        }}});
+        limits.merge_signals(&file, 200);
+        assert_eq!(limits.weekly.unwrap().used, 50.);
+        assert_eq!(limits.session.unwrap().used, 40.);
+        file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Reset"] = json!("9000");
+        file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Status"] = json!("rejected");
+        file["quota"]["signals"]["Anthropic-Ratelimit-Unified-5h-Status"] = json!("rejected");
+        limits.merge_signals(&file, 200);
+        assert_eq!(limits.weekly.unwrap().used, 50.);
+        assert_eq!(limits.session.unwrap().used, 100.);
+    }
+
+    #[test]
+    fn default_pacing_respects_demand_caps_and_the_final_hour() -> Result<()> {
         let week = |reset| Limits {
             weekly: Some(Window { used: 50.0, reset }),
             ..Limits::default()
         };
-        let auto = |a: &Limits, b: &Limits, now| max_priority(Routing::Auto, a, b, now, None);
+        let paced = |a: &Limits, b: &Limits, now| {
+            decide(Routing::default(), a, b, now, None).map(|d| d.choice)
+        };
         let mut max = week(3 * DAY);
-        assert_eq!(auto(&max, &week(4 * DAY), 0)?, 1);
-        assert_eq!(auto(&max, &week(DAY), 0)?, -1);
+        assert_eq!(paced(&max, &week(4 * DAY), 0)?, 1);
+        assert_eq!(paced(&max, &week(DAY), 0)?, -1);
         let busy = Pattern {
+            workload: None,
+            margin: initial_margin(),
+            day_margin: None,
             daily: 60.,
             seconds: DAY,
             hourly: [2.5; 24],
             weekend: None,
         };
         assert_eq!(
-            max_priority(Routing::Auto, &max, &week(DAY), 0, Some(&busy))?,
+            decide(Routing::default(), &max, &week(DAY), 0, Some(&busy))?.choice,
             1
         );
         let low = Limits {
             weekly: Some(Window {
                 used: 99.9,
-                reset: HOUR + 1,
+                reset: 2 * HOUR,
             }),
             ..Default::default()
         };
-        assert_eq!(auto(&max, &low, 0)?, 1);
-        assert_eq!(auto(&max, &low, 1)?, -1);
-        assert!(auto(&max, &week(0), 0).is_err());
+        assert_eq!(paced(&max, &low, 0)?, 1);
+        assert_eq!(paced(&max, &low, HOUR)?, -1);
+        assert!(paced(&max, &week(0), 0).is_err());
         assert_eq!(
-            max_priority(Routing::MaxFirst, &max, &week(DAY), 0, None)?,
+            decide(Routing::MaxFirst, &max, &week(DAY), 0, None)?.choice,
             1
         );
         assert_eq!(
-            max_priority(Routing::UltraFirst, &max, &week(4 * DAY), 0, None)?,
+            decide(Routing::UltraFirst, &max, &week(4 * DAY), 0, None)?.choice,
             -1
         );
         max.session = Some(Window {
             used: 100.0,
             reset: 1000,
         });
-        assert_eq!(auto(&max, &week(4 * DAY), 999)?, -1);
-        assert_eq!(auto(&max, &week(4 * DAY), 1000)?, 1);
+        assert_eq!(paced(&max, &week(4 * DAY), 999)?, -1);
+        assert_eq!(paced(&max, &week(4 * DAY), 1000)?, 1);
         max.weekly.as_mut().unwrap().used = 100.0;
-        assert_eq!(auto(&max, &week(4 * DAY), 1000)?, -1);
-        assert_eq!(auto(&week(4 * DAY), &max, 2 * DAY)?, 1);
+        assert_eq!(paced(&max, &week(4 * DAY), 1000)?, -1);
+        assert_eq!(paced(&week(4 * DAY), &max, 2 * DAY)?, 1);
         assert_eq!(
-            max_priority(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?,
+            decide(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?.choice,
             -1
         );
-        Ok(())
-    }
-
-    #[test]
-    fn max_five_hour_pace_only_borrows_ultra_surplus() -> Result<()> {
-        let week = |used| Limits {
-            weekly: Some(Window {
-                used,
-                reset: 3 * DAY,
-            }),
-            ..Default::default()
-        };
-        let mut max = week(40.);
-        let auto = |m: &Limits, u: &Limits, t| max_priority(Routing::Auto, m, u, t, None);
-        let ultra = week(10.);
-        assert_eq!(auto(&max, &ultra, 0)?, 1);
-        max.session = Some(Window {
-            used: 40.,
-            reset: 3 * HOUR,
-        });
-        assert_eq!(auto(&max, &ultra, 0)?, 1);
-        let file = json!({"quota":{"signals":{
-            "Anthropic-Ratelimit-Unified-5h-Reset":(3 * HOUR).to_string(),
-            "Anthropic-Ratelimit-Unified-5h-Utilization":"0.60"
-        }}});
-        max.merge_session(&file, 0);
-        assert_eq!(auto(&max, &ultra, 0)?, -1);
-        assert_eq!(auto(&max, &week(80.), 0)?, 1);
-        assert_eq!(auto(&max, &ultra, HOUR)?, 1);
-        assert_eq!(auto(&max, &ultra, 3 * HOUR)?, 1);
-        assert_eq!(max_priority(Routing::MaxFirst, &max, &ultra, 0, None)?, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn final_hour_transfer_needs_fresh_unused_capacity() -> Result<()> {
-        let rate = Pattern {
-            daily: 48.,
-            seconds: DAY,
-            hourly: [2.; 24],
-            weekend: None,
-        };
-        let mut max = Limits {
-            weekly: Some(Window {
-                used: 20.,
-                reset: DAY,
-            }),
-            ..Default::default()
-        };
-        let permit = |max: &Limits, checked, used, reset| {
-            let ultra = Limits {
-                weekly: Some(Window { used, reset }),
-                ..Default::default()
-            };
-            transfer_permit(0, checked, max, &ultra, "shared", &rate)
-        };
-        assert!(permit(&max, 0, 0., HOUR + 1)?.is_none());
-        assert!(permit(&max, -360, 0., HOUR)?.is_none());
-        assert!(permit(&max, 0, 97.1, HOUR)?.is_none());
-        let small = permit(&max, 0, 97., HOUR)?.unwrap();
-        assert_eq!(small["max_bytes"], 256 * 1024);
-        assert_eq!(small["expires"], 90);
-        let big = permit(&max, 0, 90., 30)?.unwrap();
-        assert_eq!(big["max_bytes"], 1024 * 1024);
-        assert_eq!(big["expires"], 30);
-        max.session = Some(Window {
-            used: 100.,
-            reset: HOUR,
-        });
-        assert!(permit(&max, 0, 0., HOUR)?.is_none());
         Ok(())
     }
 

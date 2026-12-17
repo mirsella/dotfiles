@@ -8,13 +8,14 @@ Item {
     required property PaceColors colors
     property bool compact: false
     readonly property var rows: (summary.rows || []).filter(r => !r.missing)
+    readonly property var claude: rows.find(r => r.routes)
     readonly property bool tiny: height <= 40
     readonly property real start: summary.start || 0
     readonly property real end: summary.end || 0
     readonly property real inset: compact ? 4 : 36
     readonly property real span: width - inset - (compact ? 4 : 16)
     readonly property real depth: height - (compact ? 9 : 34)
-    readonly property int ceiling: 150
+    readonly property int ceiling: summary.ceiling || 150
     readonly property var levels: [0, 50, 100, ceiling]
     function px(t) { return inset + span * (t - start) / (end - start) }
     function py(left) { return (compact ? 5 : 10) + depth * (1 - left / ceiling) }
@@ -39,6 +40,27 @@ Item {
         id: chart
         anchors.fill: parent
         visible: graph.rows.length > 0
+        // The same work costs the same combined capacity in either plan.
+        // Draw Ultra below the split and Max between Ultra and the total.
+        function allocation(c, row) {
+            const ultra = row.plans[0].points
+            const checked = graph.summary.checked
+            const baseline = graph.py(0)
+            c.beginPath()
+            c.moveTo(graph.px(checked), baseline)
+            for (const [t,v] of ultra)
+                if (t >= checked) c.lineTo(graph.px(t), graph.py(v))
+            c.lineTo(graph.px(graph.end), baseline)
+            c.fillStyle = Qt.alpha(graph.colors.peach, 0.14)
+            c.fill()
+            c.beginPath()
+            for (const [t,v] of row.points)
+                if (t >= checked) c.lineTo(graph.px(t), graph.py(v))
+            for (let i = ultra.length - 1; i >= 0 && ultra[i][0] >= checked; --i)
+                c.lineTo(graph.px(ultra[i][0]), graph.py(ultra[i][1]))
+            c.fillStyle = Qt.alpha(graph.colors.mint, 0.20)
+            c.fill()
+        }
         onPaint: {
             const c = getContext("2d")
             c.clearRect(0, 0, width, height)
@@ -58,6 +80,7 @@ Item {
                 c.stroke()
             }
             const nowX = graph.px(graph.summary.checked)
+            if (graph.claude && !graph.tiny) allocation(c, graph.claude)
             c.strokeStyle = graph.colors.soft
             c.beginPath()
             c.moveTo(nowX, graph.py(graph.ceiling))

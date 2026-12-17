@@ -1,7 +1,8 @@
-//! A stable loopback destination for Sleev. Each request chooses one upstream
-//! once, so changing the route never aborts a stream or replays a generation.
-use super::{URL, home, local_agent, pace, private_key, util};
-use anyhow::{Context, Result, ensure};
+//! Only Predator traffic uses the relay. Native clients authenticate directly
+//! with their providers, so switching also changes the clients' settings.
+use super::{home, local_agent, pace, private_key, util};
+use anyhow::{Context, Result, bail, ensure};
+use async_compression::{Level, tokio::bufread::ZstdEncoder};
 use axum::{
     Router,
     body::Body,
@@ -10,91 +11,488 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use futures_util::TryStreamExt;
+use serde_json::{Value, json};
 use std::{
+    fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
+use tokio_util::io::{ReaderStream, StreamReader};
 
 const REMOTE: &str = "https://mirsella.mooo.com/inference";
 const LISTEN: &str = "127.0.0.1:18317";
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Default, clap::Subcommand)]
 pub enum Action {
+    /// Show the active route, Predator limits and native login status.
+    ///
+    /// Tests the relay, authenticated model catalog and Pace meters.
+    /// If Predator's catalog cannot be verified over HTTPS, also check its
+    /// listener over SSH. Local mode doesn't require Predator or the relay.
+    #[default]
     Status,
+    /// Sign in with the official client without changing the route.
+    #[command(subcommand)]
+    Login(Login),
+    /// Connect T3's usage display to Predator's read-only quota feed.
+    T3,
+    /// Use each client's own provider login through Sleev, without CLIProxy.
+    ///
+    /// Reopen Claude Code, Codex and OpenCode. Sign in if needed using
+    /// claude auth login --claudeai, codex login or opencode auth login.
     Local,
+    /// Switch to Predator after checking its models and Pace meters.
+    ///
+    /// Requires predator-key and pace-api-key in ~/.cliproxy-rs.
+    /// A failed check leaves the current selection in place.
     Predator,
-    #[value(hide = true)]
+    /// Print the current Pace report as JSON.
+    Pace,
+    /// Set how Predator assigns new Claude chats.
+    Route {
+        #[arg(value_enum)]
+        mode: pace::Routing,
+    },
+    /// Print Claude's linked five-hour reset as Unix seconds.
+    ClaudeReset,
+    /// Synchronize promotional credit and turn costs with Predator.
+    Grant {
+        #[command(subcommand)]
+        action: Option<pace::grant::Claim>,
+    },
+    /// Replay routing and inspect forecast accuracy on Predator.
+    Insights {
+        /// Anonymized [unix time, session number, body bytes, cache reads] rows.
+        #[arg(long)]
+        calls: Option<PathBuf>,
+    },
+    /// Run Predator's system services.
+    #[command(subcommand, hide = true)]
+    Server(Server),
+    #[command(hide = true)]
     Serve,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    predator: bool,
+#[derive(clap::Subcommand)]
+pub enum Server {
+    Init,
+    CheckLogins,
+    Api,
+    Collect,
+    Hermes,
+}
+
+#[derive(Clone, Copy, clap::Subcommand)]
+pub enum Login {
+    /// Choose a Claude subscription in the browser.
+    Claude,
+    /// Sign in to Codex with ChatGPT.
+    Codex,
+}
+
+impl Login {
+    fn wrapper(self) -> Result<PathBuf> {
+        Ok(home()?.join(".nix-profile/bin").join(match self {
+            Self::Claude => "claude-direct",
+            Self::Codex => "codex-direct",
+        }))
+    }
+
+    fn login(self) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let args: &[&str] = match self {
+            Self::Claude => &["auth", "login", "--claudeai"],
+            Self::Codex => &["login"],
+        };
+        Err(Command::new(self.wrapper()?).args(args).exec()).context("launch native login")
+    }
+
+    fn status(self) -> Result<&'static str> {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.arg("8s").arg(self.wrapper()?);
+        match self {
+            Self::Claude => {
+                let out = cmd.args(["auth", "status"]).output()?;
+                let auth: Value =
+                    serde_json::from_slice(&out.stdout).context("Claude auth status")?;
+                if auth["loggedIn"] == false {
+                    return Ok("signed out");
+                }
+                ensure!(
+                    out.status.success() && auth["loggedIn"] == true,
+                    "Claude auth status failed"
+                );
+                Ok(match auth["planTier"].as_str() {
+                    Some("max_20x") => "Ultra (20×)",
+                    Some("max_5x") => "Max (5×)",
+                    _ => "signed in",
+                })
+            }
+            Self::Codex => {
+                let out = cmd.args(["login", "status"]).output()?;
+                if out.status.success() {
+                    return Ok("signed in");
+                }
+                ensure!(
+                    [out.stderr, out.stdout]
+                        .iter()
+                        .any(|b| String::from_utf8_lossy(b).trim() == "Not logged in"),
+                    "Codex login status failed: {}",
+                    out.status
+                );
+                Ok("signed out")
+            }
+        }
+    }
 }
 
 pub(super) fn central(dir: &Path) -> Result<bool> {
-    Ok(util::load_json::<Selection>(&dir.join("gateway.json"))?.predator)
+    let path = dir.join("gateway.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    ensure!(
+        util::load_json::<Value>(&path)? == json!({"predator":true}),
+        "invalid gateway.json: local mode requires no selection file"
+    );
+    Ok(true)
 }
 
-fn backend(dir: &Path, local: String, remote: bool) -> Result<(&'static str, String)> {
-    if remote {
-        Ok((REMOTE, private_key(&dir.join("predator-key"))?))
-    } else {
-        Ok((URL, local))
+fn selector(agent: &ureq::Agent) -> Result<()> {
+    let response = agent
+        .get(format!("http://{LISTEN}/healthz"))
+        .call()
+        .context("selector unavailable")?;
+    ensure!(
+        response.status() == StatusCode::NO_CONTENT,
+        "unexpected selector response: {}",
+        response.status()
+    );
+    Ok(())
+}
+
+fn catalog(agent: &ureq::Agent, endpoint: &str, key: &str) -> Result<usize> {
+    let mut response = agent
+        .get(format!("{endpoint}/v1/models"))
+        .header("Authorization", format!("Bearer {key}"))
+        .call()
+        .context("model request failed")?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "unexpected catalog response: {}",
+        response.status()
+    );
+    let models: Value = response.body_mut().read_json()?;
+    let models = models["data"]
+        .as_array()
+        .filter(|m| !m.is_empty())
+        .context("empty model catalog")?;
+    for (provider, owner) in [("claude", "anthropic"), ("codex", "openai")] {
+        ensure!(
+            models.iter().any(|m| m["owned_by"] == owner),
+            "no {provider} models"
+        );
     }
+    Ok(models.len())
+}
+
+fn meters(dir: &Path, agent: &ureq::Agent) -> Result<(i64, Value)> {
+    ensure!(
+        dir.join("pace-api-key").try_exists()?,
+        "missing pace-api-key"
+    );
+    let report = pace::api::Client::predator(dir, agent.clone())?.report()?;
+    let now = chrono::Utc::now().timestamp();
+    pace::check_remote_accounts(&report, now)?;
+    let checked = report["checked"]
+        .as_i64()
+        .context("missing report timestamp")?;
+    let age = now.saturating_sub(checked);
+    ensure!((0..360).contains(&age), "invalid report age ({age}s)");
+    Ok((age, report))
+}
+
+// Caddy can answer even when CLIProxy is down. Without a key the HTTPS
+// response only proves reachability, never that this route is usable.
+fn predator_catalog(dir: &Path, agent: &ureq::Agent, endpoint: &str) -> Result<usize> {
+    let path = dir.join("predator-key");
+    if path.try_exists()? {
+        return catalog(agent, endpoint, &private_key(&path)?);
+    }
+    let response = agent
+        .get(format!("{endpoint}/v1/models"))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .context("HTTPS unreachable; missing predator-key")?;
+    bail!(
+        "HTTPS reachable (HTTP {}); missing predator-key",
+        response.status().as_u16()
+    )
+}
+
+fn predator_listener() -> Result<()> {
+    let code = util::output(
+        "/usr/bin/timeout",
+        &[
+            "6s",
+            "/usr/bin/ssh",
+            "-nT",
+            "-oBatchMode=yes",
+            "-oConnectTimeout=3",
+            "-oStrictHostKeyChecking=yes",
+            "predator",
+            "curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8317/healthz",
+        ],
+    )?;
+    ensure!(code == "200", "health check returned HTTP {code}");
+    Ok(())
+}
+
+fn show_predator(models: Result<usize>, pace: Result<(i64, Value)>) -> bool {
+    let ready = models.is_ok() && pace.is_ok();
+    println!("\nPredator: {}", if ready { "ready" } else { "not ready" });
+    match models {
+        Ok(n) => println!("  Catalog: healthy ({n} models, authenticated)"),
+        Err(e) => println!("  Catalog: {e:#}"),
+    }
+    match pace {
+        Ok((age, report)) => {
+            println!(
+                "  Pace:    {} ({age}s old)",
+                report["routing"].as_str().unwrap_or("unknown mode")
+            );
+            for row in report["accounts"].as_array().unwrap() {
+                let name = row["plan"].as_str().unwrap_or("Unknown");
+                let Some(used) = row["limits"]["weekly"]["used"].as_f64() else {
+                    continue;
+                };
+                let limit = if used >= 100. {
+                    "weekly limit".to_owned()
+                } else if row["limits"]["session"]["used"]
+                    .as_f64()
+                    .is_some_and(|v| v >= 100.)
+                    && row["limits"]["session"]["reset"]
+                        .as_i64()
+                        .is_some_and(|r| r > chrono::Utc::now().timestamp())
+                {
+                    "5h limit".to_owned()
+                } else {
+                    format!("{:.1}% left this week", 100. - used)
+                };
+                println!("  {name:9} {limit}");
+                let active = &row["activeSessions"];
+                if let Some(n) = active["count"].as_u64() {
+                    let rate = active["hourly"]
+                        .as_f64()
+                        .map(|r| format!("{r:.2} weekly points/h"))
+                        .unwrap_or_else(|| "learning rate".into());
+                    println!("    Active sessions: {n} · {rate}");
+                }
+                if name == "Max" {
+                    let capacity = row["capacity"]
+                        .as_f64()
+                        .map(|v| format!("{:.1}% measured", v * 100.))
+                        .unwrap_or_else(|| match row["calibrationHours"].as_u64() {
+                            Some(n) if n < 8 => format!("50% estimated ({n}/8 matched hours)"),
+                            _ => "50% estimated".into(),
+                        });
+                    let cost = row["sessionCost"]
+                        .as_f64()
+                        .map(|v| format!("{v:.1}× measured"))
+                        .unwrap_or_else(|| "learning".into());
+                    println!("    Capacity vs Ultra: {capacity} · 5h cost: {cost}");
+                }
+            }
+            if let Some(balance) = report["grant"]["description"].as_str() {
+                println!("  API grant {balance}");
+                let grant = &report["grant"];
+                if let Some(target) = grant["dailyTarget"].as_f64() {
+                    let risk = grant["unused"]
+                        .as_f64()
+                        .map(|v| format!("${v:.2} projected unused"))
+                        .unwrap_or_else(|| "learning spend rate".into());
+                    println!(
+                        "    ${:.2} reserved · ${target:.2}/day to use it · {risk}",
+                        grant["reserved"].as_f64().unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Err(e) => println!("  Pace:    {e:#}"),
+    }
+    ready
+}
+
+fn status(dir: &Path, agent: &ureq::Agent) -> Result<()> {
+    let selected = central(dir);
+    match &selected {
+        Ok(true) => println!("Selected: Predator"),
+        Ok(false) => println!("Selected: local (native provider logins, no CLIProxy)"),
+        Err(e) => println!("Selected: unknown ({e:#})"),
+    }
+    let key = private_key(&dir.join("client-key"));
+    let selector = selector(agent);
+    match (&selector, &key) {
+        (Ok(()), Ok(_)) => println!("Selector: healthy ({LISTEN})"),
+        (Err(e), _) | (_, Err(e)) => println!("Selector: {e:#}"),
+    }
+    let usable = selector.is_ok() && key.is_ok();
+
+    // Probe independently so an outage on one path doesn't hide the other.
+    let remote = std::thread::scope(|s| {
+        let claude = s.spawn(|| Login::Claude.status());
+        let codex = s.spawn(|| Login::Codex.status());
+        let models = s.spawn(|| {
+            let models = predator_catalog(dir, agent, REMOTE);
+            let listener = models.is_err().then(predator_listener);
+            (models, listener)
+        });
+        let pace = meters(dir, agent);
+        let (models, listener) = models.join().unwrap();
+        let remote = show_predator(models, pace);
+        if let Some(result) = listener {
+            match result {
+                Ok(()) => println!("  CLIProxy: healthy (/healthz via SSH)"),
+                Err(e) => println!("  CLIProxy: SSH health check failed: {e:#}"),
+            }
+        }
+        println!("\nLocal logins:");
+        for (name, check) in [("Claude", claude), ("Codex", codex)] {
+            match check.join().unwrap() {
+                Ok(state) => println!("  {name:9} {state}"),
+                Err(e) => println!("  {name:9} unknown ({e:#})"),
+            }
+        }
+        remote
+    });
+    ensure!(
+        !selected? || (usable && remote),
+        "selected CLIProxy path is not ready"
+    );
+    Ok(())
+}
+
+// Render only the three managed clients. A full `chezmoi apply` also runs
+// unrelated hooks. Never overwrite local edits or leave half a switch behind.
+fn switch(dir: &Path, remote: bool) -> Result<()> {
+    let lock = fs::File::create(dir.join("gateway.lock"))?;
+    lock.lock()?;
+    let previous = central(dir)?;
+    if previous == remote {
+        return Ok(());
+    }
+    let home = dir.parent().context("missing home")?;
+    let render =
+        |path: &Path| util::command_output(Command::new("/usr/bin/chezmoi").arg("cat").arg(path));
+    let mut clients = Vec::new();
+    for name in [
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".config/opencode/opencode.jsonc",
+    ] {
+        let path = home.join(name);
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "expected a regular file: {name}"
+        );
+        let old = fs::read(&path)?;
+        ensure!(
+            old == render(&path)?,
+            "{name} has unapplied changes; reconcile with chezmoi first"
+        );
+        clients.push((path, old));
+    }
+    let marker = dir.join("gateway.json");
+    let select = |predator| -> Result<()> {
+        if predator {
+            util::store_json(&marker, &json!({"predator":true}))
+        } else {
+            Ok(fs::remove_file(&marker)?)
+        }
+    };
+    select(remote)?;
+    let mut written = 0;
+    let mut apply = || -> Result<()> {
+        for (path, old) in &clients {
+            let new = render(path)?;
+            let settings = std::str::from_utf8(&new)?;
+            ensure!(
+                settings.contains(LISTEN) == remote && new != *old,
+                "unexpected client route in {}",
+                path.display()
+            );
+            ensure!(
+                fs::read(path)? == *old,
+                "{} changed during switch",
+                path.display()
+            );
+            util::atomic_write(path, &new)?;
+            written += 1;
+        }
+        Ok(())
+    };
+    if let Err(error) = apply() {
+        let restore = select(previous);
+        for (path, old) in &clients[..written] {
+            if let Err(e) = util::atomic_write(path, old) {
+                eprintln!("Failed to restore {}: {e:#}", path.display());
+            }
+        }
+        restore.context("failed to restore gateway selection")?;
+        return Err(error.context("client configuration failed; selection restored"));
+    }
+    Ok(())
 }
 
 pub fn run(action: Action) -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
-    if matches!(action, Action::Serve) {
-        return serve(dir);
-    }
-    let name = |remote| if remote { "predator" } else { "local" };
     let agent = local_agent();
-    if matches!(action, Action::Status) {
-        println!("Selected gateway: {}", name(central(&dir)?));
-    }
-    agent
-        .get(format!("http://{LISTEN}/healthz"))
-        .call()
-        .context("local gateway selector unavailable")?;
-    if matches!(action, Action::Status) {
-        println!("Selector: listening");
-        return Ok(());
-    }
-    let remote = matches!(action, Action::Predator);
-    // Both paths need the local selector key, even when using Predator.
-    let (endpoint, key) = backend(&dir, private_key(&dir.join("client-key"))?, remote)?;
-    let models: Value = agent
-        .get(format!("{endpoint}/v1/models"))
-        .header("Authorization", format!("Bearer {key}"))
-        .call()
-        .context("gateway check failed; selection unchanged")?
-        .body_mut()
-        .read_json()?;
-    let models = models["data"]
-        .as_array()
-        .filter(|m| !m.is_empty())
-        .context("gateway has no models; selection unchanged")?;
-    for (provider, owner) in [("claude", "anthropic"), ("codex", "openai")] {
-        if dir.join(format!("{provider}-enabled")).try_exists()? {
-            ensure!(
-                models.iter().any(|m| m["owned_by"] == owner),
-                "gateway has no {provider} models; selection unchanged"
-            );
+    let remote = match action {
+        Action::Serve => return serve(dir),
+        Action::Server(task) => {
+            return match task {
+                Server::Init => super::init(),
+                Server::CheckLogins => super::check_logins(),
+                Server::Api => pace::api::serve(),
+                Server::Collect => pace::collect(),
+                Server::Hermes => pace::insights::hermes(),
+            };
         }
-    }
+        Action::Pace => return pace::report(),
+        Action::Route { mode } => return pace::route_claude(mode),
+        Action::ClaudeReset => return pace::claude_reset(),
+        Action::Grant { action } => {
+            return match action {
+                Some(action) => pace::grant::send(action),
+                None => pace::grant::sync(),
+            };
+        }
+        Action::Insights { calls } => return pace::insights::report(calls.as_deref()),
+        Action::Login(login) => return login.login(),
+        Action::T3 => return pace::api::configure_t3(&dir),
+        Action::Status => return status(&dir, &agent),
+        Action::Local => false,
+        Action::Predator => true,
+    };
     if remote {
-        let report = pace::api::Client::predator(&dir)?.report()?;
-        pace::check_remote_accounts(&report, chrono::Utc::now().timestamp())?;
+        selector(&agent)?;
+        private_key(&dir.join("client-key"))?;
+        predator_catalog(&dir, &agent, REMOTE)
+            .context("catalog check failed; selection unchanged")?;
+        meters(&dir, &agent).context("Pace check failed; selection unchanged")?;
     }
-    util::store_json(&dir.join("gateway.json"), &Selection { predator: remote })?;
+    switch(&dir, remote)?;
     println!(
-        "Selected gateway: {}. Applies to subsequent requests.",
-        name(remote)
+        "Selected: {}. Reopen Claude Code, Codex and OpenCode to pick up the route.",
+        if remote {
+            "Predator"
+        } else {
+            "local (native logins)"
+        }
     );
     Ok(())
 }
@@ -114,14 +512,46 @@ fn authorized(headers: &HeaderMap, key: &str) -> bool {
             == Some(key)
 }
 
+fn upload(
+    request: reqwest::RequestBuilder,
+    body: Body,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    // Unknown lengths are common for chunked Sleev uploads. Both paths
+    // stream: no request buffer, retry copy, or JSON reserialization.
+    let stream = body.into_data_stream();
+    let small = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|len| len < 32 * 1024);
+    if small || headers.contains_key(header::CONTENT_ENCODING) {
+        return request.body(reqwest::Body::wrap_stream(stream));
+    }
+    let reader = StreamReader::new(stream.map_err(std::io::Error::other));
+    let encoded = ZstdEncoder::with_quality(reader, Level::Fastest);
+    request
+        .header(header::CONTENT_ENCODING, "zstd")
+        .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+            encoded,
+            32 * 1024,
+        )))
+}
+
 async fn forward(relay: Relay, request: Request) -> Result<Response> {
     let local = private_key(&relay.dir.join("client-key"))?;
     if !authorized(request.headers(), &local) {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     }
-    let (endpoint, key) = backend(&relay.dir, local, central(&relay.dir)?)?;
+    if !central(&relay.dir)? {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local mode: reopen the client to use its native login",
+        )
+            .into_response());
+    }
+    let key = private_key(&relay.dir.join("predator-key"))?;
     let (parts, body) = request.into_parts();
-    let mut url = url::Url::parse(&format!("{endpoint}{}", parts.uri.path()))?;
+    let mut url = url::Url::parse(&format!("{REMOTE}{}", parts.uri.path()))?;
     // Codex selects its catalog format by version. Never forward arbitrary
     // query fields: some clients also put credentials in the URL.
     for (name, value) in url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()) {
@@ -190,7 +620,7 @@ async fn forward(relay: Relay, request: Request) -> Result<Response> {
         }
     }
     if post {
-        upstream = upstream.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        upstream = upload(upstream, body, &parts.headers);
     }
     let response = upstream.send().await?;
     let mut result = Response::builder().status(response.status());
@@ -218,6 +648,11 @@ async fn proxy(State(relay): State<Relay>, request: Request) -> Response {
 }
 
 fn serve(dir: PathBuf) -> Result<()> {
+    fs::create_dir_all(&dir)?;
+    let key = dir.join("client-key");
+    if !key.try_exists()? {
+        util::atomic_write(&key, format!("sk-{}", super::secret()?).as_bytes())?;
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -240,4 +675,81 @@ fn serve(dir: PathBuf) -> Result<()> {
             axum::serve(listener, router).await
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_compression::tokio::bufread::ZstdDecoder;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn reachable_is_not_ready_without_the_predator_key_and_enabled_models() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let router = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let response = match headers.get(header::AUTHORIZATION) {
+                    // Even a public catalog can't prove that this client can use the route.
+                    None => r#"{"data":[{"owned_by":"anthropic"},{"owned_by":"openai"}]}"#,
+                    Some(key) if key == "Bearer predator-test-key-0000000000000000" => {
+                        r#"{"data":[{"owned_by":"anthropic"}]}"#
+                    }
+                    Some(_) => return StatusCode::UNAUTHORIZED.into_response(),
+                };
+                response.into_response()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let dir = dir.path();
+            util::atomic_write(
+                &dir.join("client-key"),
+                b"workstation-test-key-0000000000000",
+            )?;
+            let check = || predator_catalog(dir, &local_agent(), &endpoint);
+            assert!(check().unwrap_err().to_string().contains("HTTP 200"));
+            util::atomic_write(
+                &dir.join("predator-key"),
+                b"predator-test-key-0000000000000000",
+            )?;
+            assert!(check().unwrap_err().to_string().contains("no codex models"));
+            Ok(())
+        })
+        .await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_plain_uploads_are_encoded_and_decoded_bytes_match() -> Result<()> {
+        let client = reqwest::Client::new();
+        let data = "history with spacing, quotes \" and non-ASCII é\n".repeat(4096);
+        for (encoded, compress) in [(false, true), (true, false)] {
+            let mut headers = HeaderMap::new();
+            if encoded {
+                headers.insert(header::CONTENT_ENCODING, "zstd".parse()?);
+            }
+            let mut req =
+                upload(client.post(REMOTE), Body::from(data.clone()), &headers).build()?;
+            assert_eq!(
+                req.headers().contains_key(header::CONTENT_ENCODING),
+                compress
+            );
+            let bytes =
+                axum::body::to_bytes(Body::new(req.body_mut().take().unwrap()), data.len()).await?;
+            if compress {
+                let mut decoded = Vec::new();
+                ZstdDecoder::new(bytes.as_ref())
+                    .read_to_end(&mut decoded)
+                    .await?;
+                assert_eq!(decoded, data.as_bytes());
+            } else {
+                assert_eq!(bytes, data.as_bytes());
+            }
+        }
+        Ok(())
+    }
 }

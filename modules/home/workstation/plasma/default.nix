@@ -259,6 +259,7 @@ in
         mkdir -p "$out/contents/ui"
         cp ${./plasmoids/pace}/metadata.json "$out/"
         cp ${./plasmoids/pace}/*.{qml,js} "$out/contents/ui"
+        cp -r ${./plasmoids/pace}/shared "$out/contents/ui/"
       '';
     };
 

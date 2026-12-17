@@ -30,6 +30,19 @@ rustPlatform.buildRustPackage (finalAttrs: {
   dontUseCmakeConfigure = true;
   cargoBuildFlags = [ "-p" "cliproxy" ];
   cargoTestFlags = [ "-p" "cpa-server" "--test" "claude_passthrough" "--test" "scheduler_attempts" ];
+  preCheck = ''
+    export PACE_ACTIVITY_DIR="$NIX_BUILD_TOP/pace-events"
+    mkdir -m700 "$PACE_ACTIVITY_DIR"
+  '';
+  postCheck = ''
+    events=("$PACE_ACTIVITY_DIR"/pace-events-*.jsonl)
+    grep -q '"reason":"priority"' "''${events[@]}"
+    grep -q '"failed":true' "''${events[@]}"
+    if grep -Eq 'pace@example.test|fake-a' "''${events[@]}"; then
+      echo "Pace event contains raw account data" >&2
+      exit 1
+    fi
+  '';
   env.CARGO_PROFILE_RELEASE_LTO = "off";
   env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
   meta = {

@@ -1257,18 +1257,25 @@ fn restore_server(
     Ok(())
 }
 
-pub(crate) fn configure_cliproxy(base_dir: &Path, url: &str, key: &str) -> Result<()> {
-    let mut server = SettingsFile::read(base_dir.join("userdata/settings.json"), object())?;
+/// Usage sources contain device-specific credentials and never enter the portable bundle.
+pub(crate) fn configure_pace(base: &Path, url: &str, token: &str) -> Result<()> {
+    let mut server = SettingsFile::read(base.join("userdata/settings.json"), object())?;
     let sources = settings_map(&mut server.value, "usageLimitSources")?;
-    let source = sources.entry("workstation-cliproxy").or_insert_with(
-        || json!({"kind":"cliproxy", "label":"CLIProxy", "url":url, "enabled":true}),
+    let id = "predator-pace";
+    if let Some(old) = sources.get(id) {
+        ensure!(
+            old["kind"] == "http" && old["url"] == url,
+            "T3 source {id} is already in use"
+        );
+    }
+    sources.insert(
+        id.into(),
+        json!({"kind":"http","label":"Predator","url":url,"managementKey":token,"enabled":true}),
     );
-    ensure!(
-        source["kind"] == "cliproxy" && source["url"] == url,
-        "T3 workstation-cliproxy is already assigned to a different source"
-    );
-    source["managementKey"] = json!(key);
+    let mut client = SettingsFile::read(base.join("userdata/client-settings.json"), object())?;
+    settings_map(&mut client.value, "threadDetailsItems")?.insert("usage".into(), json!(true));
     server.write()?;
+    client.write()?;
     Ok(())
 }
 

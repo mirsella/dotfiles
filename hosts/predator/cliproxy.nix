@@ -39,7 +39,8 @@ in
     # Keep serving during the activation itself, then restart on unit changes.
     stopIfChanged = false;
     serviceConfig = sandbox // {
-      ExecStartPre = "${tools} cliproxy-init --server";
+      ExecStartPre = "${tools} cliproxy server init";
+      Environment = "PACE_ACTIVITY_DIR=${state}";
       ExecStart = "${lib.getExe pkgs.cliproxy} --config ${state}/config.yaml";
       ExecStartPost = probe;
       Restart = "always";
@@ -73,18 +74,61 @@ in
     };
   };
 
+  # Renewal failures need a human, not a restart of a healthy gateway.
+  systemd.services.cliproxy-logins = {
+    description = "Check Claude and Codex renewal deadlines";
+    onFailure = [ "failure-alert@%n.service" ];
+    serviceConfig = sandbox // {
+      Type = "oneshot";
+      PrivateNetwork = true;
+      ExecStart = "${tools} cliproxy server check-logins";
+    };
+  };
+  systemd.timers.cliproxy-logins = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "5min";
+      OnUnitActiveSec = "1h";
+    };
+  };
+
+  # Export only ten-minute assistant counts. The gateway must not be able to
+  # read the Hermes database, credentials, or the user's home directory.
+  systemd.services.cliproxy-hermes-counts = {
+    description = "Summarize Hermes activity for Pace";
+    unitConfig.ConditionPathExists = "${state}/auth/claude-native.json";
+    environment.HOME = "/home/mirsella";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "mirsella";
+      Group = "cliproxy";
+      SupplementaryGroups = [ "hermes-private" ];
+      RuntimeDirectory = "pace-hermes";
+      RuntimeDirectoryMode = "0750";
+      RuntimeDirectoryPreserve = "yes";
+      ExecStart = "${tools} cliproxy server hermes";
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      PrivateNetwork = true;
+      NoNewPrivileges = true;
+    };
+  };
   systemd.services.cliproxy-pace = {
     description = "Update shared subscription readings and Claude priority";
-    after = [ "cliproxy.service" ];
+    after = [ "cliproxy.service" "cliproxy-hermes-counts.service" ];
     requisite = [ "cliproxy.service" ];
     unitConfig.ConditionPathExists = "${state}/auth/claude-native.json";
     serviceConfig = sandbox // {
       Type = "oneshot";
-      ExecStart = [
-        "${tools} pace --cached"
-        "${tools} cliproxy-route-claude --sync false"
-      ];
-      StandardOutput = "null";
+      ExecStart = "${tools} cliproxy server collect";
+    };
+  };
+  systemd.timers.cliproxy-hermes-counts = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "1min";
+      OnCalendar = "*:0/5";
+      AccuracySec = "5s";
     };
   };
   systemd.timers.cliproxy-pace = {
@@ -104,7 +148,7 @@ in
     serviceConfig = sandbox // {
       RuntimeDirectory = "cliproxy-pace";
       RuntimeDirectoryMode = "0711";
-      ExecStart = "${lib.getExe pkgs.host-tools} pace-api";
+      ExecStart = "${lib.getExe pkgs.host-tools} cliproxy server api";
       Restart = "on-failure";
       RestartSec = 5;
     };
@@ -130,6 +174,7 @@ in
       }
     }
     handle /pace/v1/* {
+      encode gzip
       header Cache-Control "no-store"
       reverse_proxy unix//run/cliproxy-pace/pace.sock
     }

@@ -8,6 +8,7 @@
   git,
   gnutar,
   dbus,
+  zstd,
   pkg-config,
   chezmoi,
   util-linux,
@@ -36,7 +37,7 @@ rustPlatform.buildRustPackage {
     makeWrapper
     pkg-config
   ];
-  buildInputs = [ dbus ];
+  buildInputs = [ dbus zstd ];
   nativeCheckInputs = [
     chezmoi
     openssl

@@ -22,12 +22,12 @@ const resettableLimits = new Set([
 const claudeUsageLimit = /You've hit your [^\n]*limit|Claude Code subscription limit reached/;
 const sessionLimit = /\b(5[ -]?h(our)?s?|five[ -]?hours?|session)[ -]+(usage[ -]+)?limit\b/i;
 const gatewayHome = () => process.env.HOME || homedir();
-const gatewayEnabled = () => existsSync(join(gatewayHome(), ".cliproxy-rs/claude-enabled"));
+const gatewayEnabled = () => existsSync(join(gatewayHome(), ".cliproxy-rs/gateway.json"));
 
 // CLIProxy may return just "Request rejected (429) · 5-hour limit exceeded."
 // Keep the management key and the other accounts' data out of the plugin.
 async function gatewayReset() {
-  const child = Bun.spawn([join(gatewayHome(), ".nix-profile/bin/host-tools"), "cliproxy-claude-reset"], {
+  const child = Bun.spawn([join(gatewayHome(), ".nix-profile/bin/host-tools"), "cliproxy", "claude-reset"], {
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
   });
   const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);

@@ -18,7 +18,7 @@ Rectangle {
     readonly property var rows: summary.rows || []
     readonly property bool hasSplit: rows.some(r => r.plans.some(p => p.source && p.source.split))
     readonly property bool hasGap: rows.some(r => r.downtime > 0)
-    readonly property bool hasCut: rows.some(r => r.cut)
+    readonly property bool hasCut: visible && rows.some(r => r.cut !== undefined)
     signal refresh()
     signal selectRoute(string mode)
     color: colors.surface
@@ -95,22 +95,38 @@ Rectangle {
         RowLayout {
             Label { text: "Weekly balance"; font.pixelSize: 17; font.weight: Font.DemiBold }
             Item { Layout.fillWidth: true }
+            Caption {
+                readonly property bool down: !!view.summary.error && (!view.loading || !!view.report)
+                text: view.report ? (view.report.gateway || "Local") + (down ? " · offline" : "") :
+                      (down ? "Offline" : "")
+                color: down ? view.colors.negative : view.colors.mint
+                HoverHandler { id: gatewayInfo }
+                QQC.ToolTip.visible: gatewayInfo.hovered
+                QQC.ToolTip.text: down ? "No current quota report. Run host-tools cliproxy status." :
+                    view.summary.local ? "Each app uses its own provider login." :
+                    "Last successful quota check. Run host-tools cliproxy status to check Predator."
+            }
             QQC.AbstractButton {
                 id: refresh
                 enabled: !view.loading && !view.pendingRoute
                 Accessible.name: "Refresh usage"
                 onClicked: view.refresh()
                 contentItem: Caption {
-                    text: view.loading ? "Updating…" : (view.report ?
+                    text: view.loading ? "Updating…" : view.summary.local ? "Refresh  ↻" : (view.report ?
                         Qt.formatDateTime(new Date(view.report.checked * 1000), "hh:mm") : "Retry") + "  ↻"
                     color: refresh.hovered || refresh.visualFocus ? view.colors.mint : view.colors.soft
                 }
             }
         }
         Label { visible: !!view.summary.error; text: view.summary.error || ""; color: view.colors.soft }
+        Label {
+            visible: !!view.summary.local
+            text: "Apps use their own logins. Shared limits and routing are off."
+            color: view.colors.soft
+        }
         RowLayout {
             id: table
-            visible: !view.summary.error
+            visible: view.rows.length > 0
             spacing: 6
             Column {
                 Layout.alignment: Qt.AlignTop
@@ -138,11 +154,11 @@ Rectangle {
                 }
             }
             Repeater {
-                model: view.rows
+                model: view.rows.length
                 Item {
                     id: card
-                    required property var modelData
-                    readonly property var row: modelData
+                    required property int index
+                    readonly property var row: view.rows[index]
                     readonly property color accent: view.colors.accent(row.label)
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -183,6 +199,8 @@ Rectangle {
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             y: card.row.plans.length > 1 ? 0 : 7
                                             text: sub.modelData.plan
+                                            color: card.row.routes && text === "Max" ? view.colors.mint :
+                                                card.row.routes && text === "Ultra" ? view.colors.peach : view.colors.soft
                                         }
                                         Balance {
                                             visible: card.row.plans.length > 1
@@ -214,6 +232,7 @@ Rectangle {
                                             Pace.duration(split.seconds) + " sampled · " +
                                             Qt.formatDateTime(new Date(split.from * 1000), "ddd d hh:mm") + " – " +
                                             Qt.formatDateTime(new Date(split.until * 1000), "ddd d hh:mm") +
+                                            (split.hermes == null ? "" : "\nOf the rest: ≈" + split.hermes.toFixed(1) + " points from Hermes.") +
                                             "\nRest includes other users and meter delays."
                                     }
                                 }
@@ -226,11 +245,15 @@ Rectangle {
                         }
                         Metric {
                             visible: view.hasCut
-                            text: card.row.cut ? "↓ " + card.row.cut + "%" : "—"
+                            text: !visible || card.row.cut === undefined ? "—" :
+                                card.row.cut === null ? "Unavoidable" : "↓ " + card.row.cut + "%"
                             HoverHandler { id: slowdown }
-                            QQC.ToolTip.visible: slowdown.hovered && !!card.row.cut
-                            QQC.ToolTip.text: "Estimated cut to your usage to avoid downtime" +
-                                (card.row.label === "Claude" ? "\nand keep Ultra until its last hour." : " until reset.")
+                            QQC.ToolTip.visible: slowdown.hovered && card.row.cut !== undefined
+                            QQC.ToolTip.text: !visible ? "" : card.row.cut === null ?
+                                "Even if you stop now, a limit or early depletion is still expected." :
+                                "Estimated cut to your usage to avoid downtime" +
+                                (card.row.paced ? "\nand reach the last hour of both plans." :
+                                    card.row.label === "Claude" ? "\nand keep Ultra until its last hour." : " until reset.")
                         }
                         Row {
                             width: parent.width
@@ -280,15 +303,26 @@ Rectangle {
                     padding: 7
                     enabled: !view.pendingRoute && !view.loading
                     hoverEnabled: true
-                    Binding {
-                        when: option.modelData.id === "auto"
-                        target: autoHelp
-                        property: "visible"
-                        value: option.visible && (option.hovered || option.visualFocus)
+                    readonly property bool wantsHelp: visible && modelData.id === "paced-reset" && (hovered || visualFocus)
+                    onWantsHelpChanged: {
+                        if (wantsHelp && !view.pendingRoute) delay.restart()
+                        else {
+                            delay.stop()
+                            pacedHelp.visible = false
+                        }
+                    }
+                    Timer {
+                        id: delay
+                        interval: 450
+                        onTriggered: pacedHelp.visible = true
                     }
                     Accessible.role: Accessible.RadioButton
                     Accessible.checked: selected
-                    onClicked: if (!selected) view.selectRoute(modelData.id)
+                    onClicked: {
+                        delay.stop()
+                        pacedHelp.visible = false
+                        if (!selected) view.selectRoute(modelData.id)
+                    }
                     background: Rectangle {
                         radius: 6
                         color: option.selected ? view.colors.peach : Qt.alpha(view.colors.text, option.hovered ? 0.15 : 0.07)
@@ -304,20 +338,30 @@ Rectangle {
         }
         Caption {
             visible: !!text
-            text: view.routeFailed ? "Couldn't change Claude routing" :
-                view.report && ["offline", "peer-off"].includes(view.report.sync) ? "Saved locally · peer not synced" : ""
+            text: view.routeFailed ? "Couldn't change Claude routing" : ""
             color: view.colors.negative
         }
         RowLayout {
             visible: !!view.credit
             Caption { text: "API grant" }
             Label { text: view.credit.split(" ")[0]; font.weight: Font.DemiBold }
-            Caption { text: view.reviews; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+            Caption {
+                readonly property var grant: view.report?.grant
+                text: [view.reviews, grant?.dailyTarget != null ? "$" + grant.dailyTarget.toFixed(2) + "/day" : ""].filter(Boolean).join(" · ")
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                HoverHandler { id: expiry }
+                QQC.ToolTip.visible: expiry.hovered && grant?.dailyTarget != null
+                QQC.ToolTip.text: !grant ? "" : "Daily spend to use the grant before expiry. $" +
+                    (grant.reserved || 0).toFixed(2) + " reserved across both machines.\n" +
+                    (grant.unused == null ? "Learning your spending rate." :
+                        "$" + grant.unused.toFixed(2) + " projected unused at $" + grant.dailySpend.toFixed(2) + "/day.")
+            }
             Caption { text: (view.credit.split(" · ")[1] || "").replace(" (UTC)", "") }
         }
     }
     Rectangle {
-        id: autoHelp
+        id: pacedHelp
         visible: false
         x: body.x
         y: body.y + routing.y - height - 6
@@ -332,19 +376,12 @@ Rectangle {
             y: 10
             spacing: 4
             Label {
-                text: "Max first. Use Ultra's surplus for new chats when:"
+                text: "Aim to reach the last hour of each plan."
                 font.weight: Font.DemiBold
             }
-            Label { text: "Max is >5 points over its 5h pace or Ultra resets within 24h." }
-            Label { text: "Reserve = the higher of forecast and even pace, plus 2 points." }
-            Label { text: "Last hour: favor Ultra. Move small chats if ≥1 point would expire." }
-            Label {
-                visible: !!text
-                text: Pace.autoValues(view.rows, view.now)
-                color: view.colors.peach
-                font.weight: Font.DemiBold
-                topPadding: 4
-            }
+            Label { text: "Start on the plan that resets first, unless it's running short." }
+            Label { text: "In the last 12h, small chats can move to the other plan" }
+            Label { text: "if it can cover the gap. In the last 2h, use expiring surplus." }
         }
     }
 }

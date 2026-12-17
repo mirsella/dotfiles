@@ -34,8 +34,8 @@ MouseArea {
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         Text {
-            visible: !!panel.summary.error
-            text: "Pace  —"
+            visible: !!panel.summary.error || !!panel.summary.local
+            text: panel.summary.local ? "Pace  ·  Local" : "Pace  —"
             color: panel.ink
         }
         Repeater {

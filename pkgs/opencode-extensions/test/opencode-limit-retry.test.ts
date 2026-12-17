@@ -206,11 +206,11 @@ test("a Claude usage limit makes T3 continue the thread a minute after the reset
 
 test.each([true, false])("a bare CLIProxy 5h error uses the linked reset; manual resend: %s", async (manual) => {
   await mkdir(join(fake, ".cliproxy-rs"));
-  await writeFile(join(fake, ".cliproxy-rs/claude-enabled"), "");
+  await writeFile(join(fake, ".cliproxy-rs/gateway.json"), '{"predator":true}');
   const helper = join(fake, ".nix-profile/bin/host-tools");
   await mkdir(join(fake, ".nix-profile/bin"), { recursive: true });
   const resetAt = now + 3 * 3_600_000;
-  await writeFile(helper, `#!${Bun.which("bash")}\n[[ $1 == cliproxy-claude-reset ]] && echo ${resetAt / 1000}\n`, { mode: 0o755 });
+  await writeFile(helper, `#!${Bun.which("bash")}\n[[ "$*" == "cliproxy claude-reset" ]] && echo ${resetAt / 1000}\n`, { mode: 0o755 });
   const { fail, dispose } = await fixture();
   await fail("API Error: Request rejected (429) · 5-hour limit exceeded.");
   await logged(/Will resume thread thread_1/);

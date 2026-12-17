@@ -26,38 +26,49 @@ fresh when Plasma restarts.
 
 ## Pace
 
-The panel shows Claude and OpenAI. `40% −10%` means 40% remains where
+In [local mode](agents.md#choosing-a-gateway), each app uses its own login.
+Pace hides shared balances and account controls. On Predator, the panel
+shows Claude and OpenAI. `40% −10%` means 40% remains where
 50% would be on pace. Each plan's target falls from 100% to 0% at a
 constant rate over its own seven-day window. Past habits never change
-this target. Claude combines the balances and differences using plan prices
-as an estimate of relative capacity (two parts Ultra, one part Max). Ultra
-includes everyone on the shared account.
+this target. Claude combines balances and differences by estimated capacity.
+Max starts at half of Ultra. Pace compares the median token workload per
+weekly point after eight qualifying hours on each plan for the same model.
+Predator recomputes the estimate hourly. `host-tools cliproxy status`
+shows progress and distinguishes measured capacity from the initial estimate.
+It excludes capped hours and incomplete activity.
+Other people's usage on Ultra can still skew this estimate.
 
 Click for each plan's balance, estimated time to zero and next reset.
 Times are local. The graph covers exactly seven days ending at the
 latest reset. Solid lines connect readings, dots show the latest
 balances and dashed lines project spending. The chart treats full Ultra
-and OpenAI accounts as 100% each and Max as 50%, so Claude tops out at
-150%. The cards and individual hover readings still show the percentage
+and OpenAI accounts as 100% each. The scale starts at 150% and grows
+if the measured Max capacity exceeds 50%. The cards and individual hover readings still show the percentage
 of each balance left. Lines disappear at zero. Each reset lifts the line by
 the amount that plan regains. Hover to inspect the individual balances
 along the curve. Between readings, the chart interpolates. If a meter
 is missing, the combined balance stays blank.
 
+The shaded area under the Claude forecast shows how much each plan
+contributes to the balance: peach for Ultra, mint for Max. Hover over the
+forecast to see which plan would take a new chat. Changing modes can move work between plans without changing
+the total. If Max is empty, every mode uses Ultra until Max refills.
+
 **Runs out** predicts when each plan will run out. **Downtime** adds up
 the time when weekly or five-hour limits block every plan for a provider
 through the end of the chart, including after a refill. **Est. cut**
 estimates how much less of your usual work would avoid that gap and keep
-Ultra available until its final hour.
-It stays blank when no cut is needed or cutting your usage alone won't
-work. Hover over the forecast to see which Claude plan would get a new
-chat at that time. The graph and estimates use the same simulation. It
+Ultra available until its final hour. Paced reset aims to keep both
+plans available until their respective final hours. A dash means no cut is suggested. **Unavoidable**
+means even stopping your own usage wouldn't meet the target.
+The graph and estimates use the same simulation. It
 rechecks the selected policy every ten minutes and at caps and resets.
 Other people's usage stays on the original account. Pace uses the last
 two completed ten-minute request counts to estimate your active chat mix,
 then shifts that mix toward the preferred plan over an hour. It switches
 immediately if a plan runs out. This approximates affinity; it can't know
-which chats you'll keep open or which will qualify for a final-hour move.
+which chats you'll keep open or which will qualify for a move.
 
 Pace respects reported five-hour caps immediately. It learns how fast each
 Claude plan uses its five-hour allowance relative to its weekly balance
@@ -67,47 +78,104 @@ then it uses only the known window and lets the clock catch up to usage.
 
 **You / rest** splits measured consumption into two shares totaling 100%.
 Hover for the original weekly quota points, dates and coverage. Pace compares
-ten-minute periods with successful requests to quiet periods. In peer mode
-it needs counters from both workstations. Predator uses its own combined
-counters, so clients still using local gateways can count toward "rest".
+ten-minute periods with successful requests to quiet periods. Predator
+counts both workstations together. Native requests can count toward "rest".
 Pace subtracts the quiet rate from active periods. The remainder
 can include other users, untracked clients and delayed meter updates.
+On Predator the tooltip estimates the part of "rest" due to Hermes when
+it uses the same Ultra login. Every five minutes a separate service exports
+assistant message counts in ten-minute intervals, not their content. Periods with both your activity
+and Hermes activity stay in "rest" without assigning either a share.
 Pace needs at least six hours of paired readings, including an hour of
 quiet, in the current cycle. Without a split the forecast treats the
 account's demand as yours.
 
-Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. After an hour
-of readings it can project the average since reset. Once it has a full day,
+Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The panel and
+desktop share one refresh timer, report, forecast and routing selection.
+The gateway can reuse a meter snapshot for four minutes. Predator also checks priority every
+minute against the latest gateway signals. A confirmed, fully spent Claude
+week can be reused for 30 minutes at most, never across its reset. A manual
+refresh fetches the latest report from Predator. Countdown ticks don't rerun
+the forecast. Only the open popup needs the cut estimate.
+
+After an hour of readings Pace can project the average since reset. Once it has a full day,
 it learns when the account tends to be busy or quiet. It keeps up to 28 days
-in `~/.cliproxy-rs/pace-history.json` and gives readings three days ago
+in `/var/lib/cliproxy/.cliproxy-rs/pace-history.json` on Predator and gives readings three days ago
 half the weight of today's. Weekdays and weekends get separate hourly
 patterns once each has six weighted hours of readings. Pace compares
 six-hour predictions with later readings and adjusts future demand by up
 to 30% either way. It skips resets, corrections and capped periods.
-A plan change starts a new history. The initial
-hourly distribution on main and laptop uses a one-time count of completed
-T3 runs by provider and local hour. It has less weight for Claude because
-the runs don't identify which account served them. This influence fades
-over 28 days and never changes the measured daily total.
+Pace also scores predicted balances at six hours, one day and just before
+reset. After four completed checks the reserve margin blends the 80th
+percentile of absolute errors with four prior observations at two points.
+It stays between one and eight points. A plan change starts a new history.
 
 **Claude →** shows the likely account for the next conversation.
-Auto starts on Max. It uses spare Ultra quota when Max is more than five
-points ahead of its five-hour pace or Ultra resets within a day. In Ultra's
-last hour it favors Ultra and can move a small Max chat on its next turn
-if at least one point would otherwise go unused. A Max rejection that
-names the five-hour limit stops that request. A retry can use Ultra.
-See [CLIProxy](agents.md#cliproxy).
+Both workstations read the same report and send policy changes directly to
+Predator over HTTPS. The default is **Paced reset**. **Max first** and
+**Ultra first** prefer that account while it's available.
 
-In local peer mode the laptop exchanges preferences with main once a minute,
-along with hourly readings and the last week of ten-minute request counts.
-Routing changes also sync
-immediately from either machine. **You / rest** includes both workstations
-and only counts completed intervals covered by both. Hover for the sampled
-period. After a disconnection, the next successful sync fills in missed data.
-In [centralized mode](agents.md#predator-pilot), both applets read Predator's
-report and send changes directly over HTTPS. They don't exchange peer data.
+With six hours of paired readings in the past week, including a quiet
+hour before the most recent hour and a reading in the past 30 minutes,
+Pace learns your combined Claude workload separately from other Ultra
+usage. It reserves room for other users and the larger of near-term
+Ultra chats and work Max can't absorb before its weekly or five-hour
+reset. Without enough data it uses the whole Ultra forecast. An unusual
+increase across at least two quiet ten-minute periods adds up to five
+points of temporary protection, fading over an hour.
 
-The Claude Platform grant is separate. `secrets/codexbar.yaml` holds the shared CodexBar config
+**Paced reset** starts with the plan that refills first, but diverts
+new chats if that plan looks likely to run out too soon. If ongoing chats
+would still empty it before its last hour, Pace can move a small chat on
+its next turn. For example, Max can help Ultra make it through the next
+six hours even if Max is behind its own weekly pace. Moves work both ways,
+but Pace keeps a reserve for other Ultra users. A confirmed Max five-hour
+rejection stops each affected chat once. A resend can use Ultra.
+See [CLIProxy](agents.md#cliproxy) for the thresholds and exceptions.
+
+Pace counts a chat as active after two successful calls in 20 minutes,
+including one in the last five. It estimates their share of the last hour's
+quota use from token counts. Extra demand above the usual hourly rate fades
+to zero over the next hour. For Codex this affects only the forecast.
+
+Run `sudo -Hu cliproxy host-tools cliproxy insights` on Predator for decision
+history, forecast errors in weekly points, calibration and session changes.
+The private daily logs keep hashed account and session identifiers, routing
+reasons, model, status, sizes and token counts for up to 28 days. They omit
+prompts, responses and credentials. A change in cache writes between turns
+is an estimate, not the measured quota cost of moving a chat.
+
+`replay.recordedLoad` compares policies on the longest continuous set of
+ten-minute readings. Each policy learns from its own preceding simulated
+balances and forecast errors. It keeps estimated background usage on its original
+account and divides your usage among calls in each interval. Without call
+metadata it simulates new chats only. `--calls file.json` accepts a JSON
+array of `[unixSeconds, numericSessionId, requestBytes, cacheReadTokens]`
+for a combined trace. `lastDayScenarios` needs a full day and assumes
+12% Ultra and 30% Max left, varying Max's five-hour cost from 10 to 20
+points per weekly point. `earlySeconds` measures time before Ultra's
+last hour. `emptyBeforeResetSeconds` reports how long each newly depleted
+plan was empty before reset, in Ultra, Max order. `cacheReadsAtRisk` counts reads on simulated moves, not lost
+tokens. The simulation never writes live routing state.
+
+The Claude Platform grant is separate. In Predator mode `pace-grant.timer`
+syncs both workstations' recent turn costs and the latest promotional balance.
+Pace includes the balance in its report for up to six hours. The review count
+divides unreserved credit by the 90th percentile of Opus costs across both machines. The daily
+target shows how much available credit to use each day before expiry.
+After six hours of balance readings, hover over it to see how much credit
+would expire at the current rate. Pace uses up to seven days of readings.
+
+For turns on promotional models, OpenCode reserves the estimated cost
+on Predator before sending the request directly to Anthropic. Both machines
+see the same available balance. The reservation normally covers 90% of
+recent turns. When credit looks likely to expire unused or less than a day
+remains, it covers the median turn instead. A completed turn counts at its
+actual cost until the next balance reading. Abandoned reservations expire
+after three hours. If a reservation fails, OpenCode uses the matching
+Claude subscription model.
+
+`secrets/codexbar.yaml` holds the shared CodexBar config
 snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
 of `~/.config/codexbar/config.json`.
 
@@ -119,13 +187,12 @@ Manager:
 ```sh
 home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
 "$home_profile/activate"
-host-tools pace
+host-tools cliproxy pace
 ~/.local/bin/codexbar usage --provider claudeplatform --json
 ```
 
 After pulling dotfiles updates on another workstation, repeat the activation.
 Refresh the Plasma widget after changing its credentials.
-Codex and Claude use each machine's own local logins.
 
 ## Hex voice dictation
 

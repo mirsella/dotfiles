@@ -1,3 +1,53 @@
+--- a/crates/cpa-server/src/claude.rs
++++ b/crates/cpa-server/src/claude.rs
+@@ -52,4 +52,5 @@
+     OriginalUri(uri): OriginalUri,
+     headers: HeaderMap,
++    limit: crate::body_limit::Limit,
+     body: Result<Bytes, BytesRejection>,
+ ) -> Response {
+@@ -61,4 +62,5 @@
+         matched.as_ref(),
+         headers,
++        limit,
+         body,
+         Operation::Generate,
+@@ -74,4 +76,5 @@
+     OriginalUri(uri): OriginalUri,
+     headers: HeaderMap,
++    limit: crate::body_limit::Limit,
+     body: Result<Bytes, BytesRejection>,
+ ) -> Response {
+@@ -83,4 +86,5 @@
+         matched.as_ref(),
+         headers,
++        limit,
+         body,
+         Operation::CountTokens,
+@@ -140,5 +144,6 @@
+     uri: &axum::http::Uri,
+     matched: Option<&MatchedPath>,
+-    headers: HeaderMap,
++    mut headers: HeaderMap,
++    limit: crate::body_limit::Limit,
+     body: Result<Bytes, BytesRejection>,
+     operation: Operation,
+@@ -147,4 +152,15 @@
+     tracing::trace!(target: "cpa_latency", stage = "handler");
+     let mut body = match body {
++        Ok(body) if headers.contains_key("content-encoding") => {
++            // Same bounded decoder as Responses. Affinity and size guards
++            // must see the original bytes, not the compressed upload.
++            let decoded = match crate::openai::read_body(&headers, body, limit.0) {
++                Ok(bytes) => bytes,
++                Err(response) => return *response,
++            };
++            headers.remove("content-encoding");
++            headers.remove("content-length");
++            decoded
++        }
+         Ok(body) => body,
+         Err(rejection) => return read_failed(&rejection),
 --- a/crates/cpa-server/src/dispatch.rs
 +++ b/crates/cpa-server/src/dispatch.rs
 @@ -1072,4 +1072,5 @@
@@ -6,26 +56,230 @@
 +        generation_bytes: (call.operation == Operation::Generate).then_some(call.body.len()),
          exclude: pinned_exclusion.clone(),
          ..Selection::default()
+@@ -1161,4 +1162,8 @@
+                     break Some(scheduler_rejection(code, message, &providers, &model));
+                 }
++                Err(AcquireError::Scheduler(error)) if error.headers.contains_key("x-pace-stop") => {
++                    let retry_at = Instant::now() + error.retry_after.unwrap_or_default();
++                    return Err(Failure::Rejected { error, retry_at }.into());
++                }
+                 Err(AcquireError::Scheduler(error)) => break Some(Failure::Exec(error)),
+                 Err(AcquireError::Unavailable { retry_after, cause }) => {
+@@ -2218,7 +2223,9 @@
+             return Attempt::Stop(Fault::new(error));
+         }
++        let reason = lease.selection.pace_reason;
+         let start = |credential: &cpa_core::credential::Credential, req: &mut ExecRequest| {
+             usage.map(|facts| {
+                 let mut tracker = crate::usage_record::Tracker::start(rt, facts, credential, upstream);
++                tracker.pace_reason = reason;
+                 if let Some(m) = &lcp {
+                     tracker.lcp_session(m);
+@@ -2358,5 +2365,14 @@
+                 && classify::is_count_endpoint_missing(error, upstream)
+                 && !action.force_cooldown);
+-        let outcome = if neutral {
++        let outcome = if action.pace_stop {
++            let mut denied = error.clone();
++            denied.scope = cpa_core::exec::FailureScope::Credential;
++            // A short probe cooldown is not evidence of the provider reset.
++            if denied.retry_after.is_none() {
++                denied.headers.insert("x-pace-probe", "1".parse().unwrap());
++                denied.retry_after = Some(Duration::from_secs(60));
++            }
++            Outcome::Failure(denied)
++        } else if neutral {
+             Outcome::Neutral(error.clone())
+         } else {
+@@ -2374,4 +2390,7 @@
+         // `streamBootstrapError`, whose `Headers()` are the stream's.
+         let mut fault = fault;
++        if action.pace_stop {
++            fault.error.headers.insert("x-pace-stop", "1".parse().unwrap());
++        }
+         if stop {
+             fault.bootstrap = None;
+--- a/crates/cpa-server/src/errors.rs
++++ b/crates/cpa-server/src/errors.rs
+@@ -134,4 +134,18 @@
+     direct_body: impl FnOnce(u16, &bytes::Bytes) -> bytes::Bytes,
+ ) -> Response {
++    if matches!(failure, Failure::Rejected {error, ..} | Failure::Exec(error)
++        if error.headers.contains_key("x-pace-stop"))
++    {
++        // Even a header-only limit needs a stable signal for T3's reset lookup.
++        let text = "Max five-hour usage limit. Resend to switch accounts.";
++        let mut res = crate::respond::json(429, "application/json", body(429, text));
++        res.headers_mut()
++            .insert("x-should-retry", HeaderValue::from_static("false"));
++        if let Some(seconds) = failure.retry_after() {
++            res.headers_mut()
++                .insert(header::RETRY_AFTER, seconds.into());
++        }
++        return res;
++    }
+     // Go `writeDirectErrorResponse`: the filtered headers as given, JSON by default.
+     if let Some(e) = failure.direct() {
 --- a/crates/cpa-server/src/runtime.rs
 +++ b/crates/cpa-server/src/runtime.rs
-@@ -1296,4 +1296,6 @@
+@@ -1296,4 +1296,7 @@
      /// The session forked from `session_parent` (inherits its binding).
      pub session_fork: bool,
 +    /// Local Pace: request size bounds the cost of rebuilding a warm Claude cache.
 +    pub generation_bytes: Option<usize>,
++    pub pace_reason: &'static str,
      /// A request without an explicit session, for the LCP matcher (Go `pickLCP`). Set
      /// only with session affinity on; it then decides the binding instead of `session`.
+@@ -2111,5 +2114,5 @@
+     pub(crate) fn select_picked(
+         self: &Arc<Self>,
+-        selection: Selection,
++        mut selection: Selection,
+         policy: Arc<Policy>,
+         admit: &Admit<'_>,
+@@ -2122,5 +2125,18 @@
+             let mut scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
+             let configured = matches!(pick, Pick::Configured);
++            if configured && let Some((until, confirmed)) = scheduler.pace_pause(&selection, &policy, now) {
++                let mut e = ExecError::local(429, FailureScope::Request, "Max five-hour usage limit. Resend to switch accounts.");
++                e.retry_after = confirmed.then_some(until - now);
++                e.headers.insert("x-pace-stop", "1".parse().unwrap());
++                return Err(AcquireError::Scheduler(e));
++            }
+             let (eligible, candidates) = ready(&inner.creds, &scheduler, &selection, &policy, admit, now, configured)?;
++            scheduler.pace_reason = if !selection.exclude.is_empty() || selection.retry_round > 0 {
++                "retry"
++            } else if eligible.len() > candidates.len() {
++                "cooldown"
++            } else {
++                "priority"
++            };
+             let refs: Vec<(&Credential, &str)> = candidates.iter().map(|(c, p)| (c.as_ref(), p.as_str())).collect();
+             let chosen = match &pick {
+@@ -2147,4 +2163,5 @@
+             };
+             let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
++            selection.pace_reason = scheduler.pace_reason;
+             let generation = scheduler.reserve_probe(c, m, now);
+             (Arc::clone(c), lcp, generation, scheduler.dispatch())
 --- a/crates/cpa-server/src/scheduler.rs
 +++ b/crates/cpa-server/src/scheduler.rs
-@@ -706,4 +706,5 @@
+@@ -428,4 +428,5 @@
+ #[derive(Debug, Clone, Copy)]
+ pub struct ErrorAction {
++    pub(crate) pace_stop: bool,
+     /// A configured request-scoped rule decided this outcome.
+     pub matched: bool,
+@@ -444,4 +445,11 @@
+ /// A credential's priority tier, as selection reads it.
+ pub(crate) fn priority(c: &Credential) -> i64 {
++    // A Paced reset override must never survive a stalled controller or reset.
++    if c.provider == "claude"
++        && let Some(expiry) = c.metadata.get("pace_until").and_then(|v| v.as_u64())
++        && SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() >= expiry
++    {
++        return 1;
++    }
+     integer(c, "priority").unwrap_or(0)
+ }
+@@ -480,4 +488,27 @@
+ }
+
++// A weekly rejection takes precedence, including simultaneous caps. A
++// representative claim on its own describes normal responses too.
++fn five_hour(error: &ExecError) -> Option<bool> {
++    let field = |key| error.headers.get(key).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
++    let status = field("anthropic-ratelimit-unified-5h-status");
++    let claim = field("anthropic-ratelimit-unified-representative-claim");
++    let rejected = field("anthropic-ratelimit-unified-status") == "rejected";
++    if field("anthropic-ratelimit-unified-7d-status") == "rejected"
++        || field("anthropic-ratelimit-unified-7d-utilization").parse::<f64>() == Ok(1.)
++        || (rejected && matches!(claim.as_str(), "seven_day" | "weekly" | "7d"))
++        || status.starts_with("allowed")
++    {
++        return Some(false);
++    }
++    if status == "rejected"
++        || (rejected && matches!(claim.as_str(), "five_hour" | "five-hour" | "5h" | "session"))
++        || field("anthropic-ratelimit-unified-5h-utilization").parse::<f64>() == Ok(1.)
++    {
++        return Some(true);
++    }
++    None
++}
++
+ impl Policy {
+     pub fn retry_limit(&self, c: &Credential) -> usize {
+@@ -527,5 +558,4 @@
+         });
+         if let Some(rules) = rules {
+-            let body = crate::classify::rule_text(error);
+             let status = i64::from(crate::classify::go_status(error));
+             for rule in rules {
+@@ -533,9 +563,12 @@
+                     continue;
+                 }
+-                let matches = rule.r#match.iter().any(|s| !s.is_empty() && body.contains(s))
+-                    || rule
+-                        .match_regex
+-                        .iter()
+-                        .any(|s| !s.is_empty() && regex::Regex::new(s).is_ok_and(|re| re.is_match(&body)));
++                let pace_stop = status == 429 && c.provider == "claude"
++                    && rule.action.eq_ignore_ascii_case("stop-and-cooldown")
++                    && rule.match_regex.iter().any(|r| r.contains("session") && r.contains("limit"));
++                let matches = if pace_stop { five_hour(error) } else { None }.unwrap_or_else(|| {
++                    let body = crate::classify::rule_text(error);
++                    rule.r#match.iter().any(|s| !s.is_empty() && body.contains(s))
++                        || rule.match_regex.iter().any(|s| !s.is_empty() && regex::Regex::new(s).is_ok_and(|re| re.is_match(&body)))
++                });
+                 if !matches {
+                     continue;
+@@ -549,4 +582,5 @@
+                 };
+                 return ErrorAction {
++                    pace_stop,
+                     matched: true,
+                     stop,
+@@ -558,4 +592,5 @@
+         let request = crate::classify::is_request_invalid(error);
+         ErrorAction {
++            pace_stop: false,
+             matched: false,
+             stop: request,
+@@ -706,4 +741,8 @@
      /// Session affinity bindings (Go `SessionAffinitySelector.cache`).
      affinity: crate::affinity::Cache,
 +    last_pace_move: Option<Instant>,
++    pace_sample: Option<u64>,
++    pace_paused: HashMap<String, (Instant, bool)>,
++    pub(crate) pace_reason: &'static str,
      /// Bindings of requests without an explicit session (Go
      /// `SessionAffinitySelector.matcher`).
-@@ -997,2 +998,36 @@
-+    // Pace grants a short, revocable exception on Max only. Never invalidate
-+    // idle sessions, move a retry, or select outside the ready candidate set.
+@@ -995,4 +1034,77 @@
+     }
+
++    // Deliver the known stop once to each pre-existing binding. New sessions
++    // and a resend after that stop are free to use the other credential.
++    pub(crate) fn pace_pause(&mut self, s: &Selection, policy: &Policy, now: Instant) -> Option<(Instant, bool)> {
++        if s.generation_bytes.is_none() || s.retry_round != 0 || !s.exclude.is_empty()
++            || self.pace_paused.is_empty() || !self.affinity(policy) { return None; }
++        self.pace_paused.retain(|_, (end, _)| *end > now);
++        if let Some(req) = &s.lcp {
++            let ns = req.namespace(&s.model);
++            let found = self.lcp.find(&ns, req.prepared(), now)?;
++            let until = *self.pace_paused.get(&found.auth)?;
++            self.lcp.remove(&ns, &req.prepared().fingerprints, &found.auth, found.access, now);
++            return Some(until);
++        }
++        let keys = session_keys(s)?;
++        let id = self.affinity.get(&keys.primary, now)?;
++        let until = *self.pace_paused.get(&id)?;
++        self.affinity.compare_and_delete(&keys.primary, &id);
++        Some(until)
++    }
++
++    // Both directions use the same permit on Max. Replacing it atomically
++    // revokes the opposite direction. Only move between ready credentials.
 +    fn pace_move<'a>(
 +        &mut self,
 +        bound: &Credential,
@@ -34,52 +288,285 @@
 +        ranks: &Ranks<'_>,
 +        now: Instant,
 +    ) -> Option<&'a Credential> {
-+        let permit = bound.metadata.get("pace_transfer")?;
++        if bound.provider != "claude" || selection.generation_bytes.is_none() {
++            return None;
++        }
++        let owner = if bound.metadata.get("pace_transfer").is_some_and(|p| p.is_object()) {
++            bound
++        } else {
++            candidates.iter().map(|(c, _)| *c).find(|c|
++                c.provider == "claude" && c.metadata.get("pace_transfer").is_some_and(|p| p.is_object())
++            )?
++        };
++        let permit = owner.metadata.get("pace_transfer")?;
++        if permit["source"] != bound.id { return None; }
++        let reverse = owner.id != bound.id;
++        if reverse && (priority(owner) != 1 || priority(bound) != 0) {
++            return None;
++        }
 +        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
 +        let reset = permit["reset"].as_u64()?;
 +        let expires = permit["expires"].as_u64()?;
-+        if bound.provider != "claude"
-+            || priority(bound) != -1
++        let sample = permit["checked"].as_u64()?;
++        if sample > wall || wall - sample >= 360 || self.pace_sample.is_some_and(|last| sample <= last)
++            || selection.session_parent.is_some()
++            || (!reverse && priority(bound) != -1)
 +            || selection.session_fork
 +            || selection.retry_round != 0
 +            || !selection.exclude.is_empty()
-+            || selection.generation_bytes? as u64 > permit["max_bytes"].as_u64()?.min(1024 * 1024)
-+            || !(wall < expires && expires <= wall + 90 && expires <= reset && reset <= wall + 3600)
++            || selection.generation_bytes? as u64 > permit["max_bytes"].as_u64()?.min(256 * 1024)
++            || !(wall < expires && expires <= wall + 90 && expires <= reset && reset <= wall + 43200)
 +            || self.last_pace_move.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60))
 +        {
 +            return None;
 +        }
 +        let id = permit["target"].as_str()?;
 +        let &(target, _) = candidates.iter().find(|(c, _)| c.id == id && c.provider == "claude")?;
-+        if priority(target) != 0 || ranks(target).exhausted {
++        if (if reverse { target.id != owner.id } else { priority(target) != 0 }) || ranks(target).exhausted {
 +            return None;
 +        }
 +        self.last_pace_move = Some(now);
++        self.pace_sample = Some(sample);
++        self.pace_reason = "transfer";
 +        Some(target)
 +    }
 +
      /// [`Self::pick_ranked`], with the LCP binding of a request without an explicit
      /// session (Go `pickLCP`): its session identity, lineage and access generation.
-@@ -1014,4 +1049,8 @@
+@@ -1014,4 +1126,9 @@
                  && let Some((c, _)) = candidates.iter().find(|(c, _)| c.id == found.auth)
              {
 +                if let Some(target) = self.pace_move(c, candidates, selection, ranks, now) {
 +                    let bound = self.lcp.bind(&namespace, request.prepared(), &target.id, now);
 +                    return Some((target, bound));
 +                }
++                self.pace_reason = "affinity";
                  return Some((c, Some(found)));
              }
-@@ -1056,4 +1095,5 @@
+@@ -1055,5 +1172,7 @@
+                 .and_then(|id| find(&id)),
          };
++        if reuse.is_some() { self.pace_reason = "affinity"; }
          let picked = match reuse {
 +            Some(c) if !subagent => self.pace_move(c, candidates, selection, ranks, now).unwrap_or(c),
              Some(c) => c,
              None => self.pick_unbound(candidates, selection, policy.strategy, ranks)?,
+@@ -1354,4 +1473,12 @@
+         let model = canonical_model(model);
+         self.apply(c, model, outcome, policy, picked, seq, now);
++        if let Outcome::Failure(error) = outcome
++            && c.provider == "claude" && error.status == 429
++            && policy.error_action(c,error).pace_stop
++            && let Some(wait) = self.wait(c,model,now)
++        {
++            let confirmed = !error.headers.contains_key("x-pace-probe") && wait <= Duration::from_secs(18000);
++            self.pace_paused.insert(c.id.clone(), (now + wait.min(Duration::from_secs(18000)), confirmed));
++        }
+         // Go stamps the failing state with the dispatch watermark; a credential-wide 429
+         // also stamps the credential and every sibling state. A credential-level failure
+@@ -1713,4 +1840,5 @@
+     /// that were cooling.
+     pub fn reset(&mut self, id: &str) -> Vec<String> {
++        self.pace_paused.remove(id);
+         let mut models: Vec<String> = self
+             .cooldowns
+--- a/crates/cpa-server/src/usage_record.rs
++++ b/crates/cpa-server/src/usage_record.rs
+@@ -2099,8 +2099,29 @@
+ }
+
++static PACE_DIR: std::sync::LazyLock<Option<std::path::PathBuf>> =
++    std::sync::LazyLock::new(|| std::env::var_os("PACE_ACTIVITY_DIR").map(Into::into));
++
++// One private append handle per UTC day. Serialize outside the lock and
++// write each record immediately so a restart never loses a buffered batch.
++fn pace_append(dir: &std::path::Path, day: i64, row: &serde_json::Value) -> std::io::Result<()> {
++    use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, sync::Mutex};
++    static LOG: Mutex<Option<(i64, File)>> = Mutex::new(None);
++    let mut line = serde_json::to_vec(row)?;
++    line.push(b'\n');
++    let mut log = LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    if log.as_ref().is_none_or(|(open, _)| *open != day) {
++        let path = dir.join(format!("pace-events-{day}.jsonl"));
++        let file = File::options().append(true).create(true).mode(0o600).open(path)?;
++        *log = Some((day, file));
++    }
++    log.as_mut().unwrap().1.write_all(&line)
++}
++
+ /// One upstream attempt's record in progress. It publishes at most once: what the
+ /// executor published itself, else on success, on failure, or when dropped
+ /// mid-stream (Go's deferred publish).
+ pub struct Tracker {
++    pub(crate) pace_reason: &'static str,
++    pace_identity: Option<String>,
+     queue: std::sync::Arc<crate::Runtime>,
+     facts: std::sync::Arc<Facts>,
+@@ -2186,4 +2207,14 @@
+         };
+         Self {
++            pace_reason: "",
++            pace_identity: PACE_DIR.as_ref().and_then(|_| {
++                use sha2::Digest;
++                let id = match credential.provider.as_str() {
++                    "claude" => credential.str("email")?,
++                    "codex" => credential.str("account_id")?,
++                    _ => return None,
++                };
++                Some(format!("{:x}", sha2::Sha256::digest(id.as_bytes())))
++            }),
+             queue: rt.clone(),
+             facts: facts.clone(),
+@@ -2385,4 +2416,22 @@
+             queue.enqueue(queued(&record, self.client.as_ref().unwrap_or(&self.facts.client)));
+         }
++        if let (Some(identity), Some(dir)) = (&self.pace_identity, PACE_DIR.as_ref()) {
++            use sha2::Digest;
++            let client = self.client.as_ref().unwrap_or(&self.facts.client);
++            let session = (!client.session_id.is_empty()).then(|| {
++                format!("{:x}", sha2::Sha256::digest(client.session_id.as_bytes()))[..16].to_owned()
++            });
++            let d = &record.detail;
++            let at = chrono::Utc::now().timestamp();
++            let row = serde_json::json!({
++                "at":at, "account":identity, "session":session, "reason":self.pace_reason,
++                "model":record.model, "failed":record.failed, "status":record.fail_status,
++                "bytes":record.timings.client_request_bytes.unwrap_or(i64::MAX),
++                "input":d.input, "output":d.output, "read":d.cache_read, "write":d.cache_creation
++            });
++            if let Err(e) = pace_append(dir, at / 86400, &row) {
++                eprintln!("Pace: cannot record usage counts: {e}");
++            }
++        }
+         warn_model_substitution(&record, &reported.upstream_model, &self.auth_id);
+     }
+--- a/crates/cpa-server/tests/claude_passthrough.rs
++++ b/crates/cpa-server/tests/claude_passthrough.rs
+@@ -187,5 +187,9 @@
+     // Non-streaming: JSON path, body forwarded byte for byte, upstream headers dropped.
+     let json_body = r#"{ "model":"claude-opus-5-5",  "messages":[{"role":"user","content":"hi"}] }"#;
+-    let res = post(json_body).await.unwrap();
++    let res = client.post(&url)
++        .header("x-api-key", "client-key-1")
++        .header("content-encoding", "zstd")
++        .body(zstd::encode_all(json_body.as_bytes(), 1).unwrap())
++        .send().await.unwrap();
+     assert_eq!(res.status().as_u16(), 200);
+     assert_eq!(res.headers()["content-type"], "application/json");
 --- a/crates/cpa-server/tests/scheduler_attempts.rs
 +++ b/crates/cpa-server/tests/scheduler_attempts.rs
-@@ -188,3 +188,46 @@
- #[tokio::test]
-+async fn pace_moves_only_a_small_bound_chat_with_a_live_final_hour_permit() {
+@@ -22,4 +22,5 @@
+     Quota,
+     FirstLimited(&'static str),
++    MaxLimit(bool),
+     NoReset,
+     RequestFault,
+@@ -40,4 +41,11 @@
+     mock.seen.lock().unwrap().push(token.clone());
+     match mock.mode {
++        Mode::MaxLimit(weekly) if token == "Bearer fake-a" && mock.seen.lock().unwrap().len() > 2 => {
++            (StatusCode::TOO_MANY_REQUESTS, [
++                ("retry-after", "100"),
++                ("anthropic-ratelimit-unified-5h-status", "rejected"),
++                ("anthropic-ratelimit-unified-7d-status", if weekly { "rejected" } else { "allowed" }),
++            ], "rate limited").into_response()
++        }
+         Mode::Quota if token == "Bearer fake-b" => {
+             (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "100")], "second quota").into_response()
+@@ -150,5 +158,12 @@
+         ));
+         rt.publish_policy(policy);
+-        let (url, proxy) = serve(router(rt.clone())).await;
++        let app = if matches!(mode, Mode::MaxLimit(_)) {
++            let config = Config::parse("observability:\n  usage:\n    usage-statistics-enabled: true\n").unwrap();
++            rt.usage_queue().configure(true, &config);
++            cpa_server::observability::router(&rt, router(rt.clone()))
++        } else {
++            router(rt.clone())
++        };
++        let (url, proxy) = serve(app).await;
+         Self {
+             url,
+@@ -186,4 +201,122 @@
+ }
+
++#[tokio::test]
++async fn max_five_hour_header_stops_each_bound_session_once_but_weekly_fails_over() {
++    use serde_json::json;
++    for weekly in [false, true] {
++        let fixture = Fixture::new(Mode::MaxLimit(weekly), &[
++            json!({"priority":1,"email":"pace@example.test","request_scoped_errors":[{
++                "status":429,"action":"stop-and-cooldown","match-regexr":["session limit"]
++            }]}),json!({})
++        ], Policy {
++            session_affinity: true,
++            session_affinity_ttl: std::time::Duration::from_secs(3600),
++            ..Policy::default()
++        }).await;
++        let client = wreq::Client::new();
++        let send = |id: &'static str| client.post(format!("{}/v1/messages",fixture.url))
++            .header("x-session-id",id).body(r#"{"model":"claude-sonnet-5"}"#).send();
++        for id in ["one","two"] {
++            assert_eq!(send(id).await.unwrap().status().as_u16(),200);
++        }
++        assert_eq!(fixture.seen(),["Bearer fake-a","Bearer fake-a"]);
++        for id in ["one","two"] {
++            let res=send(id).await.unwrap();
++            if !weekly {
++                assert_eq!(res.status().as_u16(),429);
++                assert_eq!(res.headers()["x-should-retry"],"false");
++                assert!(res.text().await.unwrap().contains("five-hour usage limit"));
++                assert_eq!(fixture.seen().len(),3);
++            } else {
++                assert_eq!(res.status().as_u16(),200);
++            }
++        }
++        for id in ["new","one","two"] {
++            assert_eq!(send(id).await.unwrap().status().as_u16(),200);
++        }
++        assert!(fixture.seen()[3..].iter().all(|s|s=="Bearer fake-b"));
++    }
++}
++
++#[tokio::test]
++async fn paced_reset_only_moves_the_named_chat_source_back_to_max() {
++    use cpa_server::runtime::Selection;
++    use serde_json::json;
++    use std::time::{Duration, SystemTime};
++    let policy = Policy {
++        session_affinity: true,
++        session_affinity_ttl: Duration::from_secs(3600),
++        ..Policy::default()
++    };
++    let fixture = Fixture::new(Mode::Quota, &[json!({"priority":-1}), json!({})], policy).await;
++    let store = fixture.rt.store();
++    let pick = |bytes| {
++        let mut selection = Selection::new("claude", "claude-sonnet-5");
++        selection.session = Some("bound".into());
++        selection.generation_bytes = Some(bytes);
++        store.select(selection).unwrap().credential.id.clone()
++    };
++    assert_eq!(pick(100), "b");
++    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
++    let permit = |source| {
++        let mut max = (*store.get("a").unwrap()).clone();
++        max.metadata.insert("priority".into(), json!(1));
++        max.attributes.insert("priority".into(), "1".into());
++        max.metadata.insert("pace_transfer".into(), json!({
++            "target":"a","source":source,"checked":now,"expires":now+60,
++            "reset":now+7200, "max_bytes":1048576
++        }));
++        store.reconcile(vec![max, (*store.get("b").unwrap()).clone()]);
++    };
++    permit("wrong");
++    assert_eq!(pick(100), "b");
++    permit("b");
++    assert_eq!(pick(300_000), "b");
++    assert_eq!(pick(100), "a");
++}
++
++#[tokio::test]
++async fn pace_moves_only_a_small_bound_chat_with_a_live_permit() {
 +    use cpa_server::runtime::Selection;
 +    use serde_json::json;
 +    use std::time::{Duration, SystemTime};
@@ -104,14 +591,14 @@
 +        max.metadata.insert("priority".into(), json!(-1));
 +        max.attributes.insert("priority".into(), "-1".into());
 +        max.metadata.insert("pace_transfer".into(), json!({
-+            "target":"b", "expires":expires, "reset":reset, "max_bytes":1024
++            "source":"a","target":"b", "checked":now, "expires":expires, "reset":reset, "max_bytes":1024
 +        }));
 +        store.reconcile(vec![max, (*store.get("b").unwrap()).clone()]);
 +    };
 +    permit(now - 1, now + 300);
 +    assert_eq!(pick("one", Some(100)), "a");
 +    assert_eq!(pick("new", Some(100)), "b");
-+    permit(now + 60, now + 7200);
++    permit(now + 60, now + 46800);
 +    assert_eq!(pick("one", Some(100)), "a");
 +    permit(now + 60, now + 300);
 +    assert_eq!(pick("one", None), "a");
@@ -121,6 +608,5 @@
 +    assert_eq!(pick("one", Some(2048)), "b");
 +}
 +
-+#[tokio::test]
+ #[tokio::test]
  async fn same_round_failover_preserves_lease_counts_and_last_error() {
-     let fixture = Fixture::new(

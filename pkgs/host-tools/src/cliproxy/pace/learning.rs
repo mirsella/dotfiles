@@ -1,10 +1,65 @@
-use super::{DAY, HOUR, Pattern, Window};
+use super::{BIN, DAY, HOUR, History, Pattern, Window};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 const HORIZON: i64 = 6 * HOUR;
+
+// Record a prediction before observing its outcome. For a reset we compare
+// against the last pre-refill reading, never the first value of the next week.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Score {
+    pending: Option<(i64, Window, f64)>,
+    errors: Vec<(i64, f64)>,
+}
+
+impl Score {
+    fn check(&mut self, now: i64, current: Window, pattern: &Pattern, horizon: Option<i64>) {
+        self.errors.retain(|(at, _)| *at >= now - super::HISTORY);
+        if let Some((due, start, predicted)) = self.pending {
+            if (start.reset - current.reset).abs() > 60
+                || current.used < start.used
+                || now > due + BIN
+            {
+                self.pending = None;
+            } else if now >= due || (horizon.is_none() && due - now <= BIN) {
+                self.errors.push((now, current.used - predicted));
+                self.pending = None;
+            }
+        }
+        let due = horizon.map_or(current.reset, |h| now + h);
+        if self.pending.is_none()
+            && current.used < 100.
+            && due <= current.reset
+            && (horizon.is_some() || (HOUR..=DAY).contains(&(due - now)))
+        {
+            self.pending = Some((
+                due,
+                current,
+                (current.used + pattern.demand(now, due)).min(100.),
+            ));
+        }
+    }
+
+    fn metrics(&self) -> Value {
+        let count = self.errors.len();
+        serde_json::json!({"n":count,
+            "mae":(count>0).then(|| self.errors.iter().map(|(_,e)| e.abs()).sum::<f64>() / count as f64),
+            "last":self.errors.last().map(|(_,e)| e)})
+    }
+
+    fn buffer(&self) -> Option<f64> {
+        let mut errors: Vec<_> = self.errors.iter().map(|(_, e)| e.abs()).collect();
+        if errors.len() < 4 {
+            return None;
+        }
+        errors.sort_by(f64::total_cmp);
+        let p80 = errors[(errors.len() * 4).div_ceil(5) - 1];
+        // Four prior checks at two points keep one surprise from dominating.
+        Some(((8. + p80 * errors.len() as f64) / (errors.len() + 4) as f64).clamp(1., 8.))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Prediction {
@@ -16,6 +71,8 @@ struct Prediction {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Feedback {
+    #[serde(default)]
+    scores: [Score; 3],
     pending: Option<Prediction>,
     observed: f64,
     expected: f64,
@@ -24,6 +81,11 @@ pub(super) struct Feedback {
 }
 
 impl Feedback {
+    pub(super) fn accuracy(&self) -> Value {
+        serde_json::json!({"6h":self.scores[0].metrics(),"24h":self.scores[1].metrics(),
+            "reset":self.scores[2].metrics()})
+    }
+
     // Validate non-overlapping predictions made before seeing their outcomes.
     // Track absolute error on the corrected forecast, bias on the raw one.
     pub(super) fn adjust(&mut self, now: i64, current: Window, pattern: &mut Pattern) {
@@ -63,10 +125,14 @@ impl Feedback {
         {
             *value *= factor;
         }
+        for (score, h) in self.scores.iter_mut().zip([Some(HORIZON), Some(DAY), None]) {
+            score.check(now, current, pattern, h);
+        }
+        pattern.margin = self.scores[0].buffer().unwrap_or(2.);
+        pattern.day_margin = self.scores[1].buffer();
     }
 }
 
-const BIN: i64 = 600;
 type Counts = BTreeMap<i64, u32>;
 
 // Compare the two meters over the same stretch of a five-hour window.
@@ -132,7 +198,6 @@ impl SessionCost {
 pub(super) struct Traffic {
     last: Option<(i64, u64)>,
     pub(super) local: Counts,
-    peer: Counts,
 }
 
 #[derive(Serialize)]
@@ -142,33 +207,22 @@ pub(super) struct Split {
     seconds: i64,
     mine: f64,
     other: f64,
+    hermes: Option<f64>,
 }
 
 impl Traffic {
     pub(super) fn recent(&self, now: i64) -> u64 {
         let end = now / BIN * BIN;
-        [&self.local, &self.peer]
-            .into_iter()
-            .flat_map(|counts| counts.range(end - 2 * BIN..end))
+        self.local
+            .range(end - 2 * BIN..end)
             .map(|(_, &count)| u64::from(count))
             .sum()
-    }
-
-    pub(super) fn receive(&mut self, now: i64, counts: &[(i64, u32)]) -> bool {
-        let mut changed = false;
-        for &(at, count) in counts {
-            if (now - 7 * DAY..=now - BIN).contains(&at) && at % BIN == 0 {
-                changed |= self.peer.insert(at, count) != Some(count);
-            }
-        }
-        changed
     }
 
     // The local auth-files response already has per-login ten-minute counters.
     // Don't drain the gateway's usage queue or keep request contents.
     pub(super) fn record(&mut self, now: i64, file: &Value) {
         self.local.retain(|&t, _| t >= now - 7 * DAY);
-        self.peer.retain(|&t, _| t >= now - 7 * DAY);
         let Some(success) = file["success"].as_u64() else {
             return;
         };
@@ -206,62 +260,49 @@ impl Traffic {
         }
         self.last = Some((start, success));
     }
+}
 
+impl History {
     // The meter is account-wide. Estimate background spending during quiet
-    // intervals and subtract that rate from active ones. Only compare bins
-    // covered by both peers or by the shared gateway, in this cycle.
-    pub(super) fn split(
-        &self,
-        samples: &[(i64, Window)],
-        current: Window,
-        is_server: bool,
-    ) -> Option<Split> {
-        let reading = |t: i64| {
-            let i = samples.partition_point(|s| s.0 < t);
-            samples[i.saturating_sub(1)..]
-                .iter()
-                .take(2)
-                .min_by_key(|s| (s.0 - t).abs())
-                .filter(|s| (s.0 - t).abs() <= 210 && (s.1.reset - current.reset).abs() <= 60)
-                .map(|s| s.1.used)
-        };
-        let mut spend = [0.; 2];
-        let mut bins = [0; 2];
+    // intervals and subtract that rate from active ones in the same cycle.
+    pub(super) fn split(&self, current: Window, hermes: Option<&Counts>) -> Option<Split> {
+        let mut spend = [0.; 4];
+        let mut bins = [0; 4];
         let mut from = None;
         let mut until = 0;
-        for (&t, &n) in &self.local {
-            let active = if is_server {
-                n > 0
-            } else {
-                let Some(&peer) = self.peer.get(&t) else {
-                    continue;
-                };
-                n > 0 || peer > 0
-            };
-            let (Some(a), Some(b)) = (reading(t), reading(t + BIN)) else {
+        for (&t, &n) in &self.traffic.local {
+            let Some((a, b)) = self.pair(t, t + BIN) else {
                 continue;
             };
-            if b < a || b >= 100. {
+            if (a.reset - current.reset).abs() > 60
+                || (b.reset - current.reset).abs() > 60
+                || b.used >= 100.
+            {
                 continue;
             }
-            let active = usize::from(active);
-            spend[active] += b - a;
+            let bot = hermes.is_some_and(|h| h.contains_key(&t));
+            let active = usize::from(n > 0) + 2 * usize::from(bot);
+            spend[active] += b.used - a.used;
             bins[active] += 1;
             from.get_or_insert(t);
             until = t + BIN;
         }
-        let seconds = (bins[0] + bins[1]) * BIN;
-        let total = spend[0] + spend[1];
-        if bins[0] < 6 || seconds < 6 * HOUR || total < 1. || (1..6).contains(&bins[1]) {
+        let seconds = bins.iter().sum::<i64>() * BIN;
+        let total = spend.iter().sum::<f64>();
+        if bins[0] < 6 || seconds < 6 * HOUR || total < 1. || (1..6).contains(&(bins[1] + bins[3]))
+        {
             return None;
         }
-        let mine = (spend[1] - spend[0] * bins[1] as f64 / bins[0] as f64).max(0.);
+        // Simultaneous traffic cannot be assigned reliably. Leave it in rest.
+        let above_idle = |i: usize| (spend[i] - spend[0] * bins[i] as f64 / bins[0] as f64).max(0.);
+        let mine = above_idle(1);
         Some(Split {
             from: from?,
             until,
             seconds,
             mine,
             other: total - mine,
+            hermes: hermes.map(|_| above_idle(2)),
         })
     }
 }
@@ -306,41 +347,37 @@ mod tests {
     }
 
     #[test]
-    fn background_requires_both_hosts_and_subtracts_concurrent_use() {
-        let mut traffic = Traffic::default();
+    fn background_requires_covered_bins_and_subtracts_concurrent_use() {
         let meter = |i: i64| Window {
             used: i as f64 * 0.1 + (i / 2) as f64 * 0.3,
             reset: 7 * DAY,
         };
-        let samples: Vec<_> = (0..=48).map(|i| (i * BIN, meter(i))).collect();
-        traffic.local = (0..48).map(|i| (i * BIN, 0)).collect();
-        assert!(traffic.split(&samples, meter(48), false).is_none());
-        let peer: Vec<_> = (0..48).map(|i| (i * BIN, (i % 2) as u32)).collect();
-        assert!(traffic.receive(48 * BIN, &peer));
-        assert!(!traffic.receive(48 * BIN, &peer));
-        assert_eq!(traffic.recent(48 * BIN), 1);
-        let split = traffic.split(&samples, meter(48), false).unwrap();
-        assert!((split.mine - 7.2).abs() < 0.001);
-        assert!((split.other - 4.8).abs() < 0.001);
-        let server = Traffic {
-            local: traffic.peer.clone(),
+        let mut h = History {
+            samples: (0..=48).map(|i| (i * BIN, meter(i))).collect(),
             ..Default::default()
         };
-        assert_eq!(
-            server.split(&samples, meter(48), true).unwrap().mine,
-            split.mine
-        );
+        assert!(h.split(meter(48), None).is_none());
+        h.traffic.local = (0..48).map(|i| (i * BIN, (i % 2) as u32)).collect();
+        assert_eq!(h.traffic.recent(48 * BIN), 1);
+        let split = h.split(meter(48), None).unwrap();
+        assert!((split.mine - 7.2).abs() < 0.001);
+        assert!((split.other - 4.8).abs() < 0.001);
+        let bot = BTreeMap::from([(BIN, 1)]);
+        let overlap = h.split(meter(48), Some(&bot)).unwrap();
+        assert!(overlap.mine < split.mine);
+        assert_eq!(overlap.hermes, Some(0.));
+        h.traffic.local.values_mut().for_each(|n| *n = 0);
+        let alone = h.split(meter(48), Some(&bot)).unwrap();
+        assert!(alone.hermes.unwrap() > 0.);
         assert!(
-            traffic
-                .split(
-                    &samples,
-                    Window {
-                        used: 0.,
-                        reset: 14 * DAY
-                    },
-                    false
-                )
-                .is_none()
+            h.split(
+                Window {
+                    used: 0.,
+                    reset: 14 * DAY
+                },
+                None
+            )
+            .is_none()
         );
     }
 
@@ -349,6 +386,9 @@ mod tests {
         let mut feedback = Feedback::default();
         let mut run = |t, used, reset| {
             let mut p = Pattern {
+                workload: None,
+                margin: 2.,
+                day_margin: None,
                 daily: 24.,
                 hourly: [1.; 24],
                 weekend: Some([1.; 24]),
@@ -362,5 +402,44 @@ mod tests {
         assert!(daily > 24. && n == 1 && error == 3.);
         assert_eq!(run(2 * HORIZON, 100., 7 * DAY).1, 1);
         assert_eq!(run(3 * HORIZON, 2., 14 * DAY).1, 1);
+    }
+
+    #[test]
+    fn scores_only_mature_forecasts_and_bounds_the_reserve() {
+        let p = Pattern {
+            workload: None,
+            daily: 24.,
+            seconds: DAY,
+            hourly: [1.; 24],
+            weekend: None,
+            margin: 2.,
+            day_margin: None,
+        };
+        let mut s = Score::default();
+        let mut reset = Score::default();
+        let week = |used| Window {
+            used,
+            reset: DAY + HOUR,
+        };
+        for i in 0..=4 {
+            s.check(i * HORIZON, week(i as f64 * 20.), &p, Some(HORIZON));
+            if i < 4 {
+                assert_eq!(s.buffer(), None);
+            }
+        }
+        assert_eq!(s.buffer(), Some(8.));
+        reset.check(DAY, week(80.), &p, None);
+        reset.check(DAY + HOUR - 100, week(83.), &p, None);
+        assert_eq!(reset.metrics()["last"], 2.);
+        reset.check(
+            DAY + HOUR,
+            Window {
+                used: 0.,
+                reset: 8 * DAY,
+            },
+            &p,
+            None,
+        );
+        assert_eq!(reset.metrics()["n"], 1);
     }
 }

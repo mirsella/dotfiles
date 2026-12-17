@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { promisify } from "node:util";
 // turn, the session moves to the matching Claude subscription model. The subscription only serves Claude
 // Code, so the fallback is OpenCode's claude-agent driver; grant requests must never pass as Claude Code.
 //
-// A turn starts on the grant only while the credit left covers 90% of its model's recent grant turns. The
+// Reserve the 90th percentile of recent turn costs, or the median when Predator predicts expiring credit. The
 // credit left is CodexBar's last Claude Console balance minus what grant turns spent since that read and a
 // reserve for each turn in progress, so turns that start together don't count on the same credit. A turn
 // that still runs out is refused, moves, and retries its step on the subscription. A retried step reloads
@@ -76,6 +77,16 @@ function subscriptionModel(model: { id: string; variant?: string }) {
 }
 
 const run = promisify(execFile);
+const home = () => process.env.HOME || homedir();
+const gateway = () => existsSync(join(home(), ".cliproxy-rs/gateway.json"));
+
+// Keep the device bearer in host-tools. Only opaque turn IDs and costs leave this process.
+async function coordinate(action: string, id: string, ...amounts: number[]) {
+  const { stdout } = await run(join(home(), ".nix-profile/bin/host-tools"), ["cliproxy", "grant", action, id, ...amounts.map(String)], {
+    timeout: 4000,
+  });
+  return JSON.parse(stdout);
+}
 
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/anthropic-grant-fallback");
 
@@ -110,9 +121,16 @@ async function readJSON(name: string): Promise<any> {
   }
 }
 
+async function balances() {
+  const [local, shared] = await Promise.all([readJSON("credit.json"), readJSON("shared.json")]);
+  const [credit] = [local, shared?.credit]
+    .filter((c): c is Credit => [c?.left, c?.total, c?.checkedAt].every(Number.isFinite) && c.checkedAt <= Date.now() + 30_000)
+    .sort((a, b) => b.checkedAt - a.checkedAt);
+  return { credit, shared };
+}
+
 async function storedCredit(): Promise<Credit | undefined> {
-  const credit = await readJSON("credit.json");
-  return [credit?.left, credit?.total, credit?.checkedAt].every(Number.isFinite) ? credit : undefined;
+  return (await balances()).credit;
 }
 
 async function lastRefusal(): Promise<Refusal | undefined> {
@@ -134,8 +152,7 @@ async function recordTurnCost(modelID: string, cost: number) {
 }
 
 // The nearest-rank percentile: the smallest value that at least `percent` of the values stay within.
-function percentile(values: number[], percent: number) {
-  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+function percentile(sorted: number[], percent: number) {
   return sorted.length === 0 ? 0 : sorted[Math.ceil((percent * sorted.length) / 100) - 1];
 }
 
@@ -151,10 +168,7 @@ async function pendingSpend(since: number, now: number) {
       .filter((name) => name.startsWith("turn-"))
       .map(async (name) => {
         const turn = await readJSON(name);
-        const amount =
-          turn?.finishedAt >= since ? turn.spent
-          : now - turn?.startedAt < abandonedTurnMs ? turn.reserve
-          : undefined;
+        const amount = turn?.finishedAt >= since ? turn.spent : now - turn?.startedAt < abandonedTurnMs ? turn.reserve : undefined;
         if (Number.isFinite(amount)) return amount as number;
         await rm(join(stateDir(), name), { force: true });
         return 0;
@@ -166,7 +180,7 @@ async function pendingSpend(since: number, now: number) {
 async function readCredit(): Promise<Credit> {
   // Taken before the read, so a refusal or a finished turn during it still counts as newer than the balance.
   const checkedAt = Date.now();
-  // Home Manager installs the pinned CLI here; the Pace widget runs the same "$HOME/.local/bin/codexbar".
+  // Keep the native balance probe available offline or between shared readings.
   const codexbar = join(process.env.HOME || homedir(), ".local/bin/codexbar");
   // A failed read exits 1 and gives the reason in the JSON output.
   const stdout = await run(codexbar, ["usage", "--provider", "claudeplatform", "--format", "json"], { timeout: 30_000 }).then(
@@ -237,24 +251,35 @@ async function notifyUnreadable(error: unknown) {
 // Starts a turn on this grant model by writing its record with the model's reserve, unless it should start
 // on the subscription; then also returns why. A process claims one turn at a time, so turns that start
 // together see each other's reserve. A model with nowhere to move starts on the grant regardless.
-function claimTurn(record: string, modelID: string, now: number, movable: boolean): Promise<{ reserve: number; hold?: Hold }> {
+type Claim = { reserve: number; hold?: Hold; ticket?: string };
+function claimTurn(record: string, modelID: string, now: number, movable: boolean): Promise<Claim> {
   const state = shared();
   const claim = state.claims.then(async () => {
-    const [credit, refusal, costs] = await Promise.all([storedCredit(), lastRefusal(), turnCosts()]);
+    const [{ credit, shared }, refusal, costs] = await Promise.all([balances(), lastRefusal(), turnCosts()]);
     const checkedAt = credit?.checkedAt ?? Number.NEGATIVE_INFINITY;
     const refusedAt = refusal?.at ?? Number.NEGATIVE_INFINITY;
     if (now - state.attemptedAt >= creditRefreshMs && (now - checkedAt >= creditRefreshMs || refusedAt > checkedAt)) refreshCredit();
     // Also prunes records that no longer count, even while no balance decides.
     const pending = await pendingSpend(Math.max(checkedAt, now - creditTrustMs), now);
-    const reserve = percentile(costs[modelID] ?? [], coveredPercent);
+    // Only the other workstation's sample is shared. Never persist it in
+    // costs.json, which goes back to Predator on the next timer tick.
+    const peer = shared?.peer?.[modelID];
+    const recent = now - shared?.at * 1000 < creditTrustMs && Array.isArray(peer) ? peer : [];
+    const samples = [...(costs[modelID] ?? []), ...recent].filter(Number.isFinite).sort((a, b) => a - b);
+    let reserve = percentile(samples, coveredPercent);
+    const median = percentile(samples, 50);
+    const central = movable && gateway();
+    const current = credit && checkedAt > refusedAt && now - checkedAt < creditTrustMs;
+    const free = current ? credit.left - pending : Infinity;
     const renewed = credit !== undefined && checkedAt > refusedAt && credit.left > (refusal?.left ?? 0);
     let hold: Hold | undefined;
     if (now - refusedAt < refusalHoldMs && !renewed)
       hold = { summary: "Anthropic grant out of credit", reason: `ran out of credit ${Math.round((now - refusedAt) / 60_000)} min ago` };
     // A balance from before the last refusal decides nothing.
-    else if (credit !== undefined && checkedAt > refusedAt && now - checkedAt < creditTrustMs) {
-      const free = credit.left - pending;
-      if (free <= 0 || free < reserve)
+    else if (current) {
+      // Predator may choose the median for expiring credit. The local balance
+      // still protects against a newer refusal or spending not yet synced.
+      if (free <= 0 || free < (central ? median : reserve))
         hold = {
           summary: "Anthropic grant credit low",
           reason:
@@ -264,9 +289,31 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
         };
     }
     if (hold !== undefined && movable) return { reserve, hold };
-    if (hold !== undefined) console.warn(`[grant-fallback] ${grant}/${modelID} ${hold.reason}; it has no subscription model, so the turn stays on the grant`);
-    await writeState(record, JSON.stringify({ startedAt: now, reserve } satisfies TurnRecord));
-    return { reserve };
+    if (hold !== undefined)
+      console.warn(`[grant-fallback] ${grant}/${modelID} ${hold.reason}; it has no subscription model, so the turn stays on the grant`);
+    let ticket: string | undefined;
+    if (central) {
+      const id = randomUUID().replaceAll("-", "");
+      try {
+        const reply = await coordinate("reserve", id, reserve, median);
+        if (typeof reply.hold === "string") return { reserve, hold: { summary: "Anthropic grant unavailable", reason: reply.hold } };
+        if (!Number.isFinite(reply.reserve) || reply.reserve <= 0) throw new Error("Invalid Predator reservation");
+        reserve = reply.reserve;
+        ticket = id;
+        if (free < reserve) {
+          await coordinate("settle", id, 0);
+          return { reserve, hold: { summary: "Anthropic grant credit low", reason: "has too little local credit left" } };
+        }
+      } catch (error) {
+        console.warn("[grant-fallback] Could not reserve shared credit, using the matching subscription", error);
+        return { reserve, hold: { summary: "Anthropic grant unavailable", reason: "could not reserve shared credit" } };
+      }
+    }
+    await writeState(record, JSON.stringify({ startedAt: now, reserve } satisfies TurnRecord)).catch((error) => {
+      if (!ticket) throw error;
+      console.error("[grant-fallback] Reservation is tracked only on Predator", error);
+    });
+    return { reserve, ticket };
   });
   state.claims = claim.catch(() => {});
   return claim;
@@ -305,17 +352,22 @@ const running = (time: object) => {
   return busy !== undefined && busy > (idle ?? -1);
 };
 
-const finishRecord = (record: string, spent: number) =>
-  writeState(record, JSON.stringify({ finishedAt: Date.now(), spent } satisfies TurnRecord)).catch((error) =>
+async function finishRecord(record: string, spent: number, ticket?: string) {
+  await writeState(record, JSON.stringify({ finishedAt: Date.now(), spent } satisfies TurnRecord)).catch((error) =>
     console.error(`[grant-fallback] Could not finish ${join(stateDir(), record)}`, error),
   );
+  if (ticket)
+    await coordinate("settle", ticket, spent).catch((error) =>
+      console.warn("[grant-fallback] Shared reservation will expire automatically; settlement failed", error),
+    );
+}
 
 export default Plugin.define({
   id: "local.anthropic-grant-fallback",
   async setup(ctx) {
     // Grant turns in progress by session: each one's record and reserve, and the session's model and cost
     // when it started.
-    type Turn = { record: string; reserve: number; model: string; cost: number; startedAt: number };
+    type Turn = { record: string; reserve: number; ticket?: string; model: string; cost: number; startedAt: number };
     const turns = new Map<string, Turn>();
     let disposed = false;
 
@@ -334,7 +386,7 @@ export default Plugin.define({
       } catch (error) {
         console.error(`[grant-fallback] Could not record the cost of a ${grant}/${turn.model} turn`, error);
       }
-      await finishRecord(turn.record, spent);
+      await finishRecord(turn.record, spent, turn.ticket);
     }
 
     // Starts a turn for a session on a grant model, or moves the session to the subscription when the credit
@@ -342,16 +394,16 @@ export default Plugin.define({
     async function begin(sessionID: string, current: { providerID: string; id: string; variant?: string }, cost: number, startedAt: number) {
       const model = subscriptionModel(current);
       const record = `turn-${startedAt}-${sessionID}-${randomUUID().slice(0, 8)}.json`;
-      const { reserve, hold } = await claimTurn(record, current.id, startedAt, model !== undefined).catch((error) => {
+      const { reserve, hold, ticket } = await claimTurn(record, current.id, startedAt, model !== undefined).catch((error): Claim => {
         console.error("[grant-fallback] Could not check the grant's credit", error);
-        return { reserve: 0, hold: undefined };
+        return { reserve: 0, hold: gateway() && model ? { summary: "Anthropic grant unavailable", reason: "could not check credit" } : undefined };
       });
       // Another prompt of the session started its turn meanwhile, and this one joins it.
       const joined = turns.has(sessionID);
       if (hold === undefined || model === undefined) {
         // An unloaded plugin can't follow the turn, so it counts its reserve until the next balance read.
-        if (joined || disposed) await finishRecord(record, joined ? 0 : reserve);
-        else turns.set(sessionID, { record, reserve, model: current.id, cost, startedAt });
+        if (joined || disposed) await finishRecord(record, joined ? 0 : reserve, ticket);
+        else turns.set(sessionID, { record, reserve, ticket, model: current.id, cost, startedAt });
         return;
       }
       if (joined) return;
@@ -378,7 +430,10 @@ export default Plugin.define({
         if (current?.providerID === grant) await begin(event.sessionID, current, cost, Date.now());
       } catch (error) {
         // Failing the hook would fail the user's prompt.
-        console.error(`[grant-fallback] Could not check a prompt of ${event.sessionID} against the grant's credit; it runs on its current model`, error);
+        console.error(
+          `[grant-fallback] Could not check a prompt of ${event.sessionID} against the grant's credit; it runs on its current model`,
+          error,
+        );
       }
     });
 
@@ -457,7 +512,11 @@ export default Plugin.define({
             .catch((error) => console.error(`[grant-fallback] Could not check an execution of ${sessionID} against the grant's credit`, error));
           continue;
         }
-        if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed" && event.type !== "session.execution.interrupted")
+        if (
+          event.type !== "session.execution.succeeded" &&
+          event.type !== "session.execution.failed" &&
+          event.type !== "session.execution.interrupted"
+        )
           continue;
         const turn = turns.get(event.data.sessionID);
         // An event from before the turn started belongs to an earlier turn that a prompt already ended.
@@ -474,7 +533,7 @@ export default Plugin.define({
       controller.abort();
       const lost = [...turns.values()];
       turns.clear();
-      await Promise.all(lost.map((turn) => finishRecord(turn.record, turn.reserve)));
+      await Promise.all(lost.map((turn) => finishRecord(turn.record, turn.reserve, turn.ticket)));
     };
   },
 });

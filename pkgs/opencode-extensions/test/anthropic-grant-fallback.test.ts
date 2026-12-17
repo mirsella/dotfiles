@@ -189,6 +189,32 @@ const opus = { providerID: "anthropic-grant", id: "claude-opus-5-5", variant: "x
 const haiku = { providerID: "anthropic-grant", id: "claude-haiku-5-5", variant: "low" };
 const sonnet = { providerID: "anthropic-grant", id: "claude-sonnet-5-5" };
 const movedOpus = { providerID: "claude-agent", id: "opus", variant: "xhigh" };
+test("Predator reserves an opaque ticket, settles actual cost and refuses a competing turn", async () => {
+  const home = process.env.HOME!;
+  await mkdir(join(home, ".cliproxy-rs"));
+  await writeFile(join(home, ".cliproxy-rs/gateway.json"), '{"predator":true}');
+  await mkdir(join(home, ".nix-profile/bin"), { recursive: true });
+  await writeFile(
+    join(home, ".nix-profile/bin/host-tools"),
+    `#!/bin/sh
+echo "$@" >> "$HOME/claims"
+if [ "$3" = settle ]; then echo '{"settled":true}'
+elif [ -e "$HOME/taken" ]; then echo '{"hold":"credit reserved on laptop"}'
+else touch "$HOME/taken"; echo '{"reserve":2}'; fi
+`,
+    { mode: 0o755 },
+  );
+  await writeState("costs.json", { [opus.id]: [2, 2, 6] });
+  await writeState("credit.json", { checkedAt: Date.now(), left: 5, total: 200 });
+  const { prompt, finish } = await fixture();
+  expect(await prompt(opus)).toEqual(opus);
+  expect(await prompt(opus, "ses_2")).toEqual(movedOpus);
+  await finish(1.25);
+  const [a, b, c] = (await readFile(join(home, "claims"), "utf8")).trim().split("\n");
+  expect(a).toMatch(/^cliproxy grant reserve [a-f0-9]{32} 6 2$/);
+  expect(b).not.toBe(a);
+  expect(c).toBe(`cliproxy grant settle ${a.split(" ")[3]} 1.25`);
+});
 const exhausted = [
   { type: "provider.quota", message: "Your credit balance is too low", status: 402 },
   {
@@ -266,6 +292,23 @@ test("turns start on the subscription once the credit left covers less than 90% 
   expect(await notifications()).toEqual([
     "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $8.99 more, but 90% of its recent turns cost up to $9.00, so its turns start on claude-agent/opus until the credit renews.",
   ]);
+});
+
+test("Predator shares the newest balance and peer costs without copying them into local history", async () => {
+  const { prompt } = await fixture();
+  const now = Date.now();
+  await writeState("costs.json", { [opus.id]: [1] });
+  await writeState("credit.json", { left: 20, total: 200, checkedAt: now - 1000 });
+  await writeState("shared.json", {
+    credit: { left: 4, total: 200, checkedAt: now },
+    peer: { [opus.id]: [6] },
+    at: Math.floor(now / 1000),
+  });
+  expect(await prompt(opus)).toEqual(movedOpus);
+  expect(await readState("costs.json")).toEqual({ [opus.id]: [1] });
+  await writeState("credit.json", { left: 9, total: 200, checkedAt: now + 1 });
+  setSystemTime(now + 2);
+  expect(await prompt(opus, "ses_2")).toEqual(opus);
 });
 
 test("turns in progress reserve credit, and finished ones count what they spent until the next balance read", async () => {

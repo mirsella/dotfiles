@@ -78,10 +78,7 @@ T3 launches its own OpenCode server for providers without `serverUrl`.
 The drop-in installed by `bootstrap-agent-tools` sets their `OPENCODE_CONFIG`
 to the packaged config before every T3 service start. It hides native
 scheduling, delegation, and session/worktree tools in T3. Standalone OpenCode
-keeps those tools and owns the shared queue. The packaged config also
-rewrites T3's "every re-check is a new `delegate_task`" rule so review
-re-checks continue the same reviewer thread; the plugin warns in OpenCode's
-log when T3 changes that sentence. Use a separate provider instance
+keeps those tools and owns the shared queue. Use a separate provider instance
 for external servers. After manually running bootstrap, run
 `systemctl --user daemon-reload`. The first activation needs a full T3 service
 restart when work is idle; an in-app update alone does not run the hook.
@@ -104,8 +101,7 @@ When a repository update adds new portable fields, rebuild the `t3-settings`
 helper before running `chezmoi apply` with the updated bundle.
 
 Capture writes a version 2 snapshot of all allowlisted persisted values,
-including explicit `false` and `null`. Empty maps are omitted, since apply
-treats them like absent keys. Apply resets omitted managed keys to
+including explicit `false` and `null`. Apply resets omitted managed keys to
 the destination T3 server's defaults. This also syncs switches that T3 turns
 off by deleting their saved value, rather than leaving an older machine's
 enabled setting untouched. Unknown fields and device-local exclusions stay
@@ -261,7 +257,7 @@ uses the native package updater.
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins` and native MCP, permission and provider settings. OpenCode
 and T3 default to GPT-6.3 Astra High on the ChatGPT subscription through
-Sleev and [CLIProxy](#cliproxy). Without the `codex-enabled` marker, Sleev
+Sleev and [CLIProxy](#cliproxy). In local mode, Sleev
 matches the local login: Sign in with ChatGPT on `main` and Codex browser
 on `laptop`.
 Keep OpenAI API keys out of this route: a project spend limit cannot restrict
@@ -283,6 +279,13 @@ The `anthropic-grant-fallback` plugin moves grant sessions to the matching
 `claude-agent` model when the promotional credit, read through CodexBar, can't
 cover a turn or the grant refuses a request for lack of credit. Its state is in
 `~/.local/state/opencode/anthropic-grant-fallback/`.
+Grant requests still go directly to Anthropic. In Predator mode each
+workstation shares the balance, expiration and its last 25 turn costs per
+model every five minutes. The plugin uses the newer of the local and shared
+balances and estimates turn cost from both machines. Predator reserves
+credit for each turn and replaces the estimate with its actual cost until
+the next balance reading. Only an opaque ticket and dollar amounts cross
+the network for a reservation. Grant refusals stay local.
 
 Sleev's v2 setup leaves automatic compaction at its default.
 Terminal plugins use absolute file URLs because native CLI plugin paths resolve
@@ -496,62 +499,91 @@ write tools also require interactive approval from the MCP client.
 
 ### CLIProxy
 
-#### Predator pilot
+#### Predator
 
 Predator runs a separate system service on `127.0.0.1:8317`. It has its own
 `cliproxy` user, private state in `/var/lib/cliproxy/.cliproxy-rs`, separate
 main and laptop client keys, and a management key that stays on the server.
 `cliproxy-health.timer` checks the local listener every minute. A failed
 probe retries before restarting the gateway and notifying the operator.
-`cliproxy-pace.timer` collects quotas and updates priority once the linked
-Max credential exists. It does not exchange preferences with the desktops.
+`cliproxy-logins.timer` checks the three renewable logins hourly. Predator
+emails the operator if a login is missing, disabled or still hasn't renewed
+within two hours of Claude expiry or 24 hours of Codex expiry. The check
+doesn't restart the gateway or send account names.
+Once the linked Max credential exists, `cliproxy-pace.timer` runs
+`host-tools cliproxy server collect` every minute. One credential listing serves both
+the meter check and routing decision. A manual edit during a slow poll wins.
+The separate Hermes counter runs every five minutes.
 
-During the pilot, leave the production logins and refresh timers on their
-current hosts. Test with short-lived access credentials only. Never copy a
-refresh grant while another process can rotate it. The listener health check
+Predator owns the renewable Max, Ultra and ChatGPT logins. A workstation's
+native login is independent. Never copy a refresh grant while another
+process can rotate it. The listener health check
 doesn't test subscription availability. Systemd waits five seconds before
 restarting a crashed gateway. An interrupted stream cannot resume from its
 last token. Check the client transcript and any tool results before retrying.
 
 For centralized Pace, Caddy forwards `/pace/v1/` on `mirsella.mooo.com`
 to `cliproxy-pace-api` over a Unix socket. `GET /pace/v1/report` returns
-the current account-matched snapshot. After a 429, `GET /pace/v1/claude-reset`
+the current account-matched snapshot with gzip when supported. After a 429, `GET /pace/v1/claude-reset`
 checks Max's live quota if the gateway lacks a five-hour rejection header.
 `PUT /pace/v1/routing` takes one
-field, e.g. `{"mode":"auto"}`, and applies it to the local gateway on
+field, e.g. `{"mode":"paced-reset"}`, and applies it to the gateway on
 Predator. Neither inference nor CLIProxy management is exposed by this route.
 Use short HTTPS requests: a persistent SSH tunnel or an open connection on
 443 can keep the [nightly upgrade](rebuild.md#rebuild) waiting.
 
+Run `host-tools cliproxy t3` on each workstation after provisioning or
+rotating its Pace key. It checks `GET /pace/v1/t3`, installs a read-only
+HTTP source in T3 and enables usage in thread details. The device-specific
+feed key can't change routing, read the full report or update grant data.
+T3 sees the same current quota windows as Pace, even if a workstation
+switches to native logins. These meters always describe Predator.
+
 #### Choosing a gateway
 
-Activate Home Manager before applying the three client templates with
-Chezmoi. With `gateway` installed, those templates point Sleev at the
-workstation's selector (`127.0.0.1:18317`). Open new clients to pick up the
-templates. Existing clients configured for port 8317 still go directly to
-local CLIProxy. The selector defaults to local and reads `gateway.json`
-under `~/.cliproxy-rs` for each request.
+Activate Home Manager and apply the three client templates with Chezmoi.
+Without `~/.cliproxy-rs/gateway.json`, Claude Code, Codex and OpenCode use
+their own provider logins through Sleev. Local mode has no CLIProxy,
+account selection or shared quota controls. In Predator mode Sleev sends
+requests through a local relay on `127.0.0.1:18317`.
 
 On the workstation being cut over, provision two private files (mode 0600)
 under `~/.cliproxy-rs`. Use the matching device's `pace-main.key` or
 `pace-laptop.key` as `pace-api-key`. Use `CLIPROXY_CLIENT_KEY` for main
 or `CLIPROXY_LAPTOP_KEY` for laptop from the server's `keys.env` as
 `predator-key`. Copy only the individual value, never the management key.
-Both backends need their own working provider logins.
 
 ```sh
-gateway status     # current selection and local selector availability
-gateway predator   # check models and current Max, Ultra and OpenAI meters
-gateway local      # check local models and switch back without reaching Predator
+host-tools cliproxy --help
+host-tools cliproxy status     # show the route, shared limits and native logins
+host-tools cliproxy predator   # verify models and meters, then switch
+host-tools cliproxy local      # use native logins, even when Predator is offline
 ```
 
-Each switch affects future requests and Pace reads. It neither restarts a
-client nor moves an open stream. A failed check leaves the choice intact.
-Predator mode disables workstation peer sync, even on API errors. Local
-mode restores it. Neither mode transfers OAuth ownership. The local T3
-management panel continues to show the local gateway.
+`status` checks the relay and Predator, even when local is selected.
+If it can't verify Predator's model catalog over HTTPS, it checks CLIProxy's
+`/healthz` on Predator over SSH. A healthy listener can still sit behind an
+HTTP 401. To switch, the workstation needs authenticated access to the
+models and current Max, Ultra and Codex meters. In local mode, Predator
+being offline doesn't make `status` fail. Check native logins in each app.
 
-The selector replaces client authentication with the selected gateway key.
+The switch checks for unapplied edits, then renders only the three managed
+client files. Reopen clients after switching. A failed check leaves the
+choice intact.
+
+To prepare a native Ultra login while using Predator, run
+`host-tools cliproxy login claude`, choose the Ultra account in the
+browser and check for Ultra (20×) in `host-tools cliproxy status`.
+For Codex run `host-tools cliproxy login codex`. These commands start the
+official clients without the gateway overrides so they use the native
+credential store. They leave the route and Predator's accounts alone.
+OpenCode has its own `opencode auth login`.
+
+The relay replaces client authentication with the workstation's Predator key.
+It streams plain uploads through zstd when they are at least
+32 KiB or have no declared length. Already encoded bodies pass
+through unchanged. The gateway checks affinity and transfer size against
+the decoded request. Upgrade the server before installing the new selector.
 Caddy forwards only model discovery, Messages, token counts, Responses and
 compact Responses under `/inference/`. On a refused connection it can wait
 up to 12 seconds for the gateway to listen before sending a generation.
@@ -559,7 +591,7 @@ There is no automatic switch or replay after a stream starts.
 
 #### Direct recovery
 
-`codex-direct` and `claude-direct` bypass Sleev and both gateways. They use
+`codex-direct` and `claude-direct` bypass Sleev and CLIProxy. They use
 the native logins for one new session without changing running clients or their settings.
 They require a working native login and available quota. Neither command
 redirects a running T3 or OpenCode session. Before installing the wrappers:
@@ -569,51 +601,12 @@ env -u HTTPS_PROXY -u https_proxy -u OPENAI_BASE_URL -u OPENAI_API_KEY -u CODEX_
 env -u HTTPS_PROXY -u https_proxy -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN ~/.local/bin/claude --setting-sources ''
 ```
 
-#### Workstations
+#### Shared routing
 
-On main and laptop, `cliproxy.service` starts at login. Open
-[Machine Room](http://localhost/) or the [dashboard](http://localhost/cliproxy/)
-on that workstation. Proton Pass stores the dashboard password under
-`CLIProxy – main & laptop`. Each machine has its own client key, OAuth
-sessions and routing state in `~/.cliproxy-rs`. The service creates keys and
-`config.yaml` on first start, then preserves dashboard edits.
-
-To link an existing Claude Code login, run
-`host-tools cliproxy-sync-claude --link howard` once per machine.
-`cliproxy-claude.timer` copies the access token every two minutes if it
-changed. Claude Code owns the refresh token. Remove `auth/claude-native.json`
-from the CLIProxy directory to unlink it before changing the native login.
-Use **Connect account** for additional subscriptions on each machine. Set
-the credential note to the name you want in [Pace](workstation.md#pace).
-
-Check `host-tools pace` for each account's limits. T3 reads
-the same gateway through its local CLIProxy usage source. Its management
-key stays out of portable settings. To enable Claude routing after sign-in:
-
-```sh
-touch ~/.cliproxy-rs/claude-enabled
-chezmoi apply ~/.claude/settings.json ~/.config/opencode/opencode.jsonc
-```
-
-Restart running Claude sessions. Claude Code's hosted claude.ai connectors
-are unavailable when it uses the gateway token.
-
-To link Codex CLI and OpenCode to the same ChatGPT subscription on each
-machine, sign into Codex with ChatGPT first, then run:
-
-```sh
-host-tools cliproxy-sync-codex --link
-touch ~/.cliproxy-rs/codex-enabled
-chezmoi apply ~/.codex/config.toml ~/.config/opencode/opencode.jsonc
-```
-
-`cliproxy-codex.timer` checks the native login every five minutes and asks
-Codex to renew it within 12 hours of expiry. Only Codex holds the refresh
-token. Remove `~/.cliproxy-rs/auth/codex-native.json` before changing accounts.
-Both clients use streaming HTTP Responses through Sleev. OpenCode keeps its
-OAuth login for model discovery and sends the local client key in `x-api-key`.
-To return either provider to the original Sleev route, remove its `-enabled`
-marker and repeat the corresponding `chezmoi apply` command.
+`host-tools cliproxy pace` shows Predator's subscription limits. OpenCode and Codex
+use streaming HTTP Responses through Sleev. OpenCode keeps its OAuth login
+for model discovery and sends the relay key in `x-api-key`. Claude Code's
+hosted claude.ai connectors are unavailable with a gateway token.
 
 Both Claude clients send requests through Sleev to an explicit CLIProxy URL.
 Sleev's named Anthropic route adds `thinking.block_binding`, which failed
@@ -625,57 +618,62 @@ and warm up to eight times at 275-second intervals, covering about 42
 minutes. Neither case needs more than an hour of idle affinity. CLIProxy
 keeps sessions and subagents on the same ready account. For new
 conversations, choose a Claude policy in the
-[Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
-with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
-effect immediately and persists in `~/.cliproxy-rs/claude-routing.json`.
-In local peer mode the laptop starts a two-way SSH sync every minute. Changing the mode or
-turning sync back on triggers an immediate exchange from either host.
-The receiving gateway applies the choice on its next minute tick.
-The newest edit wins, including after a disconnection. The two hosts also
-exchange hourly quota readings and ten-minute success counts for matching
-accounts and plans to estimate your share of usage. `--sync false` disables
-both imports and exports. `--sync true` enables them. `--export` prints the
-shared mode, timestamp and host, or `null` when sync is off.
+[Pace popup](workstation.md#pace) or run `host-tools cliproxy route`
+with `paced-reset` (default), `max-first` or `ultra-first`. The choice
+takes effect on Predator immediately for both workstations. Predator saves
+it in `/var/lib/cliproxy/.cliproxy-rs/claude-routing.json`.
 
-`cliproxy-route-claude.timer` reapplies the policy locally each minute.
-Auto sends new chats to Max by default. It reserves the higher of forecast
-and steady Ultra demand until Ultra's final hour, plus two percentage points.
-It spends any surplus when Ultra resets within 24 hours or Max runs more
-than five points ahead of its five-hour pace (over 45% used after two hours).
-Ultra takes priority in its last hour. If only one account is available,
-it takes new chats.
+`paced-reset` favors the earlier reset when both plans can last until
+their final hour. It budgets the next hour of personal work on each plan.
+Ultra also needs room for other users and work Max can't cover. Its error
+margin tapers off over the six hours before the final hour. If one plan
+falls behind, new chats go to the other. If both fall behind, Pace compares
+the shortfall per hour left. Without enough joint history it uses Max first
+when both are behind.
 
-Only Auto can override a ready Max binding. In Ultra's final hour, if at
-least one weekly point looks likely to expire unused, the timer gives
-CLIProxy a transfer permit for up to 90 seconds. It expires by reset or
-when the reading is six minutes old. The local scheduler patch can move
-one chat per minute per gateway on its next generation request. It skips
-retries, forks and subagents. To limit cache rebuilds it accepts requests
-up to 256 KiB, or 1 MiB with at least three points to spare. Request size
-is a proxy for cache cost. Auto never moves a ready Ultra chat back to Max.
+With recent calls on the source plan, Paced reset can move a chat either
+way. Between one and twelve hours before reset, it checks whether ongoing
+chats would empty that plan before its last hour. The other plan must be
+able to cover demand until the first refill with two points to spare.
+Ultra must also have two points above its reserve. For Max, Pace checks
+that the extra work fits the current five-hour window once it knows the
+cost. In the last two hours, Pace can also move a chat to the earlier plan
+if at least two points would otherwise expire. It never moves a chat onto
+a Max window more than five points ahead of pace. A permit expires after
+90 seconds, at the first reset or when the reading is six minutes old,
+whichever comes first. CLIProxy can move one chat per minute and needs a
+new reading for the next move. It skips retries, forks, subagents and
+requests larger than 256 KiB.
 
-`soonest-reset` gives both accounts equal priority
-so CLIProxy picks the earliest reset. Other modes adjust only Howard's priority
-(+1 or −1 relative to Voxride's 0) based on available quota. They use Pace's
+The CLI also accepts `soonest-reset`. This gives both accounts equal priority
+so CLIProxy picks the earliest reset. Other modes adjust only Max's priority
+(+1 or −1 relative to Ultra's 0) based on available quota. They use Pace's
 snapshot and CLIProxy's rate-limit headers, querying Claude if the weekly window
 is missing. OpenAI keeps its own routing.
 
-The linked native Claude account uses a `request_scoped_errors` rule with
-`action: stop-and-cooldown` for HTTP 429 bodies that name a five-hour or
-session limit. The current request stops and releases its binding. A manual
-resend or new conversation can use the other ready account during cooldown.
-CLIProxy trusts advertised cooldowns up to five hours. Weekly limits and
-ambiguous 429s still allow immediate failover. Removing the rule from
+The Max account uses a `request_scoped_errors` rule with
+`action: stop-and-cooldown`. For 429s the gateway checks Claude's quota
+headers first, then looks for five-hour or session-limit wording in the body
+if the headers are inconclusive. A weekly rejection takes precedence and
+allows immediate failover, as does a 429 with no identifiable window.
+On a five-hour rejection the current request stops. Each other chat still
+bound to Max gets its own stop on its next generation during cooldown.
+The stop releases that binding and sends `x-should-retry: false`. A new
+chat or a resend can use Ultra. Clients that ignore the header can still
+resend automatically. CLIProxy trusts advertised cooldowns up to five hours.
+Removing the rule from
 `claude-native.json` restores normal failover; token refreshes preserve edits.
 
 The Nix package pins upstream's [merged #305](https://github.com/vayungodara/cliproxy-rs/pull/305).
 Final Claude 429 responses carry `Retry-After` when the error has a reset
 hint, including jitter, independent of scheduler backoff and probe windows.
-Claude Code and OpenCode's `claude-agent` use normal SDK retries. A short
+Without a provider hint the internal probe delay is not a reset time.
+Outside the explicit Max stop, Claude Code and OpenCode's `claude-agent`
+use normal SDK retries. A short
 cooldown can be retried after it expires. For longer waits, the T3
 limit-retry plugin continues an untouched failed
 top-level thread one minute after reset. For an explicit five-hour error
-without a reset time, `host-tools cliproxy-claude-reset` requires an exhausted
+without a reset time, `host-tools cliproxy claude-reset` requires an exhausted
 five-hour window on the linked Max account, confirmed by CLIProxy or Claude's
 usage endpoint. Ultra has no five-hour window. A later turn
 supersedes the scheduled run. The resume uses normal routing at that time;
@@ -685,15 +683,8 @@ The shipped gateway exposes `GET` and `PUT` on
 `/__sleev_local/settings/experimental/cache-warming` with the local management
 bearer token. `PUT` with `{"enabled":true}` opts eligible OpenCode Messages
 requests into five-minute caching and periodic replays. We use `false` to
-preserve the one-hour markers. Subscription limits weigh cache writes at 1.25×
-input for both TTLs and reads at 0.025×
-([measurement](https://zenn.dev/tksfjt1024/articles/25c0ab111c277c?locale=en)),
-so one hour only removes misses. Replaying both workstations' traffic since
-October with those weights, warmed five-minute caching used about 10% more of
-the limit and unwarmed five-minute caching about 61% more. Warming only pays
-off on usage credits, which bill at API prices. Claude Code ignores that
-toggle: its named Anthropic route warms shortened prompts, its explicit
-CLIProxy route does not.
+preserve the one-hour markers. Claude Code ignores that toggle: its named
+Anthropic route warms shortened prompts, its explicit CLIProxy route does not.
 
 ### Workstation-local Sleev control service
 
@@ -734,10 +725,8 @@ OpenCode's skills are the canonical prompts: `~/.config/opencode/skills/*/SKILL.
 tracked under `dotfiles/private_dot_config/opencode/skills/`. Edit the live skill
 files and save them with `chezmoi re-add` after reviewing the shared repository.
 
-`reviews` and `council` name their default reviewers and continue the same
-reviewer for re-checks. `council N` sets a target score. `finish` passes
-review options through. Round limits include the first review and allow
-early stopping.
+`reviews` and `council` name their default reviewers. `finish` passes review
+options through. Round limits include the first review and allow early stopping.
 
 Home Manager links `~/.agents/skills` to the editable OpenCode skills for Codex
 and Hermes. [Codex discovers user skills through that directory](https://developers.openai.com/codex/skills).

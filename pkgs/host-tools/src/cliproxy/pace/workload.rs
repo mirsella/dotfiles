@@ -1,0 +1,525 @@
+//! Learn personal demand in Ultra points, independent of which login
+//! happened to serve it. Never treat missing counters as quiet time.
+use super::*;
+
+type Plan<'a> = (&'a String, &'a History);
+
+pub(super) fn plans(history: &BTreeMap<String, History>) -> Result<(Plan<'_>, Plan<'_>)> {
+    let plan = |name: &str| {
+        history
+            .iter()
+            .find(|(_, h)| h.plan.as_deref() == Some(name))
+            .with_context(|| format!("no {name} history"))
+    };
+    Ok((plan("Ultra")?, plan("Max")?))
+}
+
+pub(super) struct Bin {
+    pub(super) at: i64,
+    pub(super) start: [Window; 2],
+    pub(super) spend: [f64; 2],
+    pub(super) active: [bool; 2],
+    // Only replay populates individual calls.
+    pub(super) calls: Vec<(i64, u64, u64, u64)>,
+}
+
+// Both plans must have a complete counter and meter pair for the same interval.
+pub(super) fn observations(plans: [&History; 2]) -> Vec<Bin> {
+    plans[0]
+        .traffic
+        .local
+        .keys()
+        .filter_map(|&at| {
+            let load = |h: &History| {
+                let (a, b) = h.pair(at, at + BIN)?;
+                Some((a, b.used - a.used, *h.traffic.local.get(&at)? > 0))
+            };
+            let (u, du, ua) = load(plans[0])?;
+            let (m, dm, ma) = load(plans[1])?;
+            Some(Bin {
+                at,
+                start: [u, m],
+                spend: [du, dm],
+                active: [ua, ma],
+                calls: vec![],
+            })
+        })
+        .collect()
+}
+
+impl Limits {
+    fn projected_session(&self, now: i64) -> Window {
+        self.session.filter(|w| w.reset > now).unwrap_or(Window {
+            used: 0.,
+            reset: now + 5 * HOUR,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Workload {
+    mine: [f64; 24],
+    external: [f64; 24],
+    pub(super) ratio: f64,
+    // Ultra's share of recent calls. Silence is not evidence of Max chats.
+    pinned: Option<f64>,
+    cost: Option<f64>,
+    burst: f64,
+    until: i64,
+    #[serde(default)]
+    surge: f64,
+    #[serde(default)]
+    observed: i64,
+}
+
+impl Workload {
+    pub(super) fn learn(
+        bins: &[Bin],
+        now: i64,
+        ratio: f64,
+        cost: Option<f64>,
+        pinned: Option<f64>,
+    ) -> Option<Self> {
+        // A capped Ultra hides outside demand. Do not infer low usage from it.
+        let valid = |b: &&Bin| {
+            b.at >= now - 7 * DAY && b.at + BIN <= now && b.start[0].used + b.spend[0] < 100.
+        };
+        let mut quiet = 0;
+        let mut idle = 0.;
+        let mut exposure = [0.; 24];
+        let mut outside = [0.; 24];
+        let mut personal = [0.; 24];
+        let mut recent = 0.;
+        let mut recent_bins = 0;
+        for b in bins.iter().filter(valid).filter(|b| !b.active[0]) {
+            if b.at < now - HOUR {
+                quiet += 1;
+                idle += b.spend[0];
+            } else {
+                recent += b.spend[0];
+                recent_bins += 1;
+            }
+        }
+        if quiet < 6 {
+            return None;
+        }
+        let base = idle / quiet as f64;
+        let mut covered = 0;
+        let mut last = 0;
+        for b in bins.iter().filter(valid) {
+            let h = slot(b.at).1;
+            let weight = 0.5_f64.powf((now - b.at) as f64 / (3 * DAY) as f64);
+            let other = if b.active[0] {
+                b.spend[0].min(base)
+            } else {
+                b.spend[0]
+            };
+            outside[h] += weight * other;
+            // Max is personal. A five-hour cap just shifts these same calls
+            // onto Ultra; it must not increase the combined workload.
+            personal[h] += weight * (b.spend[0] - other + b.spend[1] * ratio);
+            exposure[h] += weight / 6.;
+            covered += 1;
+            last = b.at + BIN;
+        }
+        if covered < 36 || now - last > 1800 {
+            return None;
+        }
+        let profile = |usage: [f64; 24]| {
+            let mean = usage.iter().sum::<f64>() / exposure.iter().sum::<f64>();
+            std::array::from_fn(|h| (usage[h] + 2. * mean) / (exposure[h] + 2.))
+        };
+        // Require two completed, independently quiet bins. Spend the buffer
+        // down over the next hour rather than extrapolating a burst all week.
+        let excess = recent - base * recent_bins as f64;
+        let burst = if recent_bins >= 2 && excess >= 1. {
+            excess.min(5.)
+        } else {
+            0.
+        };
+        Some(Self {
+            mine: profile(personal),
+            external: profile(outside),
+            ratio,
+            pinned,
+            cost,
+            burst,
+            until: last + HOUR,
+            surge: 0.,
+            observed: now,
+        })
+    }
+
+    pub(super) fn extra(&self, now: i64) -> f64 {
+        self.burst * ((self.until - now) as f64 / HOUR as f64).clamp(0., 1.)
+    }
+
+    pub(super) fn demand(&self, mut t: i64, end: i64) -> (f64, f64) {
+        let (mut mine, mut external) = (0., 0.);
+        // Integrate only the excess over normal personal demand. Fade it
+        // linearly to zero in one hour, including across a weekly refill.
+        if end > t && self.surge > 0. {
+            let remaining = |at: i64| {
+                ((self.observed + HOUR - at) as f64 / HOUR as f64)
+                    .clamp(0., 1.)
+                    .powi(2)
+            };
+            mine = self.surge * (remaining(t) - remaining(end)) / 2.;
+        }
+        while t < end {
+            let next = end.min(t - t.rem_euclid(HOUR) + HOUR);
+            let h = slot(t).1;
+            let fraction = (next - t) as f64 / HOUR as f64;
+            mine += fraction * self.mine[h];
+            external += fraction * self.external[h];
+            t = next;
+        }
+        (mine, external)
+    }
+
+    // Budget one hour of incoming and already pinned work. Extrapolating the
+    // last 20 minutes' account mix over a week makes the preferred plan flip
+    // every time the most recent calls land on the other account.
+    pub(super) fn paced_demand(&self, now: i64, end: i64, max: &Limits) -> f64 {
+        if end <= now {
+            return 0.;
+        }
+        let (mine, external) = self.demand(now, end);
+        let Some(w) = max.weekly else {
+            return mine + external + self.extra(now);
+        };
+        let later = self.demand(w.reset, end).0;
+        let mut absorb =
+            (mine - later).min((100. - w.used) * self.ratio) + later.min(100. * self.ratio);
+        if let Some(cost) = self.cost.filter(|c| *c > 0.) {
+            let window = max.projected_session(now);
+            let windows =
+                100. - window.used + 100. * (end - window.reset).max(0) as f64 / (5 * HOUR) as f64;
+            absorb = absorb.min(windows * self.ratio / cost);
+        }
+        let pinned = self.demand(now, end.min(now + HOUR)).0;
+        external + (mine - absorb).max(pinned) + self.extra(now)
+    }
+
+    // Would continuing chats alone empty a plan before its final hour?
+    // Only move if the destination can carry the work until the first refill.
+    // Max is personal: it can bridge a short gap even when behind weekly pace.
+    pub(super) fn rescue(
+        &self,
+        now: i64,
+        weeks: [Window; 2],
+        max: &Limits,
+        ultra_gap: f64,
+    ) -> Option<usize> {
+        let share = self.pinned?;
+        let soon = usize::from(weeks[1].reset <= weeks[0].reset);
+        for src in [soon, 1 - soon] {
+            let w = weeks[src];
+            if !(HOUR + 1..=12 * HOUR).contains(&(w.reset - now)) {
+                continue;
+            }
+            let (mine, other) = self.demand(now, w.reset - HOUR);
+            let pinned = if src == 0 { share } else { 1. - share };
+            if pinned * mine <= 0. {
+                continue;
+            }
+            let spend = if src == 0 {
+                other + self.extra(now) + mine * pinned
+            } else {
+                mine * pinned / self.ratio
+            };
+            if spend <= 100. - w.used {
+                continue;
+            }
+            let (bridge, outside) = self.demand(now, weeks[soon].reset);
+            let safe = if src == 0 {
+                100. - weeks[1].used >= 2. + bridge / self.ratio
+                    && self.can_move_to_max(now, weeks[soon].reset, max)
+            } else {
+                ultra_gap >= 2. && 100. - weeks[0].used >= 2. + bridge + outside + self.extra(now)
+            };
+            if safe {
+                return Some(1 - src);
+            }
+        }
+        None
+    }
+
+    // A weekly surplus cannot help if the extra work immediately hits Max's
+    // five-hour cap. Until calibrated, use the observed pace guard alone.
+    pub(super) fn can_move_to_max(&self, now: i64, until: i64, max: &Limits) -> bool {
+        if max.max_running_fast(now) {
+            return false;
+        }
+        let Some(cost) = self.cost else { return true };
+        let window = max.projected_session(now);
+        self.demand(now, until.min(window.reset)).0 * cost / self.ratio <= 100. - window.used
+    }
+
+    pub(super) fn has_chats(&self, plan: usize) -> bool {
+        self.pinned
+            .is_some_and(|share| if plan == 0 { share > 0. } else { share < 1. })
+    }
+}
+
+pub(super) fn attach(rows: &mut [Value], history: &BTreeMap<String, History>, now: i64) {
+    let Ok(((_, u), (_, m))) = plans(history) else {
+        return;
+    };
+    let Some(max) = rows.iter().find(|r| r["plan"] == "Max") else {
+        return;
+    };
+    let ratio = max["capacity"].as_f64().unwrap_or(0.5);
+    let cost = max["sessionCost"].as_f64();
+    let max_rate = max["activeSessions"]["hourly"].as_f64().unwrap_or_default() * ratio;
+    let ultra = u.traffic.recent(now);
+    let active = ultra + m.traffic.recent(now);
+    let pinned = (active > 0).then(|| ultra as f64 / active as f64);
+    if let Some(ultra) = rows
+        .iter_mut()
+        .find(|r| r["plan"] == "Ultra" && r["hourly"].is_array())
+        && let Some(mut load) = Workload::learn(&observations([u, m]), now, ratio, cost, pinned)
+    {
+        let hour = slot(now).1;
+        let ultra_rate = ultra["activeSessions"]["hourly"]
+            .as_f64()
+            .unwrap_or_default();
+        let mine = (ultra_rate - load.external[hour]).max(0.) + max_rate;
+        load.surge = (mine - load.mine[hour]).max(0.);
+        if mine > 0. {
+            load.pinned = Some(1. - max_rate / mine);
+        }
+        ultra["workload"] = json!(load);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bins() -> Vec<Bin> {
+        (0..48)
+            .map(|i| Bin {
+                at: i * 600,
+                start: [Window {
+                    used: 0.,
+                    reset: DAY,
+                }; 2],
+                spend: [0.1, 0.2],
+                active: [false, true],
+                calls: vec![],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moving_personal_calls_does_not_inflate_external_demand() {
+        let now = 8 * HOUR;
+        let mut data = bins();
+        let learn = |b: &[Bin]| Workload::learn(b, now, 0.5, None, None).unwrap();
+        let max = learn(&data);
+        for b in &mut data[18..] {
+            b.spend = [0.2, 0.];
+            b.active = [true, false];
+        }
+        let ultra = learn(&data);
+        for (a, b) in max
+            .mine
+            .iter()
+            .chain(&max.external)
+            .zip(ultra.mine.iter().chain(&ultra.external))
+        {
+            assert!((a - b).abs() < 1e-8);
+        }
+        let mut room = Limits {
+            weekly: Some(Window {
+                used: 0.,
+                reset: DAY,
+            }),
+            ..Default::default()
+        };
+        assert!((ultra.paced_demand(now, now + 2 * HOUR, &room) - 1.8).abs() < 1e-8);
+        room.weekly.as_mut().unwrap().used = 100.;
+        assert!((ultra.paced_demand(now, now + 2 * HOUR, &room) - 2.4).abs() < 1e-8);
+        room.weekly.as_mut().unwrap().used = 0.;
+        let mut hot = ultra;
+        hot.cost = Some(20.);
+        room.session = Some(Window {
+            used: 96.,
+            reset: now + 3 * HOUR,
+        });
+        assert!((hot.paced_demand(now, now + 2 * HOUR, &room) - 2.3).abs() < 1e-8);
+        hot.surge = 4.;
+        let busy = hot.demand(now, now + 2 * HOUR).0;
+        let tail = hot.demand(now + HOUR / 2, now + 2 * HOUR).0;
+        hot.surge = 0.;
+        assert!((busy - hot.demand(now, now + 2 * HOUR).0 - 2.).abs() < 1e-8);
+        assert!((tail - hot.demand(now + HOUR / 2, now + 2 * HOUR).0 - 0.5).abs() < 1e-8);
+    }
+
+    #[test]
+    fn unexplained_burst_is_temporary_and_needs_recent_paired_coverage() {
+        let now = 8 * HOUR;
+        let mut data = bins();
+        let learn = |b: &[Bin], t| Workload::learn(b, t, 0.5, None, None);
+        assert!(learn(&data[..30], now).is_none());
+        assert!(learn(&data, now + 1801).is_none());
+        for b in &mut data[46..] {
+            b.spend[0] += 1.;
+        }
+        let load = learn(&data, now).unwrap();
+        assert!((load.extra(now) - 2.).abs() < 1e-8);
+        assert!((load.extra(now + 1800) - 1.).abs() < 1e-8);
+        assert_eq!(load.extra(now + HOUR), 0.);
+        for b in &mut data[46..] {
+            b.active[0] = true;
+        }
+        assert_eq!(learn(&data, now).unwrap().extra(now), 0.);
+    }
+
+    #[test]
+    fn rescue_uses_time_to_first_refill_not_a_week_of_headroom() {
+        let now = 8 * HOUR;
+        let mut load = Workload::learn(&bins(), now, 0.5, None, Some(1.)).unwrap();
+        // 0.6 points each of personal and outside demand per hour. Ultra
+        // would last four hours, two hours short of its reset.
+        let u = Window {
+            used: 95.2,
+            reset: now + 6 * HOUR,
+        };
+        // 10 points is below Max's weekly pace, but covers 7.2 + 2.
+        let m = Window {
+            used: 90.,
+            reset: now + 3 * DAY,
+        };
+        let mut max = Limits {
+            weekly: Some(m),
+            ..Default::default()
+        };
+        assert_eq!(load.rescue(now, [u, m], &max, -1.), Some(1));
+        assert_eq!(
+            load.rescue(now, [u, Window { used: 91., ..m }], &max, -1.),
+            None
+        );
+        assert_eq!(
+            load.rescue(now, [Window { used: 94., ..u }, m], &max, -1.),
+            None
+        );
+        assert_eq!(
+            load.rescue(
+                now,
+                [
+                    Window {
+                        used: 99.9,
+                        reset: now + HOUR
+                    },
+                    m
+                ],
+                &max,
+                -1.
+            ),
+            None
+        );
+        load.cost = Some(20.);
+        max.session = Some(Window {
+            used: 60.,
+            reset: now + 2 * HOUR,
+        });
+        assert_eq!(load.rescue(now, [u, m], &max, -1.), None);
+        load.pinned = None;
+        assert_eq!(load.rescue(now, [m, u], &max, 5.), None);
+        load.pinned = Some(0.);
+        assert_eq!(load.rescue(now, [m, u], &max, 5.), Some(0));
+        assert_eq!(load.rescue(now, [m, u], &max, 1.), None);
+    }
+
+    #[test]
+    fn paced_moves_only_for_a_safe_rescue_or_expiring_surplus() {
+        let now = 8 * HOUR;
+        let mut pattern = Pattern {
+            workload: Workload::learn(&bins(), now, 0.5, None, Some(1.)),
+            daily: 10.,
+            hourly: [10. / 24.; 24],
+            weekend: None,
+            seconds: DAY,
+            margin: 2.,
+            day_margin: None,
+        };
+        let soon = Window {
+            used: 99.,
+            reset: now + 8 * HOUR,
+        };
+        let later = Window {
+            used: 20.,
+            reset: now + DAY,
+        };
+        let decide = |u, m, fast: bool, p: Option<&Pattern>| {
+            paced_reset(
+                now,
+                u,
+                m,
+                &Limits {
+                    weekly: Some(m),
+                    session: fast.then_some(Window {
+                        used: 90.,
+                        reset: now + HOUR,
+                    }),
+                    ..Default::default()
+                },
+                p,
+            )
+        };
+        let choice = decide(soon, later, false, Some(&pattern));
+        assert_eq!(choice.choice, 1);
+        assert_eq!(choice.move_by, Some(soon.reset));
+        assert_eq!(decide(soon, later, true, Some(&pattern)).move_by, None);
+        pattern.workload.as_mut().unwrap().pinned = Some(0.);
+        let choice = decide(later, soon, false, Some(&pattern));
+        assert_eq!(choice.choice, -1);
+        assert_eq!(choice.move_by, Some(soon.reset));
+        let spare = Window {
+            used: 80.,
+            reset: now + 2 * HOUR,
+        };
+        assert!(
+            decide(spare, later, false, Some(&pattern))
+                .move_by
+                .is_some()
+        );
+        assert!(decide(spare, later, false, None).move_by.is_none());
+        assert!(
+            decide(
+                Window {
+                    reset: spare.reset + 1,
+                    ..spare
+                },
+                later,
+                false,
+                Some(&pattern)
+            )
+            .move_by
+            .is_none()
+        );
+        // On pace, but the next hour needs 24 points and only 20 remain.
+        let load = pattern.workload.as_mut().unwrap();
+        load.pinned = Some(1.);
+        load.cost = Some(20.);
+        let max = Limits {
+            weekly: Some(spare),
+            session: Some(Window {
+                used: 80.,
+                reset: now + HOUR,
+            }),
+            ..Default::default()
+        };
+        assert!(!max.max_running_fast(now));
+        assert_eq!(
+            decide(later, spare, false, Some(&pattern)).move_by,
+            Some(spare.reset)
+        );
+        assert_eq!(
+            paced_reset(now, later, spare, &max, Some(&pattern)).move_by,
+            None
+        );
+    }
+}

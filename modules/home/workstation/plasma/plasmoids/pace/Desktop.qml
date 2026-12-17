@@ -21,8 +21,8 @@ Item {
             color: view.colors.text
         }
         Text {
-            visible: !!view.summary.error
-            text: view.summary.error || ""
+            visible: !!view.summary.error || !!view.summary.local
+            text: view.summary.local ? "Local · native logins" : view.summary.error || ""
             color: view.colors.soft
         }
         Forecast {

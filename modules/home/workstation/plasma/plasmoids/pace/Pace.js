@@ -1,7 +1,6 @@
 const day = 86400
 const routes = [
-    { id: "auto", label: "Auto" },
-    { id: "soonest-reset", label: "Soonest reset" },
+    { id: "paced-reset", label: "Paced reset" },
     { id: "max-first", label: "Max first" },
     { id: "ultra-first", label: "Ultra first" }
 ]
@@ -32,7 +31,7 @@ function account(a, checked, now, start) {
         if (left && w.reset > now && w.used > 0)
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
-    return { plan, price: a.price, left, delta, reset: week.reset, points, source: a,
+    return { plan, price: a.capacity ? 200 * a.capacity : a.price, left, delta, reset: week.reset, points, source: a,
              empty: left === 0 ? checked : null, risk: false, details: details.join("   ·   ") }
 }
 
@@ -57,6 +56,81 @@ function rate(a, t) {
     return (hours ? hours[date.getHours()] : (a.daily ?? 0) / 24) / 3600
 }
 
+// Integrate each local hour once, including the next cycle when a reset is
+// inside the chart. The paired cut search reuses these totals at every step.
+function totals(profile, checked, end) {
+    const first = Math.floor(checked / 3600)
+    const values = [0]
+    for (let h = first; h <= Math.ceil(end / 3600); ++h)
+        values.push(values[h - first] + profile[new Date(h * 3600000).getHours()])
+    function at(t) {
+        const x = t / 3600 - first
+        const i = Math.floor(x)
+        return values[i] + (values[i + 1] - values[i]) * (x - i)
+    }
+    return (a, b) => b > a ? at(b) - at(a) : 0
+}
+
+// Integrate the same hour-long linear decay as Workload::demand. Only
+// project the excess above normal demand, never a second copy of the week.
+function surge(extra, observed, a, b) {
+    if (!(extra > 0) || b <= a) return 0
+    const remaining = t => Math.max(0, Math.min(1, (observed + 3600 - t) / 3600)) ** 2
+    return extra * (remaining(a) - remaining(b)) / 2
+}
+
+function jointDemand(load, plans, checked, end) {
+    const base = totals(load.mine, checked, end + 7 * day)
+    const mine = (a, b) => base(a, b) + surge(load.surge, load.observed, a, b)
+    const outside = totals(load.external, checked, end + 7 * day)
+    return (t, target) => {
+        const max = plans[1].reset + (t >= plans[1].reset ? 7 * day : 0)
+        const firstReset = Math.min(max, target + 3600)
+        const burst = load.burst * Math.max(0, Math.min(1, (load.until - t) / 3600))
+        return {
+            mine: mine(t, target), later: mine(max, target), outside: outside(t, target) + burst,
+            incoming: mine(t, Math.min(t + 3600, target)), ratio: load.ratio, cost: load.cost, burst,
+            maxIncoming: mine(t, Math.min(t + 3600, max - 3600)) / load.ratio,
+            maxMine: mine(t, max - 3600) / load.ratio,
+            bridge: mine(t, firstReset), external: outside(t, firstReset) + burst,
+            windowDemand: reset => mine(t, Math.min(reset, firstReset)) / load.ratio
+        }
+    }
+}
+
+// Keep the same protection as Workload::paced_demand in the controller.
+function protectedDemand(j, maxLeft, window, t, target) {
+    if (t >= target) return 0
+    const {mine, later} = j
+    let absorb = Math.min(mine - later, maxLeft * j.ratio) + Math.min(later, 100 * j.ratio)
+    if (j.cost > 0) {
+        const reset = window.reset || t + 18000
+        const allowance = 100 - window.used + Math.max(0, target - reset) / 180
+        absorb = Math.min(absorb, allowance * j.ratio / j.cost)
+    }
+    return j.outside + Math.max(mine - absorb, j.incoming)
+}
+
+// Match Workload::rescue. A plan behind weekly pace can still help if
+// continuing chats would exhaust its partner before the final hour.
+function rescue(j, left, share, max, fast, gap, t, ultra, personal) {
+    if (share == null) return null
+    const soon = personal <= ultra ? 1 : 0
+    for (let src = soon, i = 0; i < 2; ++i, src = 1 - src) {
+        const remaining = (src ? personal : ultra) - t
+        if (remaining <= 3600 || remaining > 43200) continue
+        if (src === 0) {
+            const pinned = share * j.mine
+            if (pinned > 0 && pinned + j.outside > left[0] && !fast &&
+                left[1] >= 2 + j.bridge / j.ratio &&
+                (!j.cost || j.windowDemand(max.reset || t + 18000) * j.cost <= 100 - max.used))
+                return 1
+        } else if ((1 - share) * j.maxMine > left[1] && gap >= 2 &&
+                   left[0] >= 2 + j.bridge + j.external) return 0
+    }
+    return null
+}
+
 // Build one demand schedule for all the what-if runs. Background consumption
 // stays with its account; the movable part is in price-weighted quota units.
 function schedule(plans, checked, end) {
@@ -66,52 +140,92 @@ function schedule(plans, checked, end) {
     const coverage = plans.map(p => Math.min(day, p.source.sampleSeconds ?? day))
     const longest = Math.max(1, ...coverage)
     const shares = plans.map(p => personalShare(p.source.split) ?? 1)
-    const times = new Set([checked, end])
-    const interval = plans.length === 2 ? 600 : 3600
-    for (let t = (Math.floor(checked / interval) + 1) * interval; t < end; t += interval)
-        times.add(t)
+    const paired = plans.length === 2
+    const interval = paired || plans[0].source.activeSessions ? 600 : 3600
+    const times = [checked, end]
     for (const p of plans)
-        for (const t of [p.reset, p.reset - 3600, p.reset - day])
-            if (checked < t && t < end) times.add(t)
-    const boundaries = Array.from(times).sort((a,b) => a - b)
+        for (const t of [p.reset, p.reset - 3600, p.reset - 43200, p.reset - day])
+            if (checked < t && t < end) times.push(t)
+    times.sort((a,b) => a - b)
     const steps = []
     let reserve = 0
+    const source = plans[0].source
+    const load = paired && source.workload
+    const joint = load && jointDemand(load, plans, checked, end)
+    const bursts = load ? [[load.surge * plans[0].price, load.observed]] : []
+    if (!load) for (const p of plans) {
+        const recent = p.source.activeSessions
+        if (recent?.hourly > 0) {
+            const excess = recent.hourly - rate(p.source, recent.at) * 3600
+            if (excess > 0) bursts.push([excess * p.price, recent.at])
+        }
+    }
     // Include the rest of the new week when Ultra resets before Max.
     const reset = plans[0].reset
-    for (let t = end; plans.length === 2 && end > reset && t < reset + 7 * day - 3600;) {
+    for (let t = end; paired && !load && end > reset && t < reset + 7 * day - 3600;) {
         const next = Math.min(reset + 7 * day - 3600, (Math.floor(t / 3600) + 1) * 3600)
-        reserve += rate(plans[0].source, t) * (next - t)
+        reserve += rate(source, t) * (next - t)
         t = next
     }
-    for (let i = boundaries.length - 2; i >= 0; --i) {
-        const t = boundaries[i], until = boundaries[i + 1]
+    // Sample the local-hour profile once, not once per routing decision.
+    let hour, mine, other, sharedRate
+    let until = times.pop()
+    while (until > checked) {
+        while (times[times.length - 1] === until) times.pop()
+        const t = Math.max(times[times.length - 1], (Math.ceil(until / interval) - 1) * interval)
+        if (load && hour !== Math.floor(t / 3600)) {
+            hour = Math.floor(t / 3600)
+            const h = new Date(t * 1000).getHours()
+            mine = load.mine[h] * plans[0].price / 3600
+            other = [load.external[h] / 3600, 0]
+        } else if (hour !== Math.floor(t / 3600)) {
+            hour = Math.floor(t / 3600)
+            mine = 0
+            other = plans.map((p, i) => {
+                const demand = rate(p.source, t)
+                if (i === 0) sharedRate = demand
+                const r = demand * coverage[i] / longest
+                mine += r * shares[i] * p.price
+                return r * (1 - shares[i])
+            })
+        }
         if (until === reset) reserve = 0
         const target = reset + (t >= reset ? 7 * day : 0) - 3600
-        let mine = 0
-        const other = plans.map((p, i) => {
-            const r = rate(p.source, t) * coverage[i] / longest
-            const share = shares[i]
-            mine += r * share * p.price
-            return r * (1 - share)
-        })
-        if (t < target) reserve += rate(plans[0].source, t) * (until - t)
-        const even = 100 * (target - t) / (7 * day - 3600)
-        steps.push({t, until, mine, other, even, demand: reserve, reserve: Math.max(even, reserve) + 2})
+        if (!load && t < target) reserve += sharedRate * (until - t)
+        const margin = (target - t > 21600 ? source.dayMargin : null) ?? source.margin ?? 2
+        const jointLoad = joint ? joint(t, target) : null
+        let current = mine
+        for (const [extra, observed] of bursts)
+            current += surge(extra, observed, t, until) / (until - t)
+        steps.push({t, until, target, mine: current, other, demand: reserve, margin, jointLoad})
+        until = t
     }
     return steps.reverse()
 }
 
 // Both plans are available. Apply the gateway's new-chat policy to the
 // projected balances and Max window, not today's credential priorities.
-function route(plans, left, mode, step, t, max) {
+function route(plans, left, mode, step, t, max, share) {
     const reset = p => p.reset > t ? p.reset : p.reset + 7 * day
     const ultra = reset(plans[0])
     if (mode === "max-first") return 1
     if (mode === "ultra-first") return 0
     if (mode === "soonest-reset") return ultra < reset(plans[1]) ? 0 : 1
-    const surplus = left[0] > step.reserve
     const fast = max.used > 5 + Math.max(0, 100 - (max.reset - t) / 180)
-    return ultra - t <= 3600 || (surplus && (ultra - t <= day || fast)) ? 0 : 1
+    const j = step.jointLoad
+    const m = reset(plans[1])
+    const a = Math.max(0, step.target - t), b = Math.max(0, m - t - 3600)
+    const floor = 100 / (7 * day - 3600)
+    const demand = j ? protectedDemand(j, left[1], max, t, step.target) : step.demand
+    const uGap = left[0] - Math.max(floor * a, demand) - step.margin * Math.min(1, a / 21600)
+    const mGap = left[1] - Math.max(floor * b, j ? j.maxIncoming : 0)
+    const dest = j && rescue(j, left, share, max, fast, uGap, t, ultra, m)
+    if (dest != null) return dest
+    if (uGap < 0 && mGap < 0)
+        return !j || uGap / Math.max(a, 3600) <= mGap / Math.max(b, 3600) ? 1 : 0
+    if (uGap < 0) return 1
+    if (mGap < 0 || (fast && uGap > 2)) return 0
+    return ultra < m ? 0 : 1
 }
 
 function routeAt(row, t) {
@@ -120,6 +234,17 @@ function routeAt(row, t) {
         const [start, dest] = row.routes[i]
         if (start <= t) return dest < 0 ? "Limited" : row.plans[dest].plan
     }
+}
+
+// Collapse only straight projected segments. Keep the meter point, slope
+// changes (including zero) and both sides of each vertical refill.
+function addPoint(points, t, value, checked) {
+    const b = points[points.length - 1]
+    const a = points[points.length - 2]
+    if (a && b[0] > checked && b[0] < t && a[0] < b[0] &&
+        Math.abs(b[1] - a[1] - (value - a[1]) * (b[0] - a[0]) / (t - a[0])) < 1e-9)
+        points.pop()
+    points.push([t, value])
 }
 
 function simulate(plans, mode, steps, fraction, record) {
@@ -131,44 +256,51 @@ function simulate(plans, mode, steps, fraction, record) {
         return {used: current ? s.used : 0, reset: current ? s.reset : 0,
                 cost: paired ? p.source.sessionCost || 0 : 0}
     })
-    const routes = []
+    const routes = record ? [] : null
     // Recent successful calls are evidence of ongoing chats, not of their
     // individual cache sizes. Shift the mix over one hour after a change.
     const [ultra, max] = plans.map(p => p.source.recentRequests || 0)
-    let ultraShare = paired && ultra + max > 0 ? ultra / (ultra + max) : null
+    let ultraShare = plans[0].source.workload?.pinned ?? (paired && ultra + max > 0 ? ultra / (ultra + max) : null)
     let downtime = 0
     let short = false
+    const rates = [], zero = [], cap = []
     for (const step of steps) {
         // A plan may run out partway through the hour. Route the remainder
         // immediately, and keep both sides of each refill at the same time.
         let t = step.t
         while (t < step.until) {
             let until = step.until
-            for (const w of windows) {
-                if (w.reset <= t) w.reset = w.used = 0
+            for (let i = 0; i < windows.length; ++i) {
+                const w = windows[i]
+                if (w.reset <= t) {
+                    w.reset = w.used = 0
+                }
                 else until = Math.min(until, w.reset)
             }
-            const ready = left.map((balance, i) => balance > 0 && windows[i].used < 100)
-            const both = paired && ready[0] && ready[1]
-            const dest = both ? route(plans, left, mode, step, t, windows[1])
-                : ready.indexOf(true)
+            const first = left[0] > 0 && windows[0].used < 100
+            const second = paired && left[1] > 0 && windows[1].used < 100
+            const both = first && second
+            const dest = both ? route(plans, left, mode, step, t, windows[1], ultraShare)
+                : first ? 0 : second ? 1 : -1
             if (record && paired && (!routes.length || routes[routes.length - 1][1] !== dest))
                 routes.push([t, dest])
             const target = dest === 0 ? 1 : 0
             if (dest < 0) ultraShare = null
             else if (!both || ultraShare === null) ultraShare = target
-            const rates = step.other.map((r,i) => {
-                if (!ready[i]) return 0
+            let next = until
+            for (let i = 0; i < plans.length; ++i) {
+                const w = windows[i]
                 const share = i === 0 ? ultraShare : 1 - ultraShare
-                return r + step.mine * fraction * share / plans[i].price
-            })
-            const zero = left.map((v,i) => v && rates[i] ? t + v / rates[i] : Infinity)
-            const cap = windows.map((w,i) => {
-                if (!w.cost || !rates[i]) return Infinity
-                if (!w.reset) w.reset = t + 18000
-                return t + (100 - w.used) / (rates[i] * w.cost)
-            })
-            const next = Math.min(until, ...zero, ...cap)
+                rates[i] = (i === 0 ? first : second)
+                    ? step.other[i] + step.mine * fraction * share / plans[i].price : 0
+                zero[i] = rates[i] ? t + left[i] / rates[i] : Infinity
+                cap[i] = Infinity
+                if (w.cost && rates[i]) {
+                    if (!w.reset) w.reset = t + 18000
+                    cap[i] = t + (100 - w.used) / (rates[i] * w.cost)
+                }
+                next = Math.min(next, zero[i], cap[i])
+            }
             if (both) {
                 const change = (next - t) / 3600
                 ultraShare += Math.max(-change, Math.min(change, target - ultraShare))
@@ -182,10 +314,11 @@ function simulate(plans, mode, steps, fraction, record) {
                 const w = windows[i]
                 w.used = cap[i] <= next ? 100 : w.used + rates[i] * w.cost * (next - t)
                 left[i] = zero[i] <= next ? 0 : Math.max(0, left[i] - rates[i] * (next - t))
-                if (p.plan === "Ultra" && p.left && !left[i] && next < p.reset - 3601) short = true
+                const guard = p.plan === "Ultra" || (paired && mode === "paced-reset") ? 3600 : 0
+                if (guard && p.left && !left[i] && next < p.reset - guard - 1) short = true
                 if (record) {
                     if (!left[i] && p.empty === null && next < p.reset) p.empty = next
-                    p.points.push([next, left[i]])
+                    addPoint(p.points, next, left[i], steps[0].t)
                 }
                 if (next === p.reset) {
                     left[i] = 100
@@ -205,30 +338,46 @@ function forecast(row, mode, checked, end) {
     // can still supply the demand that will be routed onto the fresh balance.
     if (plans.every(p => p.source.daily == null) && plans.some(p => p.left)) return
     const steps = schedule(plans, checked, end)
-    if (plans.length === 2) row.autoTarget = steps[0]
     const result = simulate(plans, mode, steps, 1, true)
     if (result.routes.length) row.routes = result.routes
     row.downtime = result.downtime
+    row.paced = mode === "paced-reset" && plans.length === 2
     for (const p of plans)
-        p.risk = p.empty !== null && p.empty < p.reset - (p.plan === "Ultra" ? 3601 : 1)
-    if (!result.short || plans.every(p => !p.left) || !steps.some(s => s.mine > 0)) return
+        p.risk = p.empty !== null && p.empty < p.reset - (row.paced || p.plan === "Ultra" ? 3601 : 1)
+    if (!result.short) return
+    if (plans.every(p => !p.left) || !steps.some(s => s.mine > 0)) {
+        row.cut = null
+        return
+    }
+    // The panel needs the curve, but only the open popup reads the cut.
+    // Release the schedule after the first read, even for an infeasible cut.
+    let pending = steps, cut
+    Object.defineProperty(row, "cut", { get() {
+        if (pending) {
+            cut = minimumCut(plans, mode, pending) ?? null
+            pending = null
+        }
+        return cut
+    }})
+}
+
+function minimumCut(plans, mode, steps) {
+    // A single subscription has no rerouting and no simulated future
+    // five-hour caps. A smaller workload can only delay its depletion.
+    if (plans.length === 1) {
+        let low = 1, high = 101
+        while (low < high) {
+            const mid = Math.floor((low + high) / 2)
+            if (simulate(plans, mode, steps, 1 - mid / 100, false).short) low = mid + 1
+            else high = mid
+        }
+        return low <= 100 ? low : undefined
+    }
     // A larger cut can change which plan hits a five-hour cap first, so
     // successful cuts aren't necessarily contiguous. Try the smallest first.
     for (let cut = 1; cut <= 100; ++cut) {
-        if (!simulate(plans, mode, steps, 1 - cut / 100, false).short) {
-            row.cut = cut
-            return
-        }
+        if (!simulate(plans, mode, steps, 1 - cut / 100, false).short) return cut
     }
-}
-
-function autoValues(rows, now) {
-    const row = rows.find(r => r.label === "Claude")
-    const target = row && row.autoTarget
-    if (!target || row.plans[0].reset <= now + 3600) return ""
-    const forecast = row.plans[0].source.hourly ? percent(target.demand) : "—"
-    return "Now:   Forecast " + forecast + "     Even pace " + percent(target.even) +
-        "     Reserve " + percent(target.reserve)
 }
 
 // Interpolate only inside the recorded or projected range. At a vertical
@@ -255,9 +404,9 @@ function provider(label, plans, mode, checked, end) {
     const reset = Math.min(...plans.map(p => p.reset))
     const row = {label, plans, reset}
     forecast(row, mode, checked, end)
-    // Chart units: a full Ultra or OpenAI is 100, a full Max is 50.
+    // Chart units: full Ultra and OpenAI are 100, Max starts at 50.
     // Keep individual meters and the balance cards in their own percentages.
-    const capacity = p => p.plan === "Max" ? 0.5 : 1
+    const capacity = p => p.plan === "Max" ? (p.source.capacity ?? 0.5) : 1
     if (plans.length === 1) {
         const { left, delta, points } = plans[0]
         const scale = capacity(plans[0])
@@ -278,13 +427,28 @@ function provider(label, plans, mode, checked, end) {
     const amount = (t, before) => plans.reduce((sum, p) => sum + capacity(p) * valueAt(p.points, t, before), 0)
     for (const t of Array.from(times).sort((a,b) => a - b)) {
         if (plans.some(p => p.reset === t)) points.push([t, amount(t, true)])
-        points.push([t, amount(t, false)])
+        addPoint(points, t, amount(t, false), checked)
     }
     return Object.assign(row, { left: weighted(p => p.left), delta: weighted(p => p.delta), points })
 }
 
+// Clocks update the visible countdown, but an unchanged reading only needs
+// a new forecast when a quota window expires or the report goes stale.
+function asOf(report, now) {
+    if (!report || report.gateway === "Local") return 0
+    if (now - report.checked > 900) return report.checked + 901
+    let t = report.checked
+    for (const a of report.accounts) {
+        if (!a.limits) continue
+        for (const w of [a.limits.weekly, a.limits.session, ...Object.values(a.limits.scoped || {})])
+            if (w && w.reset <= now && w.reset > t) t = w.reset
+    }
+    return t
+}
+
 function summary(report, now) {
     if (!report) return { error: "Reading subscriptions…" }
+    if (report.gateway === "Local") return { local: true, rows: [] }
     if (now - report.checked > 900) return { error: "Usage data is stale" }
     if (!report.accounts.length) return { error: "No linked subscriptions" }
     const valid = report.accounts.filter(a => !a.unavailable && a.limits && a.limits.weekly)
@@ -295,9 +459,11 @@ function summary(report, now) {
         const plans = report.accounts.filter(a => a.provider === label)
             .map(a => account(a, report.checked, now, start))
             .sort((a,b) => Number(b.plan === "Ultra") - Number(a.plan === "Ultra"))
-        if (plans.length) rows.push(provider(label, plans, report.routing, report.checked, end))
+        if (plans.length) rows.push(provider(label, plans, report.routing ?? "paced-reset", report.checked, end))
     }
-    return { rows, checked: report.checked, start, end }
+    const max = valid.find(a => a.plan === "Max")
+    const ceiling = Math.max(150, Math.ceil(10 * (1 + (max?.capacity ?? 0.5))) * 10)
+    return { rows, checked: report.checked, start, end, ceiling }
 }
 
 // Reflect the selected gateway's live priorities and cooldowns.
@@ -334,21 +500,16 @@ function duration(seconds) {
 }
 
 function grant(record, now) {
-    if (!record || record.provider !== "claudeplatform" || !record.usage) return ""
-    const usage = record.usage
-    const checked = Date.parse(usage.updatedAt)
-    if (!isFinite(checked) || checked > now + 300000 ||
-        Math.floor(checked / 86400000) !== Math.floor(now / 86400000) ||
-        !usage.providerCost || usage.providerCost.currencyCode !== "USD") return ""
-    // Primary is the promotional tranche. Never use the prepaid balance.
-    const text = usage.primary && usage.primary.resetDescription
-    return text && /^\$[\d,.]+ of \$[\d,.]+ left/.test(text) ? text : ""
+    if (!record || !Number.isFinite(record.checkedAt) ||
+        record.checkedAt > now + 30000 || now - record.checkedAt >= 6 * 3600000) return ""
+    return record.description || ""
 }
 
-function grantReviews(credit, costs) {
-    const left = /^\$([\d,.]+) of/.exec(credit)
-    const sorted = (costs || []).filter(cost => typeof cost === "number" && cost > 0).sort((a, b) => a - b)
-    if (!left || !sorted.length) return ""
-    const reviews = Math.floor(Number(left[1].replace(/,/g, "")) / sorted[Math.ceil(sorted.length * 90 / 100) - 1])
+function grantReviews(grant) {
+    if (!Number.isFinite(grant?.free)) return ""
+    const costs = grant.costs?.["claude-opus-5-5"] || []
+    const sorted = costs.filter(cost => cost > 0).sort((a, b) => a - b)
+    if (!sorted.length) return ""
+    const reviews = Math.floor(grant.free / sorted[Math.ceil(sorted.length * 0.9) - 1])
     return "≈" + reviews + (reviews === 1 ? " Opus review" : " Opus reviews")
 }
