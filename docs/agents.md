@@ -618,11 +618,13 @@ marker and repeat the corresponding `chezmoi apply` command.
 Both Claude clients send requests through Sleev to an explicit CLIProxy URL.
 Sleev's named Anthropic route adds `thinking.block_binding`, which failed
 Sonnet 5.5 token counts through CLIProxy. The explicit route preserves
-one-hour cache markers. Claude Code requests that TTL directly. The named
-route can instead shorten it to five minutes and warm up to eight times at
-275-second intervals, covering about 42 minutes. Neither case needs more
-than an hour of idle affinity. CLIProxy keeps sessions and subagents on the
-same ready account. For new conversations, choose a Claude policy in the
+one-hour cache markers. Claude Code requests that TTL directly, also for
+subagents and background helpers, which it would otherwise cache for five
+minutes. The named route can instead shorten Claude Code's TTL to five minutes
+and warm up to eight times at 275-second intervals, covering about 42
+minutes. Neither case needs more than an hour of idle affinity. CLIProxy
+keeps sessions and subagents on the same ready account. For new
+conversations, choose a Claude policy in the
 [Pace popup](workstation.md#pace) or run `host-tools cliproxy-route-claude`
 with `auto`, `soonest-reset`, `max-first` or `ultra-first`. The choice takes
 effect immediately and persists in `~/.cliproxy-rs/claude-routing.json`.
@@ -683,8 +685,15 @@ The shipped gateway exposes `GET` and `PUT` on
 `/__sleev_local/settings/experimental/cache-warming` with the local management
 bearer token. `PUT` with `{"enabled":true}` opts eligible OpenCode Messages
 requests into five-minute caching and periodic replays. We use `false` to
-preserve the one-hour markers. Claude Code ignores that toggle: its named
-Anthropic route warms shortened prompts, its explicit CLIProxy route does not.
+preserve the one-hour markers. Subscription limits weigh cache writes at 1.25×
+input for both TTLs and reads at 0.025×
+([measurement](https://zenn.dev/tksfjt1024/articles/25c0ab111c277c?locale=en)),
+so one hour only removes misses. Replaying both workstations' traffic since
+October with those weights, warmed five-minute caching used about 10% more of
+the limit and unwarmed five-minute caching about 61% more. Warming only pays
+off on usage credits, which bill at API prices. Claude Code ignores that
+toggle: its named Anthropic route warms shortened prompts, its explicit
+CLIProxy route does not.
 
 ### Workstation-local Sleev control service
 

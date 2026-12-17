@@ -40,8 +40,9 @@
     {{- $_ := set $proxyEnv "ANTHROPIC_BASE_URL" $base -}}
     {{- $_ := set $proxyEnv "ANTHROPIC_AUTH_TOKEN" (trim (include (joinPath $gateway "client-key"))) -}}
     {{- $_ := set $proxyEnv "CLAUDE_CODE_PROMPT_CACHE_TTL" "1h" -}}
+    {{- $_ := set $proxyEnv "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL" "1h" -}}
   {{- else if eq (index $env "ANTHROPIC_BASE_URL") $local $selector -}}
-    {{- $env = omit $env "ANTHROPIC_BASE_URL" "ANTHROPIC_AUTH_TOKEN" "CLAUDE_CODE_PROMPT_CACHE_TTL" -}}
+    {{- $env = omit $env "ANTHROPIC_BASE_URL" "ANTHROPIC_AUTH_TOKEN" "CLAUDE_CODE_PROMPT_CACHE_TTL" "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL" -}}
   {{- end -}}
   {{- $_ := set $settings "env" (mergeOverwrite $env $proxyEnv) -}}
   {{- $_ := set $settings "idleCompaction" false -}}
