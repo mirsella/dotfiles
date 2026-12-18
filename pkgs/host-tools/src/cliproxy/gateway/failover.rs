@@ -5,13 +5,18 @@
 //! an idle workstation must not reach Predator every check. It checks only
 //! its local relay, and reaches Predator around recent generations, during a
 //! suspected outage, and every half hour.
-use super::{LISTEN, Login, central, private_key, selection_lock, switch_locked, util};
+use super::{LISTEN, Login, REMOTE, central, private_key, selection_lock, switch_locked, util};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     path::Path,
     time::{Duration, Instant, SystemTime},
 };
+
+// Five confirmations span four intervals, giving Predator's minute health
+// timer a chance to restart CLIProxy before either workstation changes route.
+const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const CONFIRMATIONS: u8 = 5;
 
 /// The relay stamps this file in the gateway directory for each generation.
 const USED: &str = "relay-used";
@@ -60,11 +65,17 @@ impl Outage {
             self.selection = Some(selection);
             self.failures = self.failures.saturating_add(1);
         }
-        self.failures >= 3
+        self.failures >= CONFIRMATIONS
     }
 }
 
-fn down<T>(what: &str, result: Result<T, ureq::Error>) -> Result<bool> {
+/// A failed check counts only while Predator's HTTPS front door answers.
+fn down<T>(
+    agent: &ureq::Agent,
+    what: &str,
+    result: Result<T, ureq::Error>,
+    front_door: &str,
+) -> Result<bool> {
     match result {
         Ok(_) | Err(ureq::Error::StatusCode(429)) => Ok(false),
         Err(
@@ -74,29 +85,45 @@ fn down<T>(what: &str, result: Result<T, ureq::Error>) -> Result<bool> {
             | ureq::Error::Timeout(_)),
         ) => {
             eprintln!("{what} unavailable: {e}");
-            Ok(true)
+            // The local relay can produce its own 502 on network loss.
+            // Caddy answers /inference/ itself with 404, even if CLIProxy
+            // is hung. Check directly, without sending the workstation key.
+            match agent.get(front_door).call() {
+                Err(ureq::Error::StatusCode(404)) => Ok(true),
+                _ => {
+                    eprintln!(
+                        "Cannot confirm Predator HTTPS reachability; keeping the selected route"
+                    );
+                    Ok(false)
+                }
+            }
         }
         Err(e) => Err(e.into()),
     }
 }
 
-fn unavailable(dir: &Path, agent: &ureq::Agent) -> Result<bool> {
+fn service_down(dir: &Path, agent: &ureq::Agent) -> Result<bool> {
     let key = private_key(&dir.join("client-key"))?;
-    down(
-        "Predator catalog via relay",
-        agent
-            .get(format!("http://{LISTEN}/v1/models"))
-            .header("Authorization", format!("Bearer {key}"))
-            .call(),
+    probe(
+        agent,
+        &format!("http://{LISTEN}/v1/models"),
+        &key,
+        &format!("{REMOTE}/"),
     )
+}
+
+fn probe(agent: &ureq::Agent, models: &str, key: &str, front_door: &str) -> Result<bool> {
+    let reply = agent
+        .get(models)
+        .header("Authorization", format!("Bearer {key}"))
+        .call();
+    down(agent, "Predator catalog via relay", reply, front_door)
 }
 
 /// The relay answers its own health route without reaching Predator.
 fn relay_down(agent: &ureq::Agent) -> Result<bool> {
-    down(
-        "Relay",
-        agent.get(format!("http://{LISTEN}/healthz")).call(),
-    )
+    let reply = agent.get(format!("http://{LISTEN}/healthz")).call();
+    down(agent, "Relay", reply, &format!("{REMOTE}/"))
 }
 
 fn fallback(dir: &Path, agent: &ureq::Agent, selection: SystemTime) -> Result<bool> {
@@ -121,7 +148,7 @@ fn fallback(dir: &Path, agent: &ureq::Agent, selection: SystemTime) -> Result<bo
     let _lock = selection_lock(dir)?;
     if !central(dir)?
         || fs::metadata(dir.join("gateway.json"))?.modified()? != selection
-        || !unavailable(dir, agent)?
+        || !service_down(dir, agent)?
     {
         return Ok(false);
     }
@@ -159,7 +186,7 @@ pub(super) fn watch(dir: &Path, agent: &ureq::Agent) -> Result<()> {
                 probed.map(|at| at.elapsed()),
             ) {
                 probed = Some(Instant::now());
-                unavailable(dir, agent)?
+                service_down(dir, agent)?
             } else {
                 relay_down(agent)?
             };
@@ -171,7 +198,7 @@ pub(super) fn watch(dir: &Path, agent: &ureq::Agent) -> Result<()> {
                         eprintln!("Cannot switch to local: {error:#}");
                         if !outage.notified {
                             notify(
-                                "Predator unreachable — local switch blocked",
+                                "Predator inference unavailable — local switch blocked",
                                 "Check your network, native logins and client settings. Run host-tools cliproxy status.",
                             )?;
                             outage.notified = true;
@@ -186,14 +213,14 @@ pub(super) fn watch(dir: &Path, agent: &ureq::Agent) -> Result<()> {
         // Retry delivery in local mode without repeating the switch.
         if switched {
             match notify(
-                "Predator unreachable — switched to local logins",
+                "Predator inference unavailable — switched to local logins",
                 "Reopen Claude Code, Codex and OpenCode. Return with host-tools cliproxy predator.",
             ) {
                 Ok(()) => switched = false,
                 Err(e) => eprintln!("Retrying desktop notification next check: {e:#}"),
             }
         }
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(CHECK_INTERVAL);
     }
 }
 
@@ -202,18 +229,61 @@ fn recovery_or_reselection_cancels_the_outage() {
     let mut outage = Outage::default();
     let first = SystemTime::UNIX_EPOCH;
     let second = first + Duration::from_secs(1);
-    for (stamp, failure) in [
-        (first, true),
-        (first, true),
-        (first, false),
-        (first, true),
-        (first, true),
-        (second, true),
-        (second, true),
-    ] {
-        assert!(!outage.observe(stamp, failure));
+    for _ in 0..4 {
+        assert!(!outage.observe(first, true));
+    }
+    assert!(!outage.observe(first, false));
+    for stamp in [first, second] {
+        for _ in 0..4 {
+            assert!(!outage.observe(stamp, true));
+        }
     }
     assert!(outage.observe(second, true));
+}
+
+#[tokio::test]
+async fn relay_failure_requires_independent_predator_response() -> Result<()> {
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let router = Router::new()
+        .route("/models", get(|| async { StatusCode::BAD_GATEWAY }))
+        .route("/limited", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+        .route(
+            "/inference/",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                StatusCode::NOT_FOUND
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let agent = super::local_agent();
+        let models = format!("{endpoint}/models");
+        let front = format!("{endpoint}/inference/");
+        assert!(probe(&agent, &models, "local", &front)?);
+        assert!(!probe(
+            &agent,
+            &format!("{endpoint}/limited"),
+            "local",
+            &front
+        )?);
+        assert!(!probe(&agent, &models, "local", &models)?);
+        let offline = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", offline.local_addr()?);
+        drop(offline);
+        assert!(!probe(&agent, &models, "local", &url)?);
+        assert!(!probe(&agent, &url, "local", &url)?);
+        assert!(probe(&agent, &url, "local", &front)?);
+        Ok(())
+    })
+    .await??;
+    server.abort();
+    Ok(())
 }
 
 #[test]
