@@ -1,7 +1,14 @@
 use crate::{agent_tools::home, util};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub mod gateway;
 pub mod pace;
@@ -195,6 +202,73 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+const CADDY_UPSTREAMS: &str = "http://localhost:2019/reverse_proxy/upstreams";
+const UPSTREAM: &str = "127.0.0.1:8317";
+// Leave a slow or long Opus or Codex response time to finish. The unit's
+// TimeoutStopSec must stay above this.
+const DRAIN: Duration = Duration::from_secs(10 * 60);
+
+/// Runs as CLIProxy's ExecStop. CLIProxy closes its listener without draining,
+/// so a stop cuts off any response still streaming. It keeps serving while this
+/// waits, so wait for a moment when Caddy has no request in flight to it.
+pub fn drain() -> Result<()> {
+    let agent = local_agent();
+    // An unresponsive CLIProxy is being restarted to recover; holding its
+    // requests open would only delay that.
+    if let Err(err) = agent.get(format!("{URL}/healthz")).call() {
+        eprintln!("cliproxy drain: CLIProxy is not answering, stopping now: {err}");
+        return Ok(());
+    }
+    let start = Instant::now();
+    let mut reported = 0;
+    loop {
+        let active = match agent
+            .get(CADDY_UPSTREAMS)
+            .call()
+            .map_err(anyhow::Error::from)
+            .and_then(|mut reply| Ok(reply.body_mut().read_json::<Value>()?))
+            .and_then(|upstreams| in_flight(&upstreams))
+        {
+            Ok(active) => active,
+            Err(err) => {
+                eprintln!(
+                    "cliproxy drain: cannot read Caddy's requests in flight, stopping now: {err:#}"
+                );
+                return Ok(());
+            }
+        };
+        let waited = start.elapsed().as_secs();
+        if active == 0 {
+            if reported > 0 {
+                eprintln!("cliproxy drain: no requests in flight after {waited}s");
+            }
+            return Ok(());
+        }
+        if start.elapsed() >= DRAIN {
+            eprintln!(
+                "cliproxy drain: stopping with {active} requests still in flight after {waited}s"
+            );
+            return Ok(());
+        }
+        if active != reported {
+            eprintln!("cliproxy drain: waiting for {active} requests in flight");
+            reported = active;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn in_flight(upstreams: &Value) -> Result<u64> {
+    upstreams
+        .as_array()
+        .context("Caddy upstreams are not a list")?
+        .iter()
+        .find(|upstream| upstream["address"] == UPSTREAM)
+        .with_context(|| format!("Caddy has no upstream {UPSTREAM}"))?["num_requests"]
+        .as_u64()
+        .context("Caddy upstream has no request count")
+}
+
 fn lock_claude(dir: &Path) -> Result<fs::File> {
     let lock = fs::File::create(dir.join("claude-routing.lock"))?;
     lock.lock()?;
@@ -218,6 +292,17 @@ mod tests {
         config["server"]["host"] = json!("0.0.0.0");
         fs::write(&path, serde_yaml::to_string(&config)?)?;
         assert!(prepare(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drain_counts_only_requests_to_cliproxy() -> Result<()> {
+        let upstreams = json!([
+            {"address": "127.0.0.1:8080", "num_requests": 3, "fails": 0},
+            {"address": "127.0.0.1:8317", "num_requests": 2, "fails": 0},
+        ]);
+        assert_eq!(in_flight(&upstreams)?, 2);
+        assert!(in_flight(&json!([{"address": "127.0.0.1:8080", "num_requests": 0}])).is_err());
         Ok(())
     }
 }

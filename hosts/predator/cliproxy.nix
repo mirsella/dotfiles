@@ -57,6 +57,11 @@ in
       Environment = "PACE_ACTIVITY_DIR=${state}";
       ExecStart = "${lib.getExe pkgs.cliproxy} --config ${state}/config.yaml";
       ExecStartPost = probe;
+      # CLIProxy cuts off streaming responses when it stops. Wait up to ten
+      # minutes for Caddy to have none in flight; keep this above that. Only
+      # root may read Caddy's admin API, so the drain runs outside the sandbox.
+      ExecStop = "+${tools} cliproxy server drain";
+      TimeoutStopSec = "11min";
       Restart = "always";
       RestartSec = 5;
     };

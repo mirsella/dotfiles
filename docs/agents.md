@@ -504,6 +504,10 @@ write tools also require interactive approval from the MCP client.
 Predator runs a separate system service on `127.0.0.1:8317`. It has its own
 `cliproxy` user, private state in `/var/lib/cliproxy/.cliproxy-rs`, separate
 main and laptop client keys, and a management key that stays on the server.
+CLIProxy drops open streams when it stops, so `cliproxy server drain` runs
+first. It waits, for at most 10 minutes, until Caddy reports no requests in
+flight to `:8317`. New requests are still served during the wait, so a
+switch or restart only costs about two seconds of refused connections.
 `cliproxy-health.timer` checks the local listener every minute. A failed
 probe retries before restarting the gateway and notifying the operator.
 `cliproxy-logins.timer` checks the three renewable logins hourly. Predator

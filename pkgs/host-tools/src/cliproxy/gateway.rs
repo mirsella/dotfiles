@@ -84,6 +84,7 @@ pub enum Action {
 #[derive(clap::Subcommand)]
 pub enum Server {
     Init,
+    Drain,
     CheckLogins,
     Api,
     Collect,
@@ -467,6 +468,7 @@ pub fn run(action: Action) -> Result<()> {
         Action::Server(task) => {
             return match task {
                 Server::Init => super::init(),
+                Server::Drain => super::drain(),
                 Server::CheckLogins => super::check_logins(),
                 Server::Api => pace::api::serve(),
                 Server::Collect => pace::collect(),
