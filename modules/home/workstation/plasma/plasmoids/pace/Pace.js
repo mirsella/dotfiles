@@ -565,11 +565,11 @@ function grant(record, now) {
     return record.description || ""
 }
 
-function grantReviews(grant) {
+// The anthropic-grant-fallback plugin's fixed reserve for one Opus turn.
+const grantOpusTurn = 2
+
+function grantTurns(grant) {
     if (!Number.isFinite(grant?.free)) return ""
-    const costs = grant.costs?.["claude-opus-5-5"] || []
-    const sorted = costs.filter(cost => cost > 0).sort((a, b) => a - b)
-    if (!sorted.length) return ""
-    const reviews = Math.floor(grant.free / sorted[Math.ceil(sorted.length * 0.9) - 1])
-    return "≈" + reviews + (reviews === 1 ? " Opus review" : " Opus reviews")
+    const turns = Math.floor(grant.free / grantOpusTurn)
+    return turns + (turns === 1 ? " Opus turn" : " Opus turns")
 }

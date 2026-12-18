@@ -348,10 +348,8 @@ fn router(dir: PathBuf, keys: Keys, feeds: Keys) -> Router {
                 run(move || Ok(json!(grant::summary(&dir, Utc::now().timestamp())?)))
             })
             .put(
-                |State(dir): State<PathBuf>,
-                 Extension(device): Extension<usize>,
-                 Json(update): Json<grant::Update>| {
-                    run(move || grant::store(&dir, device, update, Utc::now().timestamp()))
+                |State(dir): State<PathBuf>, Json(update): Json<grant::Update>| {
+                    run(move || grant::store(&dir, update, Utc::now().timestamp()))
                 },
             )
             .layer(DefaultBodyLimit::max(4096)),

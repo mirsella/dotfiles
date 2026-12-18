@@ -280,11 +280,12 @@ The `anthropic-grant-fallback` plugin moves grant sessions to the matching
 cover a turn or the grant refuses a request for lack of credit. Its state is in
 `~/.local/state/opencode/anthropic-grant-fallback/`.
 Grant requests still go directly to Anthropic. In Predator mode each
-workstation shares the balance, expiration and its last 25 turn costs per
-model every five minutes. The plugin uses the newer of the local and shared
-balances and estimates turn cost from both machines. Predator reserves
-credit for each turn and replaces the estimate with its actual cost until
-the next balance reading. Only an opaque ticket and dollar amounts cross
+workstation shares the balance and expiration every five minutes, and the
+plugin uses the newer of the local and shared balances. Each turn reserves a
+fixed amount per model: $2 for Opus, $1 for Sonnet and $0.05 for Haiku, so
+Opus stops using the grant below $2. Predator holds the reservation across
+both machines and replaces it with the actual cost until the next balance
+reading. Only an opaque ticket and dollar amounts cross
 the network for a reservation. Grant refusals stay local.
 
 Sleev's v2 setup leaves automatic compaction at its default.

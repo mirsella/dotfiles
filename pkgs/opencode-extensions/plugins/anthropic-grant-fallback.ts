@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 // turn, the session moves to the matching Claude subscription model. The subscription only serves Claude
 // Code, so the fallback is OpenCode's claude-agent driver; grant requests must never pass as Claude Code.
 //
-// Reserve the 90th percentile of recent turn costs, or the median when Predator predicts expiring credit. The
+// Each turn reserves a fixed amount for its model, so grant turns stop once less than that is left. The
 // credit left is CodexBar's last Claude Console balance minus what grant turns spent since that read and a
 // reserve for each turn in progress, so turns that start together don't count on the same credit. A turn
 // that still runs out is refused, moves, and retries its step on the subscription. A retried step reloads
@@ -39,9 +39,13 @@ const creditTrustMs = 6 * 60 * 60_000;
 // Turns skip the grant for this long after a refusal, unless a later balance read shows more credit, as when
 // it renews. A spend limit refuses requests while credit is left, and a few cents can't cover a request.
 const refusalHoldMs = 60 * 60_000;
-// A turn starts on the grant only while the credit left covers this percentage of its model's recent turns.
-const coveredPercent = 90;
-const keptTurnCosts = 25;
+// A turn starts on the grant only while the credit left covers its model's reserve. A median Opus turn
+// costs about $1.50 and a review round less. A model without an entry reserves the Opus amount.
+const turnReserve: Record<string, number> = {
+  "claude-opus-5-5": 2,
+  "claude-sonnet-5-5": 1,
+  "claude-haiku-5-5": 0.05,
+};
 // A turn whose OpenCode process stopped never finishes; its reserve lapses after this long.
 const abandonedTurnMs = 3 * 60 * 60_000;
 
@@ -57,7 +61,7 @@ const tranche = /^\$([\d,]+(?:\.\d+)?) of \$([\d,]+(?:\.\d+)?) left/;
 type ProviderError = { type: string; message: string; status?: number; response?: { body?: string } };
 type Credit = { left: number; total: number; checkedAt: number };
 // A grant turn in a `turn-*.json` file until a balance read includes it: one in progress reserves its
-// model's usual cost, a finished one counts what it spent.
+// model's fixed amount, a finished one counts what it spent.
 type TurnRecord = { startedAt: number; reserve: number } | { finishedAt: number; spent: number };
 // When any OpenCode process last saw the grant refuse a request for lack of credit, and the credit left
 // at the balance read before it.
@@ -80,9 +84,9 @@ const run = promisify(execFile);
 const home = () => process.env.HOME || homedir();
 const gateway = () => existsSync(join(home(), ".cliproxy-rs/gateway.json"));
 
-// Keep the device bearer in host-tools. Only opaque turn IDs and costs leave this process.
-async function coordinate(action: string, id: string, ...amounts: number[]) {
-  const { stdout } = await run(join(home(), ".nix-profile/bin/host-tools"), ["cliproxy", "grant", action, id, ...amounts.map(String)], {
+// Keep the device bearer in host-tools. Only opaque turn IDs and amounts leave this process.
+async function coordinate(action: string, id: string, amount: number) {
+  const { stdout } = await run(join(home(), ".nix-profile/bin/host-tools"), ["cliproxy", "grant", action, id, String(amount)], {
     timeout: 4000,
   });
   return JSON.parse(stdout);
@@ -136,24 +140,6 @@ async function storedCredit(): Promise<Credit | undefined> {
 async function lastRefusal(): Promise<Refusal | undefined> {
   const refusal = await readJSON("refused.json");
   return Number.isFinite(refusal?.at) ? refusal : undefined;
-}
-
-// Each model's latest turn costs on the grant.
-async function turnCosts(): Promise<Record<string, number[]>> {
-  const costs = await readJSON("costs.json");
-  if (costs === null || typeof costs !== "object" || Array.isArray(costs)) return {};
-  return Object.fromEntries(Object.entries(costs).filter((entry): entry is [string, number[]] => Array.isArray(entry[1])));
-}
-
-async function recordTurnCost(modelID: string, cost: number) {
-  const costs = await turnCosts();
-  costs[modelID] = [...(costs[modelID] ?? []), cost].slice(-keptTurnCosts);
-  await writeState("costs.json", JSON.stringify(costs));
-}
-
-// The nearest-rank percentile: the smallest value that at least `percent` of the values stay within.
-function percentile(sorted: number[], percent: number) {
-  return sorted.length === 0 ? 0 : sorted[Math.ceil((percent * sorted.length) / 100) - 1];
 }
 
 // What grant turns spent after `since` or reserve while in progress. Records that no longer count are
@@ -255,19 +241,13 @@ type Claim = { reserve: number; hold?: Hold; ticket?: string };
 function claimTurn(record: string, modelID: string, now: number, movable: boolean): Promise<Claim> {
   const state = shared();
   const claim = state.claims.then(async () => {
-    const [{ credit, shared }, refusal, costs] = await Promise.all([balances(), lastRefusal(), turnCosts()]);
+    const [{ credit }, refusal] = await Promise.all([balances(), lastRefusal()]);
     const checkedAt = credit?.checkedAt ?? Number.NEGATIVE_INFINITY;
     const refusedAt = refusal?.at ?? Number.NEGATIVE_INFINITY;
     if (now - state.attemptedAt >= creditRefreshMs && (now - checkedAt >= creditRefreshMs || refusedAt > checkedAt)) refreshCredit();
     // Also prunes records that no longer count, even while no balance decides.
     const pending = await pendingSpend(Math.max(checkedAt, now - creditTrustMs), now);
-    // Only the other workstation's sample is shared. Never persist it in
-    // costs.json, which goes back to Predator on the next timer tick.
-    const peer = shared?.peer?.[modelID];
-    const recent = now - shared?.at * 1000 < creditTrustMs && Array.isArray(peer) ? peer : [];
-    const samples = [...(costs[modelID] ?? []), ...recent].filter(Number.isFinite).sort((a, b) => a - b);
-    let reserve = percentile(samples, coveredPercent);
-    const median = percentile(samples, 50);
+    const reserve = turnReserve[modelID] ?? turnReserve["claude-opus-5-5"];
     const central = movable && gateway();
     const current = credit && checkedAt > refusedAt && now - checkedAt < creditTrustMs;
     const free = current ? credit.left - pending : Infinity;
@@ -277,15 +257,13 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
       hold = { summary: "Anthropic grant out of credit", reason: `ran out of credit ${Math.round((now - refusedAt) / 60_000)} min ago` };
     // A balance from before the last refusal decides nothing.
     else if (current) {
-      // Predator may choose the median for expiring credit. The local balance
-      // still protects against a newer refusal or spending not yet synced.
-      if (free <= 0 || free < (central ? median : reserve))
+      if (free < reserve)
         hold = {
           summary: "Anthropic grant credit low",
           reason:
             credit.left <= 0
               ? "has no credit left"
-              : `can spend $${Math.max(free, 0).toFixed(2)} more, but ${coveredPercent}% of its recent turns cost up to $${reserve.toFixed(2)}`,
+              : `can spend $${Math.max(free, 0).toFixed(2)} more, but a turn reserves $${reserve.toFixed(2)}`,
         };
     }
     if (hold !== undefined && movable) return { reserve, hold };
@@ -295,15 +273,10 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
     if (central) {
       const id = randomUUID().replaceAll("-", "");
       try {
-        const reply = await coordinate("reserve", id, reserve, median);
+        const reply = await coordinate("reserve", id, reserve);
         if (typeof reply.hold === "string") return { reserve, hold: { summary: "Anthropic grant unavailable", reason: reply.hold } };
-        if (!Number.isFinite(reply.reserve) || reply.reserve <= 0) throw new Error("Invalid Predator reservation");
-        reserve = reply.reserve;
+        if (reply.reserve !== reserve) throw new Error("Invalid Predator reservation");
         ticket = id;
-        if (free < reserve) {
-          await coordinate("settle", id, 0);
-          return { reserve, hold: { summary: "Anthropic grant credit low", reason: "has too little local credit left" } };
-        }
       } catch (error) {
         console.warn("[grant-fallback] Could not reserve shared credit, using the matching subscription", error);
         return { reserve, hold: { summary: "Anthropic grant unavailable", reason: "could not reserve shared credit" } };
@@ -372,17 +345,12 @@ export default Plugin.define({
     let disposed = false;
 
     // Ends a turn. Its record counts what it spent until the next balance read, or its reserve when the
-    // session can't be read. Only a turn that succeeded on the grant model it started on joins the model's
-    // costs: one that moved shows only part of its cost, and a failed or interrupted one may have stopped
-    // early. Without `succeeded`, the session's last outcome says.
-    async function end(sessionID: string, turn: Turn, succeeded?: boolean) {
+    // session can't be read.
+    async function end(sessionID: string, turn: Turn) {
       turns.delete(sessionID);
       let spent = turn.reserve;
       try {
-        const info = await ctx.session.get({ sessionID });
-        spent = Math.max(info.cost - turn.cost, 0);
-        if ((succeeded ?? info.outcome === "succeeded") && info.model?.providerID === grant && info.model.id === turn.model && spent > 0)
-          await recordTurnCost(turn.model, spent);
+        spent = Math.max((await ctx.session.get({ sessionID })).cost - turn.cost, 0);
       } catch (error) {
         console.error(`[grant-fallback] Could not record the cost of a ${grant}/${turn.model} turn`, error);
       }
@@ -521,7 +489,7 @@ export default Plugin.define({
         const turn = turns.get(event.data.sessionID);
         // An event from before the turn started belongs to an earlier turn that a prompt already ended.
         if (turn === undefined || event.created < turn.startedAt) continue;
-        await end(event.data.sessionID, turn, event.type === "session.execution.succeeded");
+        await end(event.data.sessionID, turn);
       }
     })().catch((error) => {
       if (!controller.signal.aborted) console.error("[grant-fallback] Event subscription failed", error);

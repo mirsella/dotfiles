@@ -11,7 +11,7 @@ Rectangle {
     required property bool loading
     required property int now
     required property string credit
-    required property string reviews
+    required property string turns
     property string pendingRoute: ""
     property bool routeFailed: false
     property PaceColors colors: PaceColors {}
@@ -350,7 +350,7 @@ Rectangle {
             Label { text: view.credit.split(" ")[0]; font.weight: Font.DemiBold }
             Caption {
                 readonly property var grant: view.report?.grant
-                text: [view.reviews, grant?.dailyTarget != null ? "$" + grant.dailyTarget.toFixed(2) + "/day" : ""].filter(Boolean).join(" · ")
+                text: [view.turns, grant?.dailyTarget != null ? "$" + grant.dailyTarget.toFixed(2) + "/day" : ""].filter(Boolean).join(" · ")
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
                 HoverHandler { id: expiry }

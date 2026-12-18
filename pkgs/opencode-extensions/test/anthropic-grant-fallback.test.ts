@@ -72,6 +72,11 @@ const runningTurns = async () => {
   const names = (await readdir(stateDir())).filter((name) => name.startsWith("turn-"));
   return (await Promise.all(names.map(readState))).filter((record) => "startedAt" in record);
 };
+const finishedSpends = async () => {
+  const names = (await readdir(stateDir())).filter((name) => name.startsWith("turn-"));
+  const records = await Promise.all(names.map(readState));
+  return records.filter((record) => "finishedAt" in record).map((record) => record.spent).sort((a, b) => a - b);
+};
 
 const codexbar = (resetDescription: string | undefined) =>
   writeFile(
@@ -204,14 +209,13 @@ else touch "$HOME/taken"; echo '{"reserve":2}'; fi
 `,
     { mode: 0o755 },
   );
-  await writeState("costs.json", { [opus.id]: [2, 2, 6] });
   await writeState("credit.json", { checkedAt: Date.now(), left: 5, total: 200 });
   const { prompt, finish } = await fixture();
   expect(await prompt(opus)).toEqual(opus);
   expect(await prompt(opus, "ses_2")).toEqual(movedOpus);
   await finish(1.25);
   const [a, b, c] = (await readFile(join(home, "claims"), "utf8")).trim().split("\n");
-  expect(a).toMatch(/^cliproxy grant reserve [a-f0-9]{32} 6 2$/);
+  expect(a).toMatch(/^cliproxy grant reserve [a-f0-9]{32} 2$/);
   expect(b).not.toBe(a);
   expect(c).toBe(`cliproxy grant settle ${a.split(" ")[3]} 1.25`);
 });
@@ -274,38 +278,29 @@ test("a request whose session another request moved retries once, then fails", a
   expect(warn).toHaveBeenCalledTimes(2);
 });
 
-test("turns start on the subscription once the credit left covers less than 90% of their model's recent turns", async () => {
+test("turns start on the subscription once the credit left can't cover their model's fixed reserve", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const { prompt, finish } = await fixture();
-  // 9 of these 10 Opus turns cost $9 or less; Haiku's turn cost $0.001.
-  await writeState("costs.json", { "claude-opus-5-5": [10, 1, 9, 2, 8, 3, 7, 4, 6, 5], "claude-haiku-5-5": [0.001] });
-  await writeState("credit.json", { left: 9, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 2, total: 200, checkedAt: Date.now() });
   expect(await prompt(opus)).toEqual(opus);
   await finish(0);
-  await writeState("credit.json", { left: 8.99, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 1.99, total: 200, checkedAt: Date.now() });
   expect(await prompt(opus)).toEqual(movedOpus);
   expect(await prompt(haiku, "ses_2")).toEqual(haiku);
-  // A model without recorded turns keeps the grant until nothing is left.
   expect(await prompt(sonnet, "ses_3")).toEqual(sonnet);
-  await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 0.99, total: 200, checkedAt: Date.now() });
   expect(await prompt(sonnet, "ses_4")).toEqual({ providerID: "claude-agent", id: "sonnet" });
   expect(await notifications()).toEqual([
-    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $8.99 more, but 90% of its recent turns cost up to $9.00, so its turns start on claude-agent/opus until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $1.99 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
   ]);
 });
 
-test("Predator shares the newest balance and peer costs without copying them into local history", async () => {
+test("Predator's shared balance decides when it is newer than the local read", async () => {
   const { prompt } = await fixture();
   const now = Date.now();
-  await writeState("costs.json", { [opus.id]: [1] });
   await writeState("credit.json", { left: 20, total: 200, checkedAt: now - 1000 });
-  await writeState("shared.json", {
-    credit: { left: 4, total: 200, checkedAt: now },
-    peer: { [opus.id]: [6] },
-    at: Math.floor(now / 1000),
-  });
+  await writeState("shared.json", { credit: { left: 1, total: 200, checkedAt: now }, at: Math.floor(now / 1000) });
   expect(await prompt(opus)).toEqual(movedOpus);
-  expect(await readState("costs.json")).toEqual({ [opus.id]: [1] });
   await writeState("credit.json", { left: 9, total: 200, checkedAt: now + 1 });
   setSystemTime(now + 2);
   expect(await prompt(opus, "ses_2")).toEqual(opus);
@@ -313,15 +308,14 @@ test("Predator shares the newest balance and peer costs without copying them int
 
 test("turns in progress reserve credit, and finished ones count what they spent until the next balance read", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
-  await writeState("credit.json", { left: 7, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 5, total: 200, checkedAt: Date.now() });
   const { prompt, finish } = await fixture();
-  // $7 covers two $3 turns, however many start together.
+  // $5 covers two $2 turns, however many start together.
   const sessions = Array.from({ length: 10 }, (_, index) => `ses_${index}`);
   const started = await Promise.all(sessions.map((session) => prompt(opus, session)));
   const [running, done] = sessions.filter((_, index) => started[index] === opus);
   expect(started.filter((model) => model === opus)).toHaveLength(2);
-  // A finished turn that spent $3 leaves $1 beside the other's reserve.
+  // A finished turn that spent $3 leaves nothing beside the other's reserve.
   await finish(3, { sessionID: done });
   expect(await prompt(opus, "ses_d")).toEqual(movedOpus);
   // A later read includes what it spent, so its record goes.
@@ -375,25 +369,24 @@ test("a turn whose prompt never ran, or whose end arrived late, gives way to the
   await announce({ sessionID: "ses_2", created: new Date(2026, 11, 15, 9, 1).getTime() });
   setSystemTime(new Date(2026, 11, 15, 9, 3));
   await finish(0.75, { sessionID: "ses_2" });
-  expect(await readState("costs.json")).toEqual({ "claude-haiku-5-5": [0.25, 0.5] });
+  // A prompt that joined a turn finishes its own record at nothing.
+  expect(await finishedSpends()).toEqual([0, 0.25, 0.5]);
 });
 
 test("a reloaded plugin's turns count their reserve until the next balance read", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
-  await writeState("credit.json", { left: 4, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 3, total: 200, checkedAt: Date.now() });
   const first = await fixture();
   expect(await first.prompt(opus)).toEqual(opus);
   await first.stop();
   expect(await first.prompt(opus, "ses_2")).toEqual(movedOpus);
   setSystemTime(new Date(2026, 11, 15, 9, 1));
-  await writeState("credit.json", { left: 4, total: 200, checkedAt: Date.now() });
+  await writeState("credit.json", { left: 3, total: 200, checkedAt: Date.now() });
   expect(await (await fixture()).prompt(opus, "ses_3")).toEqual(opus);
 });
 
 test("an execution that starts without a new prompt, as one waiting through an interrupt, starts a turn of its own", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
   await writeState("credit.json", { left: 10, total: 200, checkedAt: Date.now() });
   const { prompt, start, finish, pin, switched } = await fixture();
   expect(await prompt(opus)).toEqual(opus);
@@ -405,10 +398,10 @@ test("an execution that starts without a new prompt, as one waiting through an i
   await finish(0.5, { outcome: "interrupted" });
   setSystemTime(new Date(2026, 11, 15, 9, 2));
   await start();
-  expect(await runningTurns()).toEqual([{ startedAt: Date.now(), reserve: 3 }]);
+  expect(await runningTurns()).toEqual([{ startedAt: Date.now(), reserve: 2 }]);
   setSystemTime(new Date(2026, 11, 15, 9, 3));
   await finish(2.5);
-  expect(await readState("costs.json")).toEqual({ "claude-opus-5-5": [3, 2] });
+  expect(await finishedSpends()).toEqual([0.5, 2]);
   // Once the credit can't cover one, such a turn moves too.
   // OpenCode may start the next execution in the millisecond the last one ended.
   await writeState("credit.json", { left: 1, total: 200, checkedAt: Date.now() });
@@ -419,7 +412,6 @@ test("an execution that starts without a new prompt, as one waiting through an i
 
 test("a started event read after its execution ended or gave way to another starts no turn", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
   await writeState("credit.json", { left: 10, total: 200, checkedAt: Date.now() });
   const { pin, run, idle, announce, start } = await fixture();
   pin(opus);
@@ -435,19 +427,17 @@ test("a started event read after its execution ended or gave way to another star
 
 test("prompts that reach a session together start one turn", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
   await writeState("credit.json", { left: 100, total: 200, checkedAt: Date.now() });
   const { prompt, finish } = await fixture();
   expect(await Promise.all([prompt(opus), prompt(opus)])).toEqual([opus, opus]);
-  expect(await runningTurns()).toEqual([{ startedAt: Date.now(), reserve: 3 }]);
+  expect(await runningTurns()).toEqual([{ startedAt: Date.now(), reserve: 2 }]);
   await finish(2);
   expect(await runningTurns()).toEqual([]);
-  expect(await readState("costs.json")).toEqual({ "claude-opus-5-5": [3, 2] });
+  expect(await finishedSpends()).toEqual([0, 2]);
 });
 
 test("a turn claimed while the plugin unloads counts its reserve until the next balance read", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await writeState("costs.json", { "claude-opus-5-5": [3] });
   await writeState("credit.json", { left: 100, total: 200, checkedAt: Date.now() });
   // Another session's claim holds this process's queue.
   let release!: () => void;
@@ -459,7 +449,7 @@ test("a turn claimed while the plugin unloads counts its reserve until the next 
   expect(await started).toEqual(opus);
   expect(await runningTurns()).toEqual([]);
   const [name] = (await readdir(stateDir())).filter((file) => file.startsWith("turn-"));
-  expect(await readState(name)).toEqual({ finishedAt: Date.now(), spent: 3 });
+  expect(await readState(name)).toEqual({ finishedAt: Date.now(), spent: 2 });
 });
 
 test("a prompt the plugin can't check still runs on its own model", async () => {
@@ -484,16 +474,15 @@ test("a refusal the plugin can't act on keeps OpenCode's own retry decision", as
   ]);
 });
 
-test("a grant model with nowhere to move stays on the grant and reserves its cost", async () => {
+test("a grant model with nowhere to move stays on the grant and reserves the Opus amount", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const fable = { providerID: "anthropic-grant", id: "claude-fable-5-2" };
-  await writeState("costs.json", { "claude-fable-5-2": [2] });
   await writeState("credit.json", { left: 1, total: 200, checkedAt: Date.now() });
   const { prompt } = await fixture();
   expect(await prompt(fable)).toEqual(fable);
   expect(await runningTurns()).toEqual([{ startedAt: Date.now(), reserve: 2 }]);
   expect(warn).toHaveBeenCalledWith(
-    "[grant-fallback] anthropic-grant/claude-fable-5-2 can spend $1.00 more, but 90% of its recent turns cost up to $2.00; it has no subscription model, so the turn stays on the grant",
+    "[grant-fallback] anthropic-grant/claude-fable-5-2 can spend $1.00 more, but a turn reserves $2.00; it has no subscription model, so the turn stays on the grant",
   );
 });
 
@@ -565,35 +554,6 @@ test.each([
   else expect(await readState("credit.json")).toEqual({ ...credit, checkedAt: Date.now() });
   if (warning === undefined) expect(warn).not.toHaveBeenCalled();
   else expect(String(warn.mock.calls[0][0])).toContain(warning);
-});
-
-test("a turn that succeeded on the grant model it started on joins that model's costs", async () => {
-  setSystemTime(new Date(2026, 11, 15, 9));
-  await codexbar("$150.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
-  const { pin, prompt, decide, finish } = await fixture();
-  await prompt(haiku);
-  await finish(0.25);
-  expect(await readState("costs.json")).toEqual({ "claude-haiku-5-5": [0.25] });
-  // Moved or switched part way, failed or interrupted turns show only part of their cost.
-  await prompt(haiku);
-  await decide(haiku, exhausted[0]);
-  await finish(0.5);
-  await prompt(haiku);
-  pin(opus);
-  await finish(0.75);
-  setSystemTime(new Date(2026, 11, 15, 9, 1));
-  await writeState("credit.json", { left: 200, total: 200, checkedAt: Date.now() });
-  for (const outcome of ["failed", "interrupted"]) {
-    await prompt(haiku);
-    await finish(1, { outcome });
-  }
-  expect(await readState("costs.json")).toEqual({ "claude-haiku-5-5": [0.25] });
-  // Only the latest 25 turns count.
-  for (let turn = 1; turn <= 30; turn++) {
-    await prompt(haiku);
-    await finish(1 + turn);
-  }
-  expect((await readState("costs.json"))["claude-haiku-5-5"]).toEqual(Array(25).fill(1));
 });
 
 test("only the first move of each day shows a notification", async () => {

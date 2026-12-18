@@ -37,7 +37,7 @@ PlasmoidItem {
             report: Usage.report
             now: Usage.now
             credit: Usage.credit
-            reviews: Pace.grantReviews(Usage.report?.grant)
+            turns: Pace.grantTurns(Usage.report?.grant)
             loading: Usage.loading
             pendingRoute: Usage.pendingRoute
             routeFailed: Usage.routeFailed

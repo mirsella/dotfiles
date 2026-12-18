@@ -55,7 +55,7 @@ in
 
   systemd.user.services.pace-grant = {
     Unit = {
-      Description = "Share promotional balance and recent grant costs with Predator";
+      Description = "Share the promotional balance with Predator";
       ConditionPathExists = "%h/.cliproxy-rs/gateway.json";
     };
     Service = {

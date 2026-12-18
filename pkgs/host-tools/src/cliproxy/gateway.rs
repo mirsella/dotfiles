@@ -61,7 +61,7 @@ pub enum Action {
     },
     /// Print Claude's linked five-hour reset as Unix seconds.
     ClaudeReset,
-    /// Synchronize promotional credit and turn costs with Predator.
+    /// Synchronize the promotional balance with Predator, or reserve or settle a turn.
     Grant {
         #[command(subcommand)]
         action: Option<pace::grant::Claim>,

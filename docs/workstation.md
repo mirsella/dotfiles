@@ -179,19 +179,18 @@ plan was empty before reset, in Ultra, Max order. `cacheReadsAtRisk` counts read
 tokens. The simulation never writes live routing state.
 
 The Claude Platform grant is separate. In Predator mode `pace-grant.timer`
-syncs both workstations' recent turn costs and the latest promotional balance.
-Pace includes the balance in its report for up to six hours. The review count
-divides unreserved credit by the 90th percentile of Opus costs across both machines. The daily
+syncs the latest promotional balance from both workstations.
+Pace includes the balance in its report for up to six hours. The turn count
+divides unreserved credit by the $2 reserve for an Opus turn. The daily
 target shows how much available credit to use each day before expiry.
 After six hours of balance readings, hover over it to see how much credit
 would expire at the current rate. Pace uses up to seven days of readings.
 
-For turns on promotional models, OpenCode reserves the estimated cost
-on Predator before sending the request directly to Anthropic. Both machines
-see the same available balance. The reservation normally covers 90% of
-recent turns. When credit looks likely to expire unused or less than a day
-remains, it covers the median turn instead. A completed turn counts at its
-actual cost until the next balance reading. Abandoned reservations expire
+For turns on promotional models, OpenCode reserves a fixed amount per model
+on Predator before sending the request directly to Anthropic: $2 for Opus,
+$1 for Sonnet and $0.05 for Haiku. Both machines see the same available
+balance, so a turn starts on the grant only while its reserve fits. A
+completed turn counts at its actual cost until the next balance reading. Abandoned reservations expire
 after three hours. If a reservation fails, OpenCode uses the matching
 Claude subscription model.
 
