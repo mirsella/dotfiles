@@ -44,9 +44,11 @@ requires the existing Hermes backup service to publish a verified backup.
 The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
 container images such as Immich.
 The timer starts checking at 01:00 local time. It waits until there are no
-logins, active SSH, web or CLIProxy connections, active Hermes work, heavy load, or running
-backups or storage maintenance. The build takes over two hours on Predator, so
-it must start in an idle slot before 04:00. Activation waits for an idle slot
+logins, active SSH or web connections, CLIProxy requests in the last 10
+minutes, active Hermes work, heavy load, or running backups or storage
+maintenance. CLIProxy use comes from its `pace-events-*.jsonl` request log,
+not from sockets: Caddy keeps idle upstream connections to `:8317`. The build
+takes over two hours on Predator, so it must start in an idle slot before 04:00. Activation waits for an idle slot
 from 04:00 to 07:00. Each check also needs 30 GiB free on root. Without an
 idle slot or free space before the build, the run skips the day; after the
 build, it fails. The idle check runs before the build, after the build, and

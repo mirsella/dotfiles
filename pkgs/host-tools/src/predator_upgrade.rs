@@ -2,10 +2,20 @@ use crate::{predator_boot, util};
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, Timelike};
 use serde::Deserialize;
-use std::{thread, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, SystemTime},
+};
 
 const MIN_FREE: u64 = 30 * 1024 * 1024 * 1024;
 const RECHECK: Duration = Duration::from_secs(5 * 60);
+/// CLIProxy appends a row to a daily `pace-events-*.jsonl` here for each
+/// upstream request it finishes.
+const CLIPROXY_STATE: &str = "/var/lib/cliproxy/.cliproxy-rs";
+/// Agents pause between turns; don't restart CLIProxy during a session.
+const CLIPROXY_QUIET: Duration = Duration::from_secs(10 * 60);
 const MAINTENANCE: &[&str] = &[
     "db-backup.service",
     "ente-db-backup.service",
@@ -74,25 +84,53 @@ fn has_login(output: &str) -> Result<bool> {
         .any(|session| !matches!(session.class.as_str(), "manager" | "manager-early")))
 }
 
+/// Fails while CLIProxy finished a request within `CLIPROXY_QUIET` of `now`.
+/// Catalog probes, Pace calls and Caddy's pooled upstream connections add no
+/// rows, so they don't count as use.
+fn cliproxy_quiet(dir: &Path, now: SystemTime) -> Result<()> {
+    let mut last = None;
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("pace-events-") && name.ends_with(".jsonl") {
+            last = last.max(Some(entry.metadata()?.modified()?));
+        }
+    }
+    if let Some(last) = last {
+        // A timestamp in the future counts as current use.
+        let age = now.duration_since(last).unwrap_or_default();
+        ensure!(
+            age >= CLIPROXY_QUIET,
+            "CLIProxy served a request {}s ago",
+            age.as_secs()
+        );
+    }
+    Ok(())
+}
+
 fn check_idle(user: &str) -> Result<()> {
     ensure!(
         !has_login(&capture("loginctl", &["list-sessions", "--json=short"])?)?,
         "a user is logged in"
     );
-    // Include direct SSH and public web/proxy connections.
+    // Direct SSH and public web connections. Remote CLIProxy clients arrive
+    // through Caddy on 443, which holds its own idle connections to :8317, so
+    // CLIProxy use is judged by its request log instead.
     let connections = capture(
         "ss",
         &[
             "-Hnt",
             "state",
             "established",
-            "( sport = :22 or sport = :80 or sport = :443 or sport = :4096 or sport = :14096 or sport = :8317 )",
+            "( sport = :22 or sport = :80 or sport = :443 or sport = :4096 or sport = :14096 )",
         ],
     )?;
     ensure!(
         connections.trim().is_empty(),
-        "SSH, web or CLIProxy clients are connected"
+        "SSH or web clients are connected"
     );
+    cliproxy_quiet(Path::new(CLIPROXY_STATE), SystemTime::now())?;
     let load: f64 = util::read("/proc/loadavg")?
         .split_whitespace()
         .next()
@@ -313,6 +351,25 @@ mod tests {
         assert!(has_login(r#"[{"class":"manager"},{"class":"user"}]"#)?);
         assert!(has_login(r#"[{"class":"future-class"}]"#)?);
         assert!(has_login(r#"[{}]"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_recent_cliproxy_request_counts_as_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let touch = |name: &str, age: u64| -> Result<()> {
+            fs::File::create(dir.path().join(name))?
+                .set_modified(now - Duration::from_secs(age))?;
+            Ok(())
+        };
+        cliproxy_quiet(dir.path(), now)?;
+        touch("config.yaml", 0)?;
+        touch("pace-events-20804.jsonl", 3600)?;
+        cliproxy_quiet(dir.path(), now)?;
+        touch("pace-events-20805.jsonl", 60)?;
+        assert!(cliproxy_quiet(dir.path(), now).is_err());
+        assert!(cliproxy_quiet(&dir.path().join("missing"), now).is_err());
         Ok(())
     }
 
