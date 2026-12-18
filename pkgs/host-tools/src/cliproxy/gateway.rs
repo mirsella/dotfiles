@@ -460,21 +460,23 @@ fn selection_lock(dir: &Path) -> Result<fs::File> {
 }
 
 pub fn run(action: Action) -> Result<()> {
+    // Predator's units run these; the drain runs as root, which home() refuses.
+    if let Action::Server(task) = action {
+        return match task {
+            Server::Init => super::init(),
+            Server::Drain => super::drain(),
+            Server::CheckLogins => super::check_logins(),
+            Server::Api => pace::api::serve(),
+            Server::Collect => pace::collect(),
+            Server::Hermes => pace::insights::hermes(),
+        };
+    }
     let dir = home()?.join(".cliproxy-rs");
     let agent = local_agent();
     let remote = match action {
+        Action::Server(_) => unreachable!("dispatched above"),
         Action::Serve => return serve(dir),
         Action::Watch => return failover::watch(&dir, &agent),
-        Action::Server(task) => {
-            return match task {
-                Server::Init => super::init(),
-                Server::Drain => super::drain(),
-                Server::CheckLogins => super::check_logins(),
-                Server::Api => pace::api::serve(),
-                Server::Collect => pace::collect(),
-                Server::Hermes => pace::insights::hermes(),
-            };
-        }
         Action::Pace => return pace::report(),
         Action::Direct => return pace::direct::sync(&dir),
         Action::Route { mode } => return pace::route_claude(mode),
