@@ -243,7 +243,7 @@
   "sound_theme": "signature",
   "transcription": {
     "language": "en",
-    "model": "cohere_transcribe"
+    "model": "cohere_transcribe_2"
   },
   "transcription_device": "auto",
   "ui_language": "en",
@@ -294,7 +294,8 @@
     },
     {
       "sounds_like": [
-        "My T-minions"
+        "My T-minions",
+        "mighty millions"
       ],
       "term": "Mighty Minions"
     },
