@@ -1,12 +1,48 @@
 //! A separate workstation service can detect a dead relay as well as a dead
 //! upstream. Never infer an outage from an individual generation or a quota.
+//!
+//! Predator's nightly upgrade waits for a moment with no web connections, so
+//! an idle workstation must not reach Predator every check. It checks only
+//! its local relay, and reaches Predator around recent generations, during a
+//! suspected outage, and every half hour.
 use super::{LISTEN, Login, central, private_key, selection_lock, switch_locked, util};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     path::Path,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
+
+/// The relay stamps this file in the gateway directory for each generation.
+const USED: &str = "relay-used";
+/// Recent generations keep full-rate checks of Predator.
+const ACTIVE: Duration = Duration::from_secs(10 * 60);
+/// An idle workstation still notices an outage within this interval.
+const IDLE_PROBE: Duration = Duration::from_secs(30 * 60);
+
+pub(super) fn mark_used(dir: &Path) -> Result<()> {
+    fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join(USED))?
+        .set_modified(SystemTime::now())?;
+    Ok(())
+}
+
+/// Time since the relay's last generation. A future stamp counts as current.
+fn last_use(dir: &Path) -> Result<Option<Duration>> {
+    match fs::metadata(dir.join(USED)) {
+        Ok(meta) => Ok(Some(meta.modified()?.elapsed().unwrap_or_default())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn reach_predator(failures: u8, used: Option<Duration>, probed: Option<Duration>) -> bool {
+    failures > 0
+        || used.is_some_and(|age| age < ACTIVE)
+        || probed.is_none_or(|age| age >= IDLE_PROBE)
+}
 
 #[derive(Default)]
 struct Outage {
@@ -28,13 +64,8 @@ impl Outage {
     }
 }
 
-fn unavailable(dir: &Path, agent: &ureq::Agent) -> Result<bool> {
-    let key = private_key(&dir.join("client-key"))?;
-    match agent
-        .get(format!("http://{LISTEN}/v1/models"))
-        .header("Authorization", format!("Bearer {key}"))
-        .call()
-    {
+fn down<T>(what: &str, result: Result<T, ureq::Error>) -> Result<bool> {
+    match result {
         Ok(_) | Err(ureq::Error::StatusCode(429)) => Ok(false),
         Err(
             e @ (ureq::Error::StatusCode(500..=599)
@@ -42,11 +73,30 @@ fn unavailable(dir: &Path, agent: &ureq::Agent) -> Result<bool> {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Timeout(_)),
         ) => {
-            eprintln!("Predator catalog via relay unavailable: {e}");
+            eprintln!("{what} unavailable: {e}");
             Ok(true)
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn unavailable(dir: &Path, agent: &ureq::Agent) -> Result<bool> {
+    let key = private_key(&dir.join("client-key"))?;
+    down(
+        "Predator catalog via relay",
+        agent
+            .get(format!("http://{LISTEN}/v1/models"))
+            .header("Authorization", format!("Bearer {key}"))
+            .call(),
+    )
+}
+
+/// The relay answers its own health route without reaching Predator.
+fn relay_down(agent: &ureq::Agent) -> Result<bool> {
+    down(
+        "Relay",
+        agent.get(format!("http://{LISTEN}/healthz")).call(),
+    )
 }
 
 fn fallback(dir: &Path, agent: &ureq::Agent, selection: SystemTime) -> Result<bool> {
@@ -98,11 +148,22 @@ fn notify(title: &str, body: &str) -> Result<()> {
 pub(super) fn watch(dir: &Path, agent: &ureq::Agent) -> Result<()> {
     let mut outage = Outage::default();
     let mut switched = false;
+    let mut probed: Option<Instant> = None;
     loop {
         if central(dir)? {
             switched = false;
             let selected = fs::metadata(dir.join("gateway.json"))?.modified()?;
-            if outage.observe(selected, unavailable(dir, agent)?) {
+            let failed = if reach_predator(
+                outage.failures,
+                last_use(dir)?,
+                probed.map(|at| at.elapsed()),
+            ) {
+                probed = Some(Instant::now());
+                unavailable(dir, agent)?
+            } else {
+                relay_down(agent)?
+            };
+            if outage.observe(selected, failed) {
                 match fallback(dir, agent, selected) {
                     Ok(true) => switched = true,
                     Ok(false) => outage = Outage::default(),
@@ -153,4 +214,21 @@ fn recovery_or_reselection_cancels_the_outage() {
         assert!(!outage.observe(stamp, failure));
     }
     assert!(outage.observe(second, true));
+}
+
+#[test]
+fn an_idle_workstation_reaches_predator_only_every_half_hour() -> Result<()> {
+    let min = |m: u64| Some(Duration::from_secs(m * 60));
+    assert!(reach_predator(0, None, None));
+    assert!(!reach_predator(0, None, min(1)));
+    assert!(!reach_predator(0, min(11), min(29)));
+    assert!(reach_predator(0, None, min(30)));
+    assert!(reach_predator(0, min(2), min(1)));
+    assert!(reach_predator(1, None, min(1)));
+
+    let dir = tempfile::tempdir()?;
+    assert_eq!(last_use(dir.path())?, None);
+    mark_used(dir.path())?;
+    assert!(last_use(dir.path())?.is_some_and(|age| age < ACTIVE));
+    Ok(())
 }

@@ -586,6 +586,10 @@ async fn forward(relay: Relay, request: Request) -> Result<Response> {
         }
     }
     let post = parts.method == axum::http::Method::POST;
+    if post && let Err(e) = failover::mark_used(&relay.dir) {
+        // Only check frequency depends on it; never fail the generation.
+        eprintln!("gateway: cannot record relay use: {e:#}");
+    }
     let mut upstream = relay.client.request(parts.method, url).bearer_auth(key);
     // OpenCode can also send its own OAuth bearer. Only the selected gateway
     // key and protocol/session headers may cross the workstation boundary.

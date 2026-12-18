@@ -573,10 +573,13 @@ The switch checks for unapplied edits, then renders only the three managed
 client files. Reopen clients after switching. A failed check leaves the
 choice intact.
 
-Each workstation checks the authenticated catalog through its own relay
-every 15 seconds while Predator is selected. After three consecutive network
-or server failures, `gateway-failover.service` checks Sleev, both CLI logins
-and direct provider connectivity, then verifies the outage once more.
+While Predator is selected, each workstation checks its relay every 15
+seconds. The check fetches the authenticated catalog from Predator only within
+10 minutes of a generation through the relay, after a failed check, or once
+every 30 minutes. Otherwise it checks only the relay's local `/healthz`, so an
+idle workstation doesn't keep a web connection open during Predator's nightly
+upgrade window. After three consecutive network or server failures,
+`gateway-failover.service` checks Sleev, both CLI logins and direct provider connectivity, then verifies the outage once more.
 It switches only that machine to local and shows a desktop notification.
 It also notifies if the switch is blocked. Reopen clients that cached the old
 route. Run `host-tools cliproxy predator` to switch back. Quota errors, failed
