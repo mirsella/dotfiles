@@ -305,6 +305,14 @@ assert.equal(prefer({...ready, limits: {...ready.limits, session: {used: 100, re
 assert.equal(prefer(max, {...ultra, cooling: true}), "—")
 assert.equal(prefer(ready, broken), "—")
 assert.equal(pace.grant({provider: "claudeplatform", usage: { providerCost: {balance: 100} }}, Date.now()), "")
+assert.equal(pace.grant({checkedAt: now * 1000, left: 0, total: 0}, now * 1000), "$0 · No active grant")
+// Two hours into a five-hour window, 70% left is ten points ahead of the 60% pace.
+const session = project({...account("Max", 10, 3, 10), limits: {weekly: {used: 10, reset: now + 3 * day},
+    session: {used: 30, reset: now + 3 * 3600}}}).session
+assert.equal(session.left, 70)
+close(session.delta, 10)
+assert.equal(project({...account("Max", 10, 3, 10), limits: {weekly: {used: 10, reset: now + 3 * day},
+    session: {used: 30, reset: now - 1}}}).session, null)
 const credit = "$1,000.00 of $2,000.00 left · Expires Jan 3, 2027 (UTC)"
 const tranche = {description: credit, checkedAt: now * 1000}
 assert.equal(pace.grant(tranche, now * 1000), credit)

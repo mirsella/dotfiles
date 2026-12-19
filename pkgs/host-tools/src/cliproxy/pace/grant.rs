@@ -168,6 +168,18 @@ impl Ledger {
             daily_target: free / days.max(1.),
         }))
     }
+
+    /// Report the current balance, or a fresh reading with no promotion as $0.
+    fn shown(&self, now: i64) -> Result<Option<Value>> {
+        if let Some(credit) = self.credit(now)? {
+            return Ok(Some(serde_json::to_value(credit)?));
+        }
+        Ok(self
+            .reading
+            .as_ref()
+            .filter(|r| r.description.is_none() && now - r.at < 6 * HOUR)
+            .map(|r| json!({"checkedAt":r.at*1000,"left":0,"total":0})))
+    }
 }
 
 pub(super) fn claim(dir: &Path, device: usize, action: Claim, now: i64) -> Result<Value> {
@@ -237,10 +249,7 @@ pub fn send(action: Claim) -> Result<()> {
 
 pub(super) fn summary(dir: &Path, now: i64) -> Result<Option<Value>> {
     let ledger: Ledger = util::load_json(&dir.join("pace-grant.json"))?;
-    let Some(credit) = ledger.credit(now)? else {
-        return Ok(None);
-    };
-    Ok(Some(serde_json::to_value(credit)?))
+    ledger.shown(now)
 }
 
 pub(super) fn store(dir: &Path, update: Update, now: i64) -> Result<Value> {
@@ -270,14 +279,7 @@ pub(super) fn store(dir: &Path, update: Update, now: i64) -> Result<Value> {
                 ledger.reading = Some(reading);
             }
         }
-        let credit = ledger.credit(now)?.map(|c| json!(c)).or_else(|| {
-            ledger
-                .reading
-                .as_ref()
-                .filter(|r| r.description.is_none())
-                .map(|r| json!({"checkedAt":r.at*1000,"left":0,"total":0}))
-        });
-        Ok(json!({"credit":credit,"at":now}))
+        Ok(json!({"credit":ledger.shown(now)?,"at":now}))
     })
 }
 
@@ -408,6 +410,22 @@ mod tests {
         assert_eq!(summary(dir.path(), at)?.unwrap()["left"], 20.5);
         assert!(summary(dir.path(), at + 6 * HOUR)?.is_none());
         assert!(store(dir.path(), update(at + 1, "201"), at).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_grant_stays_visible_until_stale() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let at = 1797514442;
+        let reading = Some(Reading {
+            at,
+            description: None,
+        });
+        store(dir.path(), Update { reading }, at)?;
+        let shown = summary(dir.path(), at)?.unwrap();
+        assert_eq!(shown["left"], 0);
+        assert!(shown["description"].is_null());
+        assert!(summary(dir.path(), at + 6 * HOUR)?.is_none());
         Ok(())
     }
 }

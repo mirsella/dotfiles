@@ -314,7 +314,10 @@ fn show_predator(models: Result<usize>, pace: Result<(i64, Value)>) -> bool {
                     println!("    Capacity vs Ultra: {capacity} · 5h cost: {cost}");
                 }
             }
-            if let Some(balance) = report["grant"]["description"].as_str() {
+            if report["grant"].is_object() {
+                let balance = report["grant"]["description"]
+                    .as_str()
+                    .unwrap_or("$0 · No active grant");
                 println!("  API grant {balance}");
                 let grant = &report["grant"];
                 if let Some(target) = grant["dailyTarget"].as_f64() {

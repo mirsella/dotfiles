@@ -258,13 +258,58 @@ Rectangle {
                                 "Even if you stop now, a limit or early depletion is still expected." :
                                 "Estimated cut to keep each plan available until\n15 minutes before its weekly reset."
                         }
+                        // One compact line per live five-hour window.
+                        Repeater {
+                            model: card.row.plans.filter(p => p.session)
+                            RowLayout {
+                                id: session
+                                required property var modelData
+                                readonly property var window: modelData.session
+                                x: 8
+                                width: metrics.width - 16
+                                spacing: 6
+                                Caption {
+                                    text: card.row.plans.length > 1 ? session.modelData.plan + " 5h" : "5h"
+                                    font.pixelSize: 11
+                                }
+                                Label {
+                                    text: Pace.percent(session.window.left)
+                                    color: session.window.left <= 0 ? view.colors.negative : view.colors.text
+                                    font.weight: Font.Medium
+                                }
+                                Label {
+                                    text: Pace.signed(session.window.delta)
+                                    color: view.colors.delta(session.window.delta)
+                                    font.pixelSize: 11
+                                }
+                                SessionBar {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 24
+                                    implicitHeight: 4
+                                    window: session.window
+                                    colors: view.colors
+                                    ink: view.colors.text
+                                }
+                                Caption {
+                                    // Single-plan cards are too narrow; the tooltip keeps the reset.
+                                    visible: session.width >= 204
+                                    text: "resets in " + Pace.duration(session.window.reset - view.now)
+                                    font.pixelSize: 11
+                                }
+                                HoverHandler { id: sessionInfo }
+                                QQC.ToolTip.visible: sessionInfo.hovered
+                                QQC.ToolTip.text: session.modelData.plan + " five-hour window · " + Pace.percent(session.window.left) +
+                                    " left, " + Pace.signed(session.window.delta) + " vs linear pace (tick).\nResets " +
+                                    Qt.formatDateTime(new Date(session.window.reset * 1000), "ddd d hh:mm") + "."
+                            }
+                        }
                         Row {
                             width: parent.width
+                            visible: card.row.plans.some(p => p.details)
                             Repeater {
                                 model: card.row.plans
                                 Caption {
                                     required property var modelData
-                                    visible: !!text
                                     text: modelData.details || ""
                                     font.pixelSize: 11
                                     width: metrics.width / card.row.plans.length

@@ -2,6 +2,7 @@ const day = 86400
 // Match PACED_LEAD. Never shift the actual refill or the bridge to it.
 const pacedLead = 15 * 60
 const pacedWeek = 7 * day - pacedLead
+const fiveHours = 5 * 3600
 const routes = [
     { id: "paced-reset", label: "Paced reset" },
     { id: "max-first", label: "Max first" },
@@ -26,17 +27,20 @@ function account(a, checked, now, start) {
     const points = trace.filter(p => p[0] >= first)
     if (trace[0][0] < first && points[0][0] > first)
         points.unshift([first, valueAt(trace, first)])
-    const session = a.limits.session
+    const s = a.limits.session
+    // Pace the five-hour window like the week: a linear allowance to its reset.
+    const session = left && s && s.reset > now ? {
+        left: 100 - s.used, reset: s.reset,
+        delta: 100 - s.used - 100 * Math.min(fiveHours, Math.max(0, s.reset - checked)) / fiveHours
+    } : null
     const details = []
-    if (left && session && session.reset > now)
-        details.push("5h: " + (100 - session.used).toFixed(0) + "% left")
     for (const model in a.limits.scoped) {
         const w = a.limits.scoped[model]
         if (left && w.reset > now && w.used > 0)
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
     return { plan, price: a.capacity ? 200 * a.capacity : a.price, left, delta, reset: week.reset, target, points, source: a,
-             empty: left === 0 ? checked : null, risk: false, details: details.join("   ·   ") }
+             empty: left === 0 ? checked : null, risk: false, session, details: details.join("   ·   ") }
 }
 
 function personalShare(split) {
@@ -562,7 +566,8 @@ function duration(seconds) {
 function grant(record, now) {
     if (!record || !Number.isFinite(record.checkedAt) ||
         record.checkedAt > now + 30000 || now - record.checkedAt >= 6 * 3600000) return ""
-    return record.description || ""
+    // A fresh reading without a promotion stays visible as an empty grant.
+    return record.description || "$0 · No active grant"
 }
 
 // The anthropic-grant-fallback plugin's fixed reserve for one Opus turn.

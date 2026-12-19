@@ -44,11 +44,29 @@ MouseArea {
                 id: row
                 required property var modelData
                 height: 17
-                Text {
+                Item {
                     width: 45
-                    text: row.modelData.label
-                    font.pixelSize: 12
-                    color: panel.colors.accent(row.modelData.label)
+                    height: parent.height
+                    Text {
+                        id: label
+                        text: row.modelData.label
+                        font.pixelSize: 12
+                        color: panel.colors.accent(row.modelData.label)
+                    }
+                    Loader {
+                        id: bar
+                        readonly property var plan: row.modelData.plans?.find(p => p.session)
+                        active: !!plan
+                        anchors.top: label.bottom
+                        anchors.topMargin: -1
+                        sourceComponent: SessionBar {
+                            width: label.width
+                            height: 2
+                            window: bar.plan.session
+                            colors: panel.colors
+                            ink: panel.ink
+                        }
+                    }
                 }
                 Text {
                     width: 40
