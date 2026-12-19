@@ -63,6 +63,34 @@ them. While executable caching was on, on Dec 12, build scripts hit 436 times
 and missed 20. With it off, compiling them uncached took 7.1k seconds on main
 and 4.5k on the laptop over Dec 8-11.
 
+`worktree-seed-backport.patch` brings three upstream fixes for importing
+incremental state from another worktree: `27c5f3a0` (configurable
+`incremental_seed_max_size`, default 4 GiB), `071f59f7` (up to 128 donor build
+directories, build-directory-relative operands, split lint flags) and
+`d6e26ba8` (a bound on total donor scans). `seed-clone-budget.patch` then lets
+reflinked files spend their own 16 GiB bound, so only independent copies count
+against `incremental_seed_max_size`. Upstream charges every file's full size
+even when it is cloned, up to `fd47fcbe` (Dec 19), although `071f59f7`'s
+commit message describes a 16 GiB clone bound; keep this patch on a rebase
+until upstream code has one. Clones need a filesystem that supports reflinks,
+such as btrfs or XFS. On others every file counts against the size limit.
+Mighty Minions' `libgame_client` test and LLVM units hold 2.6-4.5 GiB of
+incremental state. That and the untagged targets below kept every first edit
+in a new worktree from importing a donor: 135 seeds on main and 100 on the
+laptop found none between Dec 8 and 19, at a median of 197-255 s each.
+Upstream's later seed-policy changes (`609a88f4`, `afd54954`, `d1690a2d`) stay
+out. `afd54954` also lowers the default size limit to 1 GiB, so set
+`incremental_seed_max_size` explicitly when rebasing past it.
+
+Kache offers a worktree as a donor only after a build through Kache has
+registered its target directory, and it registers only targets with Cargo's
+`CACHEDIR.TAG`. Cargo writes that tag only into a target directory it creates
+itself, so a worktree whose `target/` some other tool created first is never a
+donor. Mighty Minions' `scripts/seed-assets.sh` writes the tag when it seeds a
+new worktree. Worktrees created before that fix were tagged by hand on Dec 19.
+With both fixes, the first `libgame_client` edit in a fresh worktree imported a
+donor and compiled in 41 s instead of seeding in 252 s (Dec 19, laptop).
+
 Main keeps 300 GiB and the laptop 200 GiB, both with executable caching off and
 no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
 evicted entries and the laptop under 1k. Keep executable caching off: Mighty
