@@ -370,6 +370,12 @@
 +        self.pace_paused.remove(id);
          let mut models: Vec<String> = self
              .cooldowns
+@@ -1993,4 +2121,5 @@
+     /// Clears every cooldown of one credential; returns the model keys that had one.
+     pub(crate) fn reset_cooldowns(&mut self, id: &str) -> Vec<String> {
++        self.pace_paused.remove(id);
+         let mut models: Vec<String> = self
+             .cooldowns
 --- a/crates/cpa-server/src/usage_record.rs
 +++ b/crates/cpa-server/src/usage_record.rs
 @@ -2099,8 +2099,29 @@
@@ -464,7 +470,7 @@
 @@ -40,4 +41,11 @@
      mock.seen.lock().unwrap().push(token.clone());
      match mock.mode {
-+        Mode::MaxLimit(weekly) if token == "Bearer fake-a" && mock.seen.lock().unwrap().len() > 2 => {
++        Mode::MaxLimit(weekly) if token == "Bearer fake-a" && mock.seen.lock().unwrap().len() == 3 => {
 +            (StatusCode::TOO_MANY_REQUESTS, [
 +                ("retry-after", "100"),
 +                ("anthropic-ratelimit-unified-5h-status", "rejected"),
@@ -487,7 +493,7 @@
 +        let (url, proxy) = serve(app).await;
          Self {
              url,
-@@ -186,4 +201,122 @@
+@@ -186,4 +201,128 @@
  }
 
 +#[tokio::test]
@@ -525,6 +531,12 @@
 +            assert_eq!(send(id).await.unwrap().status().as_u16(),200);
 +        }
 +        assert!(fixture.seen()[3..].iter().all(|s|s=="Bearer fake-b"));
++        // A banked reset must end the stop along with the cooldown.
++        fixture.rt.store().reset_cooldowns("a");
++        for _ in 0..2 {
++            assert_eq!(send("after reset").await.unwrap().status().as_u16(),200);
++            assert_eq!(fixture.seen().last().unwrap(),"Bearer fake-a");
++        }
 +    }
 +}
 +
