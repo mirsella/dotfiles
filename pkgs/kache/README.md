@@ -67,20 +67,16 @@ and 4.5k on the laptop over Dec 8-11.
 incremental state from another worktree: `27c5f3a0` (configurable
 `incremental_seed_max_size`, default 4 GiB), `071f59f7` (up to 128 donor build
 directories, build-directory-relative operands, split lint flags) and
-`d6e26ba8` (a bound on total donor scans). `seed-clone-budget.patch` then lets
-reflinked files spend their own 16 GiB bound, so only independent copies count
-against `incremental_seed_max_size`. Upstream charges every file's full size
-even when it is cloned, up to `fd47fcbe` (Dec 19), although `071f59f7`'s
-commit message describes a 16 GiB clone bound; keep this patch on a rebase
-until upstream code has one. Clones need a filesystem that supports reflinks,
-such as btrfs or XFS. On others every file counts against the size limit.
-Mighty Minions' `libgame_client` test and LLVM units hold 2.6-4.5 GiB of
-incremental state. That and the untagged targets below kept every first edit
-in a new worktree from importing a donor: 135 seeds on main and 100 on the
-laptop found none between Dec 8 and 19, at a median of 197-255 s each.
-Upstream's later seed-policy changes (`609a88f4`, `afd54954`, `d1690a2d`) stay
-out. `afd54954` also lowers the default size limit to 1 GiB, so set
-`incremental_seed_max_size` explicitly when rebasing past it.
+`d6e26ba8` (a bound on total donor scans). The configuration raises that size to
+16 GiB: upstream counts every imported file in full, even when the filesystem
+clones it, and kept it that way when it reviewed a separate clone bound
+(kunobi-ninja/kache#2129). An import between worktrees on one btrfs filesystem
+writes almost no data. Mighty Minions' `libgame_client` test and LLVM units
+hold 2.6-4.5 GiB of incremental state. That and the untagged targets below kept
+every first edit in a new worktree from importing a donor: 135 seeds on main and
+100 on the laptop found none between Dec 8 and 19, at a median of 197-255 s
+each. Upstream's later seed-policy changes (`609a88f4`, `afd54954`, `d1690a2d`)
+stay out.
 
 Kache offers a worktree as a donor only after a build through Kache has
 registered its target directory, and it registers only targets with Cargo's

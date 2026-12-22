@@ -34,6 +34,7 @@ in
         local_max_size = "${config.workstation.kache.maxSize}"
         cache_executables = false
         bypass_crates = ["mobile"]
+        incremental_seed_max_size = "16GiB"
         explain_miss = true
         record_sessions = true
       '';
