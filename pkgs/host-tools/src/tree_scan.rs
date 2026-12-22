@@ -498,6 +498,20 @@ impl Walk<'_> {
                 if git_folder {
                     self.note_repository(&entry.path(), found);
                 }
+                // `git worktree add worktrees/x` in the bare repository puts the
+                // working files in the registration's own folder.
+                if git == GitScan::Worktrees
+                    && !entry
+                        .path()
+                        .join(".git")
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                {
+                    found.problems.push(format!(
+                        "{} holds a checkout and its Git registration in one folder",
+                        entry.path().display()
+                    ));
+                }
                 if !git_folder || self.sizes {
                     let path = entry.path();
                     let child_git = if git_folder || git == GitScan::Ignore {

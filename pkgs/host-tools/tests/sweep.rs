@@ -888,6 +888,25 @@ fn checkout_without_its_registration_stays_when_its_files_are_not_enough() -> Re
 }
 
 #[test]
+fn worktree_sharing_its_registration_folder_stays() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let job = home.join("dev/scratch/job");
+    let bare = job.join("project.git");
+    orphan(&home.join("src/project"), &home.join("src/lost"))?;
+    fs::create_dir_all(&job)?;
+    git(&home, &["clone", "-q", "--bare", "src/project", bare.to_str().unwrap()])?;
+    git(&bare, &["worktree", "add", "-q", "worktrees/feature"])?;
+    let note = bare.join("worktrees/feature/note");
+    fs::write(&note, "unsaved\n")?;
+    age(&job, SystemTime::now() - Duration::from_secs(8 * 86_400))?;
+    let log = recovery_command(&home, &["auto", "--only", "workspaces"], true)?;
+    assert!(note.exists(), "{log}");
+    assert!(log.contains("worktrees/feature holds a checkout"), "{log}");
+    Ok(())
+}
+
+#[test]
 fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;

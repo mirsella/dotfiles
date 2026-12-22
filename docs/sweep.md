@@ -177,8 +177,9 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   state, and reports it only if another repository, such as a moved original,
   still lists it. A `git worktree lock` held in a moved original is not seen.
 - Preserve anything sweep cannot verify. Too much unsaved data, a
-  broken repository, or a nested worktree outside the workspace
-  warrants one notification until its state changes. A generated SwiftPM
+  broken repository, a nested worktree outside the workspace, or one created
+  directly in a bare repository's `worktrees/` folder warrants one
+  notification until its state changes. A generated SwiftPM
   checkout with a missing object store can go only if an independent local
   SwiftPM mirror verifies its pin and history, and its index and working
   files match the pin. A change to T3 data shape fails with a notification.
