@@ -200,6 +200,11 @@ On Arch, after verifying key-based access, install
 Run `sudo sshd -t` before `sudo systemctl reload sshd`, then test a new login
 before closing the current session.
 
+On `main`, also install
+[`sshd-cargo-env.conf`](../arch/maintenance/sshd-cargo-env.conf) as
+`/etc/ssh/sshd_config.d/01-cargo-env.conf` the same way, so that builds started
+with `ssh main <command>` go through Kache.
+
 The Chezmoi `ssh/<hostname>` template directory and the `SSH backup: <hostname>`
 notes in Proton Pass contain copies encrypted to the desktop identity and,
 for Predator, also to Predator's user identity (see [Age identities](#age-identities)).
