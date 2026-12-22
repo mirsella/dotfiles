@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let entries: Vec<VocabularyEntry> = serde_json::from_slice(&fs::read(vocabulary)?)?;
     let mut terms = Vec::new();
     let mut aliases = Vec::new();
-    for (index, entry) in entries.into_iter().take(64).enumerate() {
+    for (index, entry) in entries.into_iter().enumerate() {
         match entry {
             VocabularyEntry::Term(term) => terms.push(term),
             VocabularyEntry::WithAliases { term, sounds_like } => {
@@ -93,6 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         // Match Hex's Normal vocabulary boost.
                         boost: Some(2.5),
                         sounds_like: aliases,
+                        ..ParakeetVocabularyOptions::default()
                     },
                 )),
                 ..RunOptions::default()

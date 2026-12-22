@@ -4,8 +4,8 @@ let
   transcribe = fetchFromGitHub {
     owner = "anomalyco";
     repo = "transcribe.cpp";
-    rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a";
-    hash = "sha256-1VztJ0VhPTjAuk4J0NT9KapDOqplegpHOqHsTpfHXWc=";
+    rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e";
+    hash = "sha256-BSVlIvzY3bTPEZNY4VOZHfoWrwkWM644ls/diJ+9VCo=";
   };
 in
 rustPlatform.buildRustPackage {
