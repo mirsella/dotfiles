@@ -81,12 +81,10 @@ assert.ok(at(slow, 1) > at(claude, 1))
 const simultaneous = pace.summary({checked: now, accounts: [max, account("Ultra", 100, 2, 24)]}, now).rows[0]
 assert.equal(at(simultaneous, 2, true), 0)
 assert.equal(at(simultaneous, 2), 150)
-const measured = pace.summary({checked: now, accounts: [
-    {...max, capacity: 0.63}, {...account("Ultra", 100, 2, 24), margin: 3, dayMargin: 6}
+const margins = pace.summary({checked: now, accounts: [
+    max, {...account("Ultra", 100, 2, 24), margin: 3, dayMargin: 6}
 ]}, now)
-assert.equal(measured.ceiling, 170)
-assert.equal(pace.schedule(measured.rows[0].plans, now, measured.end)[0].margin, 6)
-close(at(measured.rows[0], 2), 163)
+assert.equal(pace.schedule(margins.rows[0].plans, now, margins.end)[0].margin, 6)
 assert.equal(at(simultaneous.plans[1], 2), 100)
 assert.equal(at(pace.summary({checked: now, accounts: [max]}, now).rows[0], 2), 50)
 assert.equal(simultaneous.points.filter(p => p[0] === now + 2 * day).length, 2)
@@ -312,7 +310,28 @@ const session = project({...account("Max", 10, 3, 10), limits: {weekly: {used: 1
 assert.equal(session.left, 70)
 close(session.delta, 10)
 assert.equal(project({...account("Max", 10, 3, 10), limits: {weekly: {used: 10, reset: now + 3 * day},
-    session: {used: 30, reset: now - 1}}}).session, null)
+    session: {used: 30, reset: now - 1}}}).session.reset, null)
+const limited = extra => project({...account("Max", 10, 3, 10), limits: {weekly: {used: 10, reset: now + 3 * day}, ...extra}})
+assert.equal(limited({}).session, null)
+assert.equal(limited({idle: true}).session.left, 100)
+assert.equal(limited({idle: true}).session.reset, null)
+const offers = limited({banked: [{label: "Old", left: 1, ends: now}, {label: "Full", left: 1, ends: now + day}]}).banked
+assert.equal(pace.bankedResets(offers, t => "@" + (t - now)), "1× Full\nUse before @86400\nIn Claude: Settings > Usage")
+// A banked weekly reset refills the plan when it expires, then the week resets as usual.
+const bank = (a, ends, weekly = true) => ({...a, limits: {...a.limits, banked: [{label: "Full", left: 1, ends, weekly}]}})
+const refill = project(bank(account("Max", 60, 3, 24), now + day))
+assert.deepEqual([...refill.refills], [now + day, now + 3 * day])
+assert.equal(refill.target, now + day - 900)
+close(refill.delta, 40 - 100 * (day - 900) / (5 * day - 900))
+assert.deepEqual([...refill.points.filter(p => p[0] === now + day).map(p => Math.round(p[1]))], [16, 100])
+assert.deepEqual([...refill.points.filter(p => p[0] === now + 3 * day).map(p => Math.round(p[1]))], [52, 100])
+assert.deepEqual([...project(bank(account("Max", 60, 3, 24), now + day, false)).refills], [now + 3 * day])
+assert.deepEqual([...project(bank(account("Max", 60, 3, 24), now + 4 * day)).refills], [now + 3 * day])
+const behind = account("Max", 70, 4, 1)
+const routeNow = a => pace.summary({checked: now, accounts: [account("Ultra", 20, 5, 1), a], routing: "paced-reset"}, now).rows[0].routes[0][1]
+assert.equal(routeNow(behind), 0)
+assert.equal(routeNow(bank(behind, now + day)), 1)
+assert.equal(pace.route([refill, project(account("Max", 1, 2, 1))], [40, 99], "soonest-reset", {}, now, {}), 1)
 const credit = "$1,000.00 of $2,000.00 left · Expires Jan 3, 2027 (UTC)"
 const tranche = {description: credit, checkedAt: now * 1000}
 assert.equal(pace.grant(tranche, now * 1000), credit)

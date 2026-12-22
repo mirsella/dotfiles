@@ -279,11 +279,25 @@ impl History {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Limits {
     weekly: Option<Window>,
     session: Option<Window>,
     scoped: BTreeMap<String, Window>,
+    // Anthropic reports a five-hour limit whose window hasn't started.
+    #[serde(default)]
+    idle: bool,
+    #[serde(default)]
+    banked: Vec<Banked>,
+}
+
+// A one-off reset the user can still trigger in Claude's settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Banked {
+    label: String,
+    left: u64,
+    ends: i64,
+    weekly: bool, // Clears the whole weekly limit, not just one model's.
 }
 
 impl Limits {
@@ -296,6 +310,23 @@ impl Limits {
             "invalid or expired weekly limit"
         );
         Ok(week)
+    }
+
+    // Banked resets get used just before they expire, and the week still
+    // resets on its own day afterwards.
+    fn refill(&self, now: i64) -> Option<i64> {
+        let reset = self.weekly?.reset;
+        let ends = self.banked.iter().filter(|b| b.weekly).map(|b| b.ends);
+        ends.filter(|t| (now + 1..reset).contains(t)).min()
+    }
+
+    // For spending decisions only. Meters and history keep the real reset.
+    fn planned(&self, now: i64) -> Self {
+        let mut limits = self.clone();
+        if let (Some(week), Some(refill)) = (&mut limits.weekly, self.refill(now)) {
+            week.reset = refill;
+        }
+        limits
     }
 
     fn available(&self, now: i64) -> Result<Option<Window>> {
@@ -316,8 +347,16 @@ impl Limits {
 
     // Display and routing must see the same fresh signals. Don't let a
     // delayed response undo consumption or revive a previous week's cap.
-    fn merge_signals(&mut self, file: &Value, now: i64) {
-        if let Some(week) = quota_signal(file, "7d", now)
+    // Using a banked reset lowers usage without moving the weekly reset, so
+    // headers from well before the reading at `read` can't raise it again.
+    fn merge_signals(&mut self, file: &Value, read: i64, now: i64) {
+        let stale = file["quota"]["observed_at"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|at| at.timestamp() < read - 300);
+        let current = |w: Option<Window>| w.is_some_and(|w| w.reset > now);
+        if !(stale && current(self.weekly))
+            && let Some(week) = quota_signal(file, "7d", now)
             && week.reset <= now + 7 * DAY + 60
             && (0.0..=100.0).contains(&week.used)
             && self.weekly.is_none_or(|old| {
@@ -326,7 +365,8 @@ impl Limits {
         {
             self.weekly = Some(week);
         }
-        if let Some(s) = quota_signal(file, "5h", now)
+        if !(stale && (self.idle || current(self.session)))
+            && let Some(s) = quota_signal(file, "5h", now)
             && s.reset <= now + 5 * HOUR + 60
             && (0.0..=100.0).contains(&s.used)
             && self.session.is_none_or(|old| {
@@ -389,6 +429,7 @@ pub enum Routing {
 
 // Each weekly spending target follows the provider's actual reset time.
 const PACED_LEAD: i64 = 15 * 60;
+const PACED_WEEK: i64 = 7 * DAY - PACED_LEAD;
 
 struct Decision {
     choice: i64,
@@ -402,6 +443,7 @@ fn paced_reset(
     max: Window,
     personal: &Limits,
     p: Option<&Pattern>,
+    spans: [i64; 2],
 ) -> Decision {
     let fast = personal.max_running_fast(now);
     let weeks = [ultra, max];
@@ -409,7 +451,7 @@ fn paced_reset(
     let gaps = [0, 1].map(|i| {
         let w = weeks[i];
         let until = w.reset - PACED_LEAD;
-        let floor = 100. * (until - now).max(0) as f64 / (7 * DAY - PACED_LEAD) as f64;
+        let floor = 100. * (until - now).max(0) as f64 / spans[i] as f64;
         let forecast = load.map_or_else(
             || {
                 if i == 0 {
@@ -486,7 +528,12 @@ fn decide(
         (None, Some(_)) => (-1, "max-limited"),
         (Some(_), None) => (1, "ultra-limited"),
         (Some(m), Some(u)) if mode == Routing::PacedReset => {
-            return Ok(paced_reset(now, u, m, max, pattern));
+            let plans = [other.planned(now), max.planned(now)];
+            let [ultra, personal] = [plans[0].current_week(now)?, plans[1].current_week(now)?];
+            // A banked refill shortens the week that this balance must cover.
+            let spans = [ultra.reset - u.reset, personal.reset - m.reset]
+                .map(|moved| (PACED_WEEK + moved).max(1));
+            return Ok(paced_reset(now, ultra, personal, &plans[1], pattern, spans));
         }
         _ if mode == Routing::UltraFirst => (-1, "manual"),
         _ if mode == Routing::MaxFirst => (1, "manual"),
@@ -500,12 +547,19 @@ fn decide(
 }
 
 fn claude_limits(body: &Value) -> Result<Limits> {
-    let mut limits = Limits::default();
+    let mut limits = Limits {
+        banked: banked(&body["cedar_ember"]),
+        ..Limits::default()
+    };
     let mut add = |name: &str, data: &Value| {
         let used = data["percent_precise"]
             .as_f64()
             .or_else(|| data["percent"].as_f64())
             .or_else(|| data["utilization"].as_f64())?;
+        if name == "session" && data["resets_at"].is_null() {
+            limits.idle = true;
+            return None;
+        }
         let reset = DateTime::parse_from_rfc3339(data["resets_at"].as_str()?)
             .ok()?
             .timestamp();
@@ -545,6 +599,37 @@ fn claude_limits(body: &Value) -> Result<Limits> {
     }
     ensure!(limits.weekly.is_some(), "missing Claude weekly limit");
     Ok(limits)
+}
+
+// Quota readings must survive a change to this undocumented field.
+fn banked(offers: &Value) -> Vec<Banked> {
+    if offers["eligible"] == false {
+        return vec![];
+    }
+    let Some(grants) = offers["grants"].as_array() else {
+        eprintln!("Pace: Claude usage has no banked reset list; showing none");
+        return vec![];
+    };
+    let parse = |g: &Value| {
+        Some(Banked {
+            label: g["label"].as_str()?.to_owned(),
+            left: g["resets_left"].as_u64()?,
+            ends: DateTime::parse_from_rfc3339(g["ends_at"].as_str()?)
+                .ok()?
+                .timestamp(),
+            weekly: g["clears"].as_array()?.iter().any(|c| c == "seven_day"),
+        })
+    };
+    let mut banked = vec![];
+    for grant in grants {
+        match parse(grant) {
+            Some(b) if b.left > 0 => banked.push(b),
+            Some(_) => {}
+            None => eprintln!("Pace: skipping an unreadable banked reset"),
+        }
+    }
+    banked.sort_by_key(|b| b.ends);
+    banked
 }
 
 fn codex_limits(body: &Value) -> Result<Limits> {
@@ -607,7 +692,19 @@ impl Gateway {
     }
 
     fn claude_usage(&self, file: &Value) -> Result<Limits> {
-        claude_limits(&self.claude(auth_index(file)?, CLAUDE_USAGE)?)
+        // Claude Code's query for including banked resets.
+        let url = format!("{CLAUDE_USAGE}?cedar_ember=1");
+        claude_limits(&self.claude(auth_index(file)?, &url)?)
+    }
+
+    // CLIProxy can't see a banked reset. It would keep avoiding a plan that
+    // had hit its limit for hours.
+    fn end_cooldown(&self, file: &Value) -> Result<()> {
+        self.agent
+            .post(format!("{URL}/v0/management/reset-quota"))
+            .header("Authorization", &self.bearer)
+            .send_json(json!({"auth_index":auth_index(file)?}))?;
+        Ok(())
     }
 
     fn account(
@@ -650,6 +747,14 @@ impl Gateway {
                     }
                     None => self.claude_usage(file)?,
                 };
+            if previous.is_some_and(|(row, _)| used_banked_reset(row, &limits)) {
+                match self.end_cooldown(file) {
+                    Ok(()) => eprintln!("Pace: {plan} used a banked reset; ended its cooldown"),
+                    Err(e) => eprintln!(
+                        "Pace: {plan} used a banked reset, but CLIProxy may still avoid it: {e:#}"
+                    ),
+                }
+            }
             (plan, price, limits)
         } else {
             let id = file["id_token"]["chatgpt_account_id"]
@@ -673,10 +778,13 @@ impl Gateway {
             };
         }
         history.plan = Some(plan.to_owned());
+        // Only Claude's own reading confirms a cap. A header from just before
+        // a banked reset must not be reused as one.
+        let capped = limits.weekly.is_some_and(|w| w.used >= 100.);
         // Learn from the same five-hour signals used for live routing,
         // even when the OAuth endpoint only returns weekly windows.
         if file["provider"] == "claude" && measured == now {
-            limits.merge_signals(file, now);
+            limits.merge_signals(file, measured, now);
         }
         let week = limits.current_week(now)?;
         let rate = history.observe(now, week);
@@ -697,7 +805,7 @@ impl Gateway {
             }
         }
         Ok(
-            json!({"plan":plan,"price":price,"limits":limits,"measured":measured,
+            json!({"plan":plan,"price":price,"limits":limits,"measured":measured,"capped":capped,
             "split":history.split(week, hermes.as_ref(), direct),
             "recentRequests":history.traffic.recent(now), "sessionCost":session_cost,
             "checks":history.feedback.checks, "error6h":history.feedback.error,
@@ -714,16 +822,30 @@ impl Gateway {
 
 fn capped_limits(row: &Value, plan: &str, checked: i64, now: i64) -> Option<(Limits, i64)> {
     let at = row["measured"].as_i64().unwrap_or(checked);
-    if row["plan"] != plan || !(0..1800).contains(&(now - at)) {
+    if row["plan"] != plan || row["capped"] != true || !(0..1800).contains(&(now - at)) {
         return None;
     }
     let mut limits = Limits::deserialize(&row["limits"]).ok()?;
-    if limits.current_week(now).ok()?.used != 100. {
+    limits.current_week(now).ok()?;
+    // A banked reset can end the cap at any moment.
+    if limits.banked.iter().any(|b| b.weekly && b.ends > now) {
         return None;
     }
     limits.session = limits.session.filter(|w| w.reset > now);
     limits.scoped.retain(|_, w| w.reset > now);
     Some((limits, at))
+}
+
+fn used_banked_reset(row: &Value, limits: &Limits) -> bool {
+    let Ok(old) = Limits::deserialize(&row["limits"]) else {
+        return false;
+    };
+    let left = |l: &Limits| l.banked.iter().map(|b| b.left).sum::<u64>();
+    left(limits) < left(&old)
+        && old
+            .weekly
+            .zip(limits.weekly)
+            .is_some_and(|(a, b)| (a.reset - b.reset).abs() <= 60 && b.used < a.used)
 }
 
 fn auth_index(file: &Value) -> Result<&str> {
@@ -871,14 +993,15 @@ impl Gateway {
         // Reuse identity-checked readings and advance them with fresh headers.
         let now = Utc::now().timestamp();
         let limits = |file: &Value| -> Result<Limits> {
+            let read = cached_row(snapshot, file, now).map_or(0, read_at);
             let mut limits = cached_limits(snapshot, file, now).unwrap_or_default();
-            limits.merge_signals(file, now);
+            limits.merge_signals(file, read, now);
             if limits.weekly.is_none() {
                 eprintln!(
                     "CLIProxy: no current weekly reset in Pace or response headers; checking Claude usage"
                 );
                 limits = self.claude_usage(file)?;
-                limits.merge_signals(file, now);
+                limits.merge_signals(file, now, now);
             }
             Ok(limits)
         };
@@ -973,6 +1096,10 @@ fn cached_row<'a>(snapshot: &'a Value, file: &Value, now: i64) -> Option<&'a Val
     Some(&report["accounts"][index])
 }
 
+fn read_at(row: &Value) -> i64 {
+    row["measured"].as_i64().unwrap_or_default()
+}
+
 fn cached_limits(snapshot: &Value, file: &Value, now: i64) -> Option<Limits> {
     let row = cached_row(snapshot, file, now)?;
     let limits = Limits::deserialize(&row["limits"]).ok()?;
@@ -1003,7 +1130,7 @@ fn live_report(
         row["native"] = json!(file["name"] == "claude-native.json");
         if row["unavailable"] != true {
             let mut limits = Limits::deserialize(&row["limits"])?;
-            limits.merge_signals(file, now);
+            limits.merge_signals(file, read_at(row), now);
             if row["native"] == true {
                 let mirror: Value = util::load_json(&dir.join("auth/claude-native.json"))?;
                 if mirror["pace_until"].as_i64().is_some_and(|end| end <= now) {
@@ -1176,7 +1303,7 @@ mod tests {
 
     #[test]
     fn capped_reuse_expires_from_measurement_and_never_crosses_resets() {
-        let mut row = json!({"plan":"Max", "measured":100, "limits":{
+        let mut row = json!({"plan":"Max", "measured":100, "capped":true, "limits":{
             "weekly":{"used":100., "reset":3000}, "session":{"used":100., "reset":500},
             "scoped":{"Opus":{"used":80., "reset":500}}
         }});
@@ -1185,9 +1312,13 @@ mod tests {
         assert!(limits.scoped.is_empty() && limits.session.is_none());
         assert!(capped_limits(&row, "Ultra", 1700, 1899).is_none());
         assert!(capped_limits(&row, "Max", 1700, 1900).is_none());
+        row["limits"]["banked"] = json!([{"label":"Reset", "left":1, "ends":1850, "weekly":true}]);
+        assert!(capped_limits(&row, "Max", 1700, 1849).is_none());
+        assert!(capped_limits(&row, "Max", 1700, 1850).is_some());
         row["limits"]["weekly"]["reset"] = json!(600);
         assert!(capped_limits(&row, "Max", 500, 600).is_none());
-        row["limits"]["weekly"]["used"] = json!(99.9);
+        // A header raised this reading to 100, not Claude's usage.
+        row["capped"] = json!(false);
         assert!(capped_limits(&row, "Max", 500, 501).is_none());
     }
 
@@ -1210,15 +1341,118 @@ mod tests {
             "Anthropic-Ratelimit-Unified-5h-Reset":"1200",
             "Anthropic-Ratelimit-Unified-5h-Utilization":"0.25"
         }}});
-        limits.merge_signals(&file, 200);
+        limits.merge_signals(&file, 200, 200);
         assert_eq!(limits.weekly.unwrap().used, 50.);
         assert_eq!(limits.session.unwrap().used, 40.);
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Reset"] = json!("9000");
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Status"] = json!("rejected");
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-5h-Status"] = json!("rejected");
-        limits.merge_signals(&file, 200);
+        limits.merge_signals(&file, 200, 200);
         assert_eq!(limits.weekly.unwrap().used, 50.);
         assert_eq!(limits.session.unwrap().used, 100.);
+    }
+
+    #[test]
+    fn old_headers_cannot_undo_a_banked_reset() {
+        let file = |at| {
+            json!({"quota":{"observed_at":DateTime::from_timestamp(at, 0).unwrap().to_rfc3339(),
+            "signals":{
+                "Anthropic-Ratelimit-Unified-7d-Reset":"50000",
+                "Anthropic-Ratelimit-Unified-7d-Status":"rejected",
+                "Anthropic-Ratelimit-Unified-5h-Reset":"12000",
+                "Anthropic-Ratelimit-Unified-5h-Utilization":"0.9"
+            }}})
+        };
+        let read = || Limits {
+            weekly: Some(Window {
+                used: 0.,
+                reset: 50000,
+            }),
+            idle: true,
+            ..Default::default()
+        };
+        let mut limits = read();
+        limits.merge_signals(&file(1000), 2000, 2100);
+        assert_eq!(limits.weekly.unwrap().used, 0.);
+        assert!(limits.session.is_none());
+        // The usage endpoint can trail the headers by a few minutes.
+        limits.merge_signals(&file(1900), 2000, 2100);
+        assert_eq!(limits.weekly.unwrap().used, 100.);
+        assert_eq!(limits.session.unwrap().used, 90.);
+        // Without a five-hour reading, older headers are the only source.
+        let mut limits = read();
+        limits.idle = false;
+        limits.merge_signals(&file(1000), 2000, 2100);
+        assert_eq!(limits.session.unwrap().used, 90.);
+    }
+
+    #[test]
+    fn only_a_used_banked_reset_ends_the_cooldown() {
+        let read = |used, reset, left| {
+            json!({"limits":{"scoped":{}, "weekly":{"used":used, "reset":reset},
+            "banked":[{"label":"Full", "left":left, "ends":900, "weekly":true}]}})
+        };
+        let old = read(100., 5000, 1);
+        let used =
+            |new: Value| used_banked_reset(&old, &Limits::deserialize(&new["limits"]).unwrap());
+        assert!(used(read(0., 5001, 0)));
+        // Unused, expired while still capped, or a normal weekly reset.
+        assert!(!used(read(99., 5000, 1)));
+        assert!(!used(read(100., 5000, 0)));
+        assert!(!used(read(0., 5000 + 7 * DAY, 0)));
+    }
+
+    #[test]
+    fn reports_unstarted_sessions_and_unused_banked_resets() -> Result<()> {
+        let mut data = json!({"limits":[
+            {"kind":"session", "percent":0, "resets_at":null},
+            {"kind":"weekly_all", "percent":63, "resets_at":"2026-12-26T01:00:00Z"}
+        ], "cedar_ember":{"eligible":true, "grants":[
+            {"label":"Full", "resets_left":1, "ends_at":"2026-12-25T07:59:00Z", "clears":["five_hour","seven_day"]},
+            {"label":"Used", "resets_left":0, "ends_at":"2027-03-09T07:59:00Z", "clears":["seven_day"]},
+            {"label":"Unreadable"}
+        ]}});
+        let limits = claude_limits(&data)?;
+        assert!(limits.idle && limits.session.is_none());
+        let full = Banked {
+            label: "Full".into(),
+            left: 1,
+            ends: 1798185540,
+            weekly: true,
+        };
+        assert_eq!(limits.banked, [full]);
+        data["cedar_ember"] = Value::Null;
+        data["limits"].as_array_mut().unwrap().remove(0);
+        let limits = claude_limits(&data)?;
+        assert!(!limits.idle && limits.banked.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pacing_spends_the_balance_before_a_banked_reset_expires() -> Result<()> {
+        let limits = |used, reset, ends, weekly| Limits {
+            weekly: Some(Window { used, reset }),
+            banked: vec![Banked {
+                label: "Full".into(),
+                left: 1,
+                ends,
+                weekly,
+            }],
+            ..Limits::default()
+        };
+        // Max is behind its week, but only has to last until tomorrow.
+        let max = |ends, weekly| limits(70., 4 * DAY, ends, weekly);
+        let ultra = limits(20., 5 * DAY, 6 * DAY, true);
+        let pick =
+            |max: &Limits| decide(Routing::PacedReset, max, &ultra, 0, None).map(|d| d.choice);
+        assert_eq!(max(DAY, true).refill(0), Some(DAY));
+        assert_eq!(pick(&max(DAY, true))?, 1);
+        assert_eq!(pick(&max(DAY, false))?, -1);
+        // Expired, or not before the real reset: nothing changes.
+        assert_eq!(pick(&max(0, true))?, -1);
+        assert_eq!(ultra.refill(0), None);
+        assert_eq!(max(DAY, true).current_week(0)?.reset, 4 * DAY);
+        Ok(())
     }
 
     #[test]

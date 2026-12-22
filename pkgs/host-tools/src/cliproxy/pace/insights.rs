@@ -112,8 +112,8 @@ impl Event {
 }
 
 fn events(dir: &Path, now: i64, horizon: i64) -> Result<Vec<Event>> {
-    // Calibration is limited by seven days of request counters. The detailed
-    // diagnostic command is the only consumer of the full sorted timeline.
+    // Collection reads recent events and prunes expired logs. The diagnostic
+    // command is the only consumer of the full sorted timeline.
     let since = now - horizon;
     let mut result = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -128,7 +128,7 @@ fn events(dir: &Path, now: i64, horizon: i64) -> Result<Vec<Event>> {
             continue;
         };
         if day < since / DAY {
-            if horizon == 7 * DAY && day < (now - HISTORY) / DAY {
+            if horizon < HISTORY && day < (now - HISTORY) / DAY {
                 fs::remove_file(entry.path())?;
             }
             continue;
@@ -191,78 +191,6 @@ fn sessions(log: &[Event], key: &str, history: &History, now: i64) -> Option<Val
     Some(json!({"count":recent.len(),"hourly":rate,"at":now}))
 }
 
-// Only compare single-model hours with metered consumption, no reset, cap,
-// or missing telemetry. Median dampens shared bursts.
-fn costs(events: &[Event], key: &str, h: &History) -> BTreeMap<String, Vec<f64>> {
-    let mut hours: BTreeMap<i64, Vec<&Event>> = BTreeMap::new();
-    for e in events
-        .iter()
-        .filter(|e| !e.failed && e.account == account_id(key))
-    {
-        hours.entry(e.at / HOUR * HOUR).or_default().push(e);
-    }
-    let mut rates = BTreeMap::new();
-    for (t, calls) in hours {
-        let model = &calls[0].model;
-        if calls.iter().any(|e| e.model != *model || e.work() <= 0.) {
-            continue;
-        }
-        let covered = (t..t + HOUR)
-            .step_by(BIN as usize)
-            .all(|b| h.traffic.local.contains_key(&b));
-        if !covered {
-            continue;
-        }
-        let Some((a, b)) = h.pair(t, t + HOUR) else {
-            continue;
-        };
-        let spend = b.used - a.used;
-        if spend < 0.5 || b.used >= 100. {
-            continue;
-        }
-        let recorded: u32 = h.traffic.local.range(t..t + HOUR).map(|(_, n)| n).sum();
-        if recorded == 0 || (calls.len() as f64 / recorded as f64 - 1.).abs() > 0.1 {
-            continue;
-        }
-        rates
-            .entry(model.clone())
-            .or_insert_with(Vec::new)
-            .push(calls.iter().map(|e| e.work()).sum::<f64>() / spend);
-    }
-    rates
-}
-
-fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    (values[values.len() / 2] + values[(values.len() - 1) / 2]) / 2.
-}
-
-fn capacity(events: &[Event], history: &BTreeMap<String, History>) -> Result<Value> {
-    let (u, m) = workload::plans(history)?;
-    let mut ultra = costs(events, u.0, u.1);
-    let mut max = costs(events, m.0, m.1);
-    let mut estimates = vec![];
-    let mut hours = 0;
-    let mut best = 0;
-    for (model, a) in &mut ultra {
-        let Some(b) = max.get_mut(model) else {
-            continue;
-        };
-        let n = a.len().min(b.len());
-        hours += n;
-        best = best.max(n);
-        if n < 8 {
-            continue;
-        }
-        let ratio = median(b) / median(a);
-        if (0.25..=0.95).contains(&ratio) {
-            estimates.extend(std::iter::repeat_n(ratio, n));
-        }
-    }
-    let measured = (!estimates.is_empty()).then(|| median(&mut estimates));
-    Ok(json!({"matchedHours":hours,"bestModelHours":best,"maxPerUltra":measured,"assumption":0.5}))
-}
-
 pub(super) fn enrich(
     dir: &Path,
     rows: &mut [Value],
@@ -270,32 +198,13 @@ pub(super) fn enrich(
     history: &BTreeMap<String, History>,
     now: i64,
 ) -> Result<()> {
-    let path = dir.join("pace-capacity.json");
-    let mut cached: Value = util::load_json(&path)?;
-    let calibrate = cached["keys"] != json!(keys)
-        || cached["estimate"]["bestModelHours"].is_null()
-        || !(0..HOUR).contains(&(now - cached["at"].as_i64().unwrap_or_default()));
-    let log = events(dir, now, if calibrate { 7 * DAY } else { 2 * HOUR })?;
+    let log = events(dir, now, 2 * HOUR)?;
     for (row, key) in rows.iter_mut().zip(keys) {
         if let Some(key) = key
             && let Some(h) = history.get(key)
             && let Some(active) = sessions(&log, key, h, now)
         {
             row["activeSessions"] = active;
-        }
-    }
-    if calibrate {
-        if workload::plans(history).is_err() {
-            return Ok(());
-        }
-        let estimate = capacity(&log, history)?;
-        cached = json!({"keys":keys,"at":now,"estimate":estimate});
-        util::store_json(&path, &cached)?;
-    }
-    if let Some(max) = rows.iter_mut().find(|r| r["plan"] == "Max") {
-        max["calibrationHours"] = cached["estimate"]["bestModelHours"].take();
-        if let Some(value) = cached["estimate"]["maxPerUltra"].as_f64() {
-            max["capacity"] = json!(value);
         }
     }
     Ok(())
@@ -355,12 +264,11 @@ pub fn report(calls: Option<&Path>) -> Result<()> {
             Some((h.plan.as_deref()?, accuracy))
         })
         .collect();
-    let cap = capacity(&log, &history)?;
     let replay = replay::run(&history, &log, calls)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"scope":"Predator",
-        "decisions":decisions,"activity":telemetry(&log,&history),"capacity":cap,"forecast":accuracy,
+        "decisions":decisions,"activity":telemetry(&log,&history),"forecast":accuracy,
         "replay":replay}))?
     );
     Ok(())
@@ -423,53 +331,6 @@ mod tests {
         h.samples[1].1.reset += 7 * DAY;
         assert!(sessions(&log, "1:a", &h, HOUR).unwrap()["hourly"].is_null());
         assert!(sessions(&log, "1:a", &h, HOUR + 301).is_none());
-    }
-
-    #[test]
-    fn calibration_needs_matched_models_and_complete_activity() -> Result<()> {
-        let mut history = BTreeMap::new();
-        let mut calls = vec![];
-        for (plan, input) in [("Ultra", 990), ("Max", 590)] {
-            let mut h = History {
-                plan: Some(plan.into()),
-                ..Default::default()
-            };
-            for i in 0..=8 {
-                h.samples.push((
-                    i * HOUR,
-                    Window {
-                        used: i as f64,
-                        reset: 7 * DAY,
-                    },
-                ));
-                if i < 8 {
-                    for j in 0..6 {
-                        h.traffic
-                            .local
-                            .insert(i * HOUR + j * 600, u32::from(j == 0));
-                    }
-                    calls.push(activity(plan, i * HOUR + 1, input));
-                }
-            }
-            history.insert(format!("key:{plan}"), h);
-        }
-        assert_eq!(capacity(&calls, &history)?["maxPerUltra"], 0.6);
-        history
-            .get_mut("key:Max")
-            .unwrap()
-            .traffic
-            .local
-            .remove(&BIN);
-        assert!(capacity(&calls, &history)?["maxPerUltra"].is_null());
-        history
-            .get_mut("key:Max")
-            .unwrap()
-            .traffic
-            .local
-            .insert(BIN, 0);
-        calls[0].model = "sonnet".into();
-        assert!(capacity(&calls, &history)?["maxPerUltra"].is_null());
-        Ok(())
     }
 
     #[test]

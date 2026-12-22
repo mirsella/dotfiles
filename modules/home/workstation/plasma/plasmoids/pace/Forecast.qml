@@ -16,7 +16,7 @@ Item {
     readonly property real inset: compact ? 4 : 36
     readonly property real span: width - inset - (compact ? 4 : 16)
     readonly property real depth: height - (compact ? 9 : 34) - routeHeight
-    readonly property int ceiling: summary.ceiling || 150
+    readonly property int ceiling: 150
     readonly property var levels: [0, 50, 100, ceiling]
     function px(t) { return inset + span * (t - start) / (end - start) }
     function py(left) { return (compact ? 5 : 10) + depth * (1 - left / ceiling) }
@@ -197,7 +197,8 @@ Item {
             let nearest = graph.summary.checked
             for (const row of graph.rows)
                 for (const p of row.plans)
-                    if (Math.abs(t - p.reset) < Math.abs(t - nearest)) nearest = p.reset
+                    for (const r of p.refills || [])
+                        if (Math.abs(t - r) < Math.abs(t - nearest)) nearest = r
             return Math.abs(graph.px(nearest) - x - mouseX) < 3 ? nearest : t
         }
         readonly property real cursorX: graph.rows.length ? graph.px(time) - x : 0

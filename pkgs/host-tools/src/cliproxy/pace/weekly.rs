@@ -194,7 +194,9 @@ pub(super) fn record(
         let Ok(week) = Window::deserialize(&row["limits"]["weekly"]) else {
             continue;
         };
-        let prediction = forecast.map(|p| Prediction {
+        // The forecast then covers the balance until the banked reset, not the week.
+        let banked = Limits::deserialize(&row["limits"]).is_ok_and(|l| l.refill(now).is_some());
+        let prediction = forecast.filter(|_| !banked).map(|p| Prediction {
             at: now,
             empty: p.empty.map(|t| t.round() as i64),
             mode,

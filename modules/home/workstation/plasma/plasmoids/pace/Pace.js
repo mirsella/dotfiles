@@ -17,8 +17,14 @@ function account(a, checked, now, start) {
     if (!week || a.unavailable || week.reset <= now)
         return { plan, missing: true }
     const left = 100 - week.used
-    const target = week.reset - pacedLead
-    const delta = left - 100 * Math.max(0, target - checked) / pacedWeek
+    const banked = (a.limits.banked || []).filter(b => b.ends > now)
+    // Match Limits::refill. A banked reset gets used just before it expires,
+    // and the week still resets on its own day afterwards.
+    const early = banked.find(b => b.weekly && b.ends < week.reset)
+    const refills = early ? [early.ends, week.reset] : [week.reset]
+    const target = refills[0] - pacedLead
+    const span = Math.max(1, pacedWeek + refills[0] - week.reset)
+    const delta = left - 100 * Math.max(0, target - checked) / span
     const trace = (a.trace || []).filter(p => p[0] < checked)
     trace.push([checked, left])
     // Providers can round a fresh reset up by a minute. Always keep the
@@ -29,18 +35,23 @@ function account(a, checked, now, start) {
         points.unshift([first, valueAt(trace, first)])
     const s = a.limits.session
     // Pace the five-hour window like the week: a linear allowance to its reset.
-    const session = left && s && s.reset > now ? {
+    // The next window only starts with a message, so until then all of it is left.
+    const session = !left ? null : s && s.reset > now ? {
         left: 100 - s.used, reset: s.reset,
         delta: 100 - s.used - 100 * Math.min(fiveHours, Math.max(0, s.reset - checked)) / fiveHours
-    } : null
+    } : s || a.limits.idle ? { left: 100, reset: null, delta: 0 } : null
     const details = []
     for (const model in a.limits.scoped) {
         const w = a.limits.scoped[model]
         if (left && w.reset > now && w.used > 0)
             details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
     }
-    return { plan, price: a.capacity ? 200 * a.capacity : a.price, left, delta, reset: week.reset, target, points, source: a,
-             empty: left === 0 ? checked : null, risk: false, session, details: details.join("   ·   ") }
+    return { plan, price: a.price, left, delta, reset: week.reset, refills, target, span, points, source: a,
+             empty: left === 0 ? checked : null, risk: false, session, banked, details: details.join("   ·   ") }
+}
+
+function refillAfter(p, t) {
+    return p.refills.find(r => r > t) ?? p.reset + 7 * day
 }
 
 function personalShare(split) {
@@ -62,7 +73,7 @@ function directUsage(split) {
 
 function weeklyTiming(plan, stamp) {
     if (!plan?.target) return ""
-    const lines = ["Weekly target: " + stamp(plan.target)]
+    const lines = [(plan.refills.length > 1 ? "Target before the banked reset: " : "Weekly target: ") + stamp(plan.target)]
     const weekly = plan.source.accuracy?.weekly
     const last = weekly?.last
     if (!last) return lines[0] + "\nCollecting the first weekly comparison."
@@ -83,6 +94,11 @@ function weeklyTiming(plan, stamp) {
     if (weekly.p80 != null)
         lines.push("Day-ahead error (80th percentile): " + duration(weekly.p80) + " · " + weekly.checks + " weeks")
     return lines.join("\n")
+}
+
+function bankedResets(banked, stamp) {
+    return banked.map(b => b.left + "× " + b.label + "\nUse before " + stamp(b.ends)).join("\n") +
+        "\nIn Claude: Settings > Usage"
 }
 
 function rate(a, t) {
@@ -125,7 +141,7 @@ function jointDemand(load, plans, checked, end) {
     const fixed = load.fixed_max ? totals(load.fixed_max, checked, end + 7 * day) : () => 0
     const maxDemand = (a, b) => mine(a, b) / load.ratio + fixed(a, b)
     return (t, target) => {
-        const max = plans[1].reset + (t >= plans[1].reset ? 7 * day : 0)
+        const max = refillAfter(plans[1], t)
         const firstReset = Math.min(max, target + pacedLead)
         const burst = load.burst * Math.max(0, Math.min(1, (load.until - t) / 3600))
         return {
@@ -204,8 +220,9 @@ function schedule(plans, checked, end) {
     const interval = paired || plans[0].source.activeSessions ? 600 : 3600
     const times = [checked, end]
     for (const p of plans)
-        for (const t of [p.reset, p.target, p.reset - 43200, p.reset - day])
-            if (checked < t && t < end) times.push(t)
+        for (const r of p.refills)
+            for (const t of [r, r - pacedLead, r - 43200, r - day])
+                if (checked < t && t < end) times.push(t)
     times.sort((a,b) => a - b)
     const steps = []
     let reserve = 0
@@ -222,7 +239,7 @@ function schedule(plans, checked, end) {
     }
     // Include the rest of the new week when Ultra resets before Max.
     const reset = plans[0].reset
-    const ultraTarget = plans[0].target
+    const ultraTarget = reset - pacedLead
     for (let t = end; paired && !load && end > reset && t < ultraTarget + 7 * day;) {
         const next = Math.min(ultraTarget + 7 * day, (Math.floor(t / 3600) + 1) * 3600)
         reserve += rate(source, t) * (next - t)
@@ -252,8 +269,8 @@ function schedule(plans, checked, end) {
             }
             native = other.map((fixed, i) => fixed * nativeShare[i])
         }
-        if (until === reset) reserve = 0
-        const target = ultraTarget + (t >= reset ? 7 * day : 0)
+        if (plans[0].refills.includes(until)) reserve = 0
+        const target = refillAfter(plans[0], t) - pacedLead
         if (!load && t < target) reserve += sharedRate * (until - t)
         const margin = (target - t > 21600 ? source.dayMargin : null) ?? source.margin ?? 2
         const jointLoad = joint ? joint(t, target) : null
@@ -269,18 +286,21 @@ function schedule(plans, checked, end) {
 // Both plans are available. Apply the gateway's new-chat policy to the
 // projected balances and Max window, not today's credential priorities.
 function route(plans, left, mode, step, t, max, share) {
-    const reset = p => p.reset > t ? p.reset : p.reset + 7 * day
-    const ultra = reset(plans[0])
     if (mode === "max-first") return 1
     if (mode === "ultra-first") return 0
-    if (mode === "soonest-reset") return ultra < reset(plans[1]) ? 0 : 1
+    if (mode === "soonest-reset") {
+        // CLIProxy decides this mode itself and only sees the real resets.
+        const [u, m] = plans.map(p => p.reset > t ? p.reset : p.reset + 7 * day)
+        return u < m ? 0 : 1
+    }
+    const [ultra, m] = plans.map(p => refillAfter(p, t))
+    const [ultraSpan, maxSpan] = plans.map(p => t < p.refills[0] ? p.span : pacedWeek)
     const fast = max.used > 5 + Math.max(0, 100 - (max.reset - t) / 180)
     const j = step.jointLoad
-    const m = reset(plans[1])
     const a = Math.max(0, step.target - t), b = Math.max(0, m - t - pacedLead)
     const demand = j ? protectedDemand(j, left[1], max, t, step.target, share) : step.demand
-    const uGap = left[0] - Math.max(100 * a / pacedWeek, demand) - step.margin * Math.min(1, a / 21600)
-    const mGap = left[1] - Math.max(100 * b / pacedWeek, j ? j.maxIncoming : 0)
+    const uGap = left[0] - Math.max(100 * a / ultraSpan, demand) - step.margin * Math.min(1, a / 21600)
+    const mGap = left[1] - Math.max(100 * b / maxSpan, j ? j.maxIncoming : 0)
     const dest = j && rescue(j, left, share, max, fast, uGap, t, ultra, m)
     if (dest != null) return dest
     if (uGap < 0 && mGap < 0)
@@ -372,7 +392,7 @@ function simulate(plans, mode, steps, fraction, record) {
                 downtime += next - t
                 // Show the real gap, but don't recommend a cut just to
                 // stretch an exhausted week through its final 15 minutes.
-                const onTarget = plans.some((p, i) => !left[i] && t >= p.target - 1 && t < p.reset)
+                const onTarget = plans.some((p, i) => !left[i] && t >= refillAfter(p, t) - pacedLead - 1)
                 if (!onTarget && downtime > 1) short = true
             }
             for (let i = 0; i < plans.length; ++i) {
@@ -382,11 +402,13 @@ function simulate(plans, mode, steps, fraction, record) {
                 left[i] = zero[i] <= next ? 0 : Math.max(0, left[i] - rates[i] * (next - t))
                 if (p.left && !left[i] && next < p.target - 1) short = true
                 if (record) {
-                    if (!left[i] && p.empty === null && next < p.reset) p.empty = next
+                    if (!left[i] && p.empty === null && next < p.refills[0]) p.empty = next
                     addPoint(p.points, next, left[i], steps[0].t)
                 }
-                if (next === p.reset) {
+                if (p.refills.includes(next)) {
                     left[i] = 100
+                    // A banked reset clears the five-hour window too.
+                    if (next < p.reset) w.reset = w.used = 0
                     if (record) p.points.push([next, 100])
                 }
             }
@@ -468,9 +490,9 @@ function provider(label, plans, mode, checked, end) {
     const reset = Math.min(...plans.map(p => p.reset))
     const row = {label, plans, reset}
     forecast(row, mode, checked, end)
-    // Chart units: full Ultra and OpenAI are 100, Max starts at 50.
+    // Chart units: full Ultra and OpenAI are 100, Max is 50.
     // Keep individual meters and the balance cards in their own percentages.
-    const capacity = p => p.plan === "Max" ? (p.source.capacity ?? 0.5) : 1
+    const capacity = p => p.plan === "Max" ? 0.5 : 1
     if (plans.length === 1) {
         const { left, delta, points } = plans[0]
         const scale = capacity(plans[0])
@@ -490,7 +512,7 @@ function provider(label, plans, mode, checked, end) {
     const points = []
     const amount = (t, before) => plans.reduce((sum, p) => sum + capacity(p) * valueAt(p.points, t, before), 0)
     for (const t of Array.from(times).sort((a,b) => a - b)) {
-        if (plans.some(p => p.reset === t)) points.push([t, amount(t, true)])
+        if (plans.some(p => p.refills.includes(t))) points.push([t, amount(t, true)])
         addPoint(points, t, amount(t, false), checked)
     }
     return Object.assign(row, { left: weighted(p => p.left), delta: weighted(p => p.delta), points })
@@ -504,7 +526,8 @@ function asOf(report, now) {
     let t = report.checked
     for (const a of report.accounts) {
         if (!a.limits) continue
-        for (const w of [a.limits.weekly, a.limits.session, ...Object.values(a.limits.scoped || {})])
+        const banked = (a.limits.banked || []).map(b => ({reset: b.ends}))
+        for (const w of [a.limits.weekly, a.limits.session, ...banked, ...Object.values(a.limits.scoped || {})])
             if (w && w.reset <= now && w.reset > t) t = w.reset
     }
     return t
@@ -525,9 +548,7 @@ function summary(report, now) {
             .sort((a,b) => Number(b.plan === "Ultra") - Number(a.plan === "Ultra"))
         if (plans.length) rows.push(provider(label, plans, report.routing ?? "paced-reset", report.checked, end))
     }
-    const max = valid.find(a => a.plan === "Max")
-    const ceiling = Math.max(150, Math.ceil(10 * (1 + (max?.capacity ?? 0.5))) * 10)
-    return { rows, checked: report.checked, start, end, ceiling }
+    return { rows, checked: report.checked, start, end }
 }
 
 // Reflect the selected gateway's live priorities and cooldowns.

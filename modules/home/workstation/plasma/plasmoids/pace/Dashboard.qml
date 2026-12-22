@@ -17,6 +17,7 @@ Rectangle {
     property PaceColors colors: PaceColors {}
     readonly property var rows: summary.rows || []
     readonly property bool hasSplit: rows.some(r => r.plans.some(p => p.source && p.source.split))
+    readonly property bool hasBanked: rows.some(r => r.plans.some(p => p.banked?.length))
     readonly property bool hasGap: rows.some(r => r.downtime > 0)
     readonly property bool hasCut: visible && rows.some(r => r.cut !== undefined)
     signal refresh()
@@ -26,7 +27,7 @@ Rectangle {
     readonly property int rowHeight: 23
     readonly property int headerHeight: 92
     readonly property var labels: ["Runs out", "Reset"]
-        .concat(hasSplit ? ["You / rest"] : [], hasGap ? ["Downtime"] : [], hasCut ? ["Est. cut"] : [])
+        .concat(hasBanked ? ["Banked"] : [], hasSplit ? ["You / rest"] : [], hasGap ? ["Downtime"] : [], hasCut ? ["Est. cut"] : [])
     implicitWidth: 496
     implicitHeight: body.implicitHeight + 28
 
@@ -146,9 +147,12 @@ Rectangle {
                             x: 5
                             text: parent.modelData
                             HoverHandler { id: explanation }
-                            QQC.ToolTip.visible: explanation.hovered && (text === "Downtime" || text === "Runs out")
-                            QQC.ToolTip.text: text === "Downtime" ? "Total time no plan is usable due to a weekly or five-hour limit." :
-                                "Red means the plan may run out more than 15 minutes before its weekly reset."
+                            QQC.ToolTip.visible: explanation.hovered && !!QQC.ToolTip.text
+                            QQC.ToolTip.text: ({
+                                "Runs out": "Red means the plan may run out more than 15 minutes before its next reset.",
+                                "Banked": "Time left to use a banked limit reset.",
+                                "Downtime": "Total time no plan is usable due to a weekly or five-hour limit."
+                            })[text] ?? ""
                         }
                     }
                 }
@@ -218,6 +222,14 @@ Rectangle {
                                             t => Qt.formatDateTime(new Date(t * 1000), "ddd d hh:mm"))
                                     }
                                     Timing { time: sub.modelData.reset }
+                                    Timing {
+                                        visible: view.hasBanked
+                                        time: sub.modelData.banked?.[0]?.ends
+                                        HoverHandler { id: bankedInfo }
+                                        QQC.ToolTip.visible: bankedInfo.hovered && !!time
+                                        QQC.ToolTip.text: !time ? "" : Pace.bankedResets(sub.modelData.banked,
+                                            t => Qt.formatDateTime(new Date(t * 1000), "ddd d hh:mm"))
+                                    }
                                     Item {
                                         visible: view.hasSplit
                                         width: parent.width
@@ -229,8 +241,8 @@ Rectangle {
                                             font.pixelSize: 11
                                         }
                                         HoverHandler { id: attribution }
-                                        QQC.ToolTip.visible: attribution.hovered && !!split
-                                        QQC.ToolTip.text: !split ? "" :
+                                        QQC.ToolTip.visible: attribution.hovered
+                                        QQC.ToolTip.text: !split ? "Too few readings with and without gateway calls\nthis week to tell your usage from the rest." :
                                             "Share of measured usage · weekly points\nYou " +
                                             split.mine.toFixed(1) + " · Rest " + split.other.toFixed(1) + "\n" +
                                             Pace.duration(split.seconds) + " sampled · " +
@@ -256,9 +268,9 @@ Rectangle {
                             QQC.ToolTip.visible: slowdown.hovered && card.row.cut !== undefined
                             QQC.ToolTip.text: !visible ? "" : card.row.cut === null ?
                                 "Even if you stop now, a limit or early depletion is still expected." :
-                                "Estimated cut to keep each plan available until\n15 minutes before its weekly reset."
+                                "Estimated cut to keep each plan available until\n15 minutes before its next reset."
                         }
-                        // One compact line per live five-hour window.
+                        // One compact line per five-hour window, started or not.
                         Repeater {
                             model: card.row.plans.filter(p => p.session)
                             RowLayout {
@@ -278,6 +290,7 @@ Rectangle {
                                     font.weight: Font.Medium
                                 }
                                 Label {
+                                    visible: !!session.window.reset
                                     text: Pace.signed(session.window.delta)
                                     color: view.colors.delta(session.window.delta)
                                     font.pixelSize: 11
@@ -293,12 +306,13 @@ Rectangle {
                                 Caption {
                                     // Single-plan cards are too narrow; the tooltip keeps the reset.
                                     visible: session.width >= 204
-                                    text: "resets in " + Pace.duration(session.window.reset - view.now)
+                                    text: session.window.reset ? "resets in " + Pace.duration(session.window.reset - view.now) : "not started"
                                     font.pixelSize: 11
                                 }
                                 HoverHandler { id: sessionInfo }
                                 QQC.ToolTip.visible: sessionInfo.hovered
-                                QQC.ToolTip.text: session.modelData.plan + " five-hour window · " + Pace.percent(session.window.left) +
+                                QQC.ToolTip.text: !session.window.reset ? session.modelData.plan + " five-hour window starts with your next message." :
+                                    session.modelData.plan + " five-hour window · " + Pace.percent(session.window.left) +
                                     " left, " + Pace.signed(session.window.delta) + " vs linear pace (tick).\nResets " +
                                     Qt.formatDateTime(new Date(session.window.reset * 1000), "ddd d hh:mm") + "."
                             }

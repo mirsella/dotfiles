@@ -32,20 +32,15 @@ shows Claude and OpenAI. `40% −10%` means 40% remains where
 50% would be on pace. Each plan's target balance falls at a constant
 rate from 100% at the start of the week to 0% fifteen minutes before
 its reported reset. A 21:00 reset means a 20:45 target. Past habits
-never change this target. Claude combines balances and differences by estimated capacity.
-Max starts at half of Ultra. Pace compares the median token workload per
-weekly point after eight qualifying hours on each plan for the same model.
-Predator recomputes the estimate hourly. `host-tools cliproxy status`
-shows progress and distinguishes measured capacity from the initial estimate.
-It excludes capped hours and incomplete activity.
-Other people's usage on Ultra can still skew this estimate.
+never change this target. Claude combines balances and differences by price:
+Max counts as half of Ultra. Pace doesn't measure the ratio, because other
+people and machines also use these accounts outside the gateway.
 
 Click for each plan's balance, estimated time to zero and next reset.
 Times are local. The graph covers exactly seven days ending at the
 latest reset. Solid lines connect readings, dots show the latest
 balances and dashed lines project spending. The chart treats full Ultra
-and OpenAI accounts as 100% each. The scale starts at 150% and grows
-if the measured Max capacity exceeds 50%. The cards and individual hover readings still show the percentage
+and OpenAI accounts as 100% each and Max as 50%. The cards and individual hover readings still show the percentage
 of each balance left. Lines disappear at zero. Each reset lifts the line by
 the amount that plan regains. Hover to inspect the individual balances
 along the curve. Between readings, the chart interpolates. If a meter
@@ -57,6 +52,17 @@ applet, **New chats** shows which plan would take a session at each point.
 Red means neither plan is available. The compact previews omit this strip.
 Changing modes can move work between plans without changing
 the total. If Max is empty, every mode uses Ultra until Max refills.
+
+A plan with a five-hour limit always shows it. **Not started** means the
+next window begins with your next message. **Banked** shows how long you have
+to use a banked limit reset, if a plan has one. Use it in Claude under
+Settings > Usage.
+
+Pace assumes you use a banked weekly reset just before it expires. Pacing,
+the default new-chat routing and the forecast treat that moment as the
+plan's next refill, then return to the real weekly reset, which **Reset**
+still shows. Pace never uses a reset for you. Once you use one, Pace ends the
+plan's CLIProxy cooldown at its next check so new chats can go there again.
 
 **Runs out** predicts when each plan will run out. **Downtime** adds up
 the time when weekly or five-hour limits block every plan for a provider
@@ -98,8 +104,9 @@ it uses the same Ultra login. Every five minutes a separate service exports
 assistant message counts in ten-minute intervals, not their content. Periods with both your activity
 and Hermes activity stay in "rest" without assigning either a share.
 Pace needs at least six hours of paired readings, including an hour of
-quiet, in the current cycle. Without a split the forecast treats the
-account's demand as yours.
+quiet, in the current cycle. If you made calls in only one to five of the
+ten-minute periods, it shows "—" until there are six. Without a split the
+forecast treats the account's demand as yours.
 
 Hover over **Runs out** to compare the first empty reading with the
 15-minute target and the forecast made about a day earlier. The actual
@@ -116,7 +123,8 @@ If a check fails, such as at login before the network is up, both show
 **Not connected** and retry after two seconds, backing off to every 30.
 The gateway can reuse a meter snapshot for four minutes. Predator also checks priority every
 minute against the latest gateway signals. A confirmed, fully spent Claude
-week can be reused for 30 minutes at most, never across its reset. A manual
+week can be reused for 30 minutes at most, never across its reset or while
+a banked reset could clear it. A manual
 refresh fetches the latest report from Predator. Countdown ticks don't rerun
 the forecast. Only the open popup needs the cut estimate.
 
@@ -161,7 +169,7 @@ quota use from token counts. Extra demand above the usual hourly rate fades
 to zero over the next hour. For Codex this affects only the forecast.
 
 Run `sudo -Hu cliproxy host-tools cliproxy insights` on Predator for decision
-history, forecast errors in weekly points, calibration and session changes.
+history, forecast errors in weekly points and session changes.
 The private daily logs keep hashed account and session identifiers, routing
 reasons, model, status, sizes and token counts for up to 28 days. They omit
 prompts, responses and credentials. A change in cache writes between turns

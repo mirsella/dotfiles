@@ -300,18 +300,11 @@ fn show_predator(models: Result<usize>, pace: Result<(i64, Value)>) -> bool {
                     println!("    Active sessions: {n} · {rate}");
                 }
                 if name == "Max" {
-                    let capacity = row["capacity"]
-                        .as_f64()
-                        .map(|v| format!("{:.1}% measured", v * 100.))
-                        .unwrap_or_else(|| match row["calibrationHours"].as_u64() {
-                            Some(n) if n < 8 => format!("50% estimated ({n}/8 matched hours)"),
-                            _ => "50% estimated".into(),
-                        });
                     let cost = row["sessionCost"]
                         .as_f64()
                         .map(|v| format!("{v:.1}× measured"))
                         .unwrap_or_else(|| "learning".into());
-                    println!("    Capacity vs Ultra: {capacity} · 5h cost: {cost}");
+                    println!("    5h cost: {cost}");
                 }
             }
             if report["grant"].is_object() {

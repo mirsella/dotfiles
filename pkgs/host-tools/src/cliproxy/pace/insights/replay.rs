@@ -29,7 +29,6 @@ fn trace(plans: [&History; 2], calls: &[Call]) -> Vec<Bin> {
 
 struct Scenario {
     start: [Window; 2],
-    ratio: f64,
     cost: [f64; 2],
 }
 
@@ -53,7 +52,7 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
     let mut quiet = (0., 0_u32);
     let mut peak_buffer = 0_f64;
     let mut routed = [0.; 2];
-    let weights = [1., s.ratio];
+    let weights = [1., workload::MAX_SHARE];
     let mut last_move = None;
     for b in trace {
         let t = b.at;
@@ -64,13 +63,8 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
         if let Some(p) = pattern.as_mut() {
             let calls = previous.iter().chain(&recent).sum::<u32>();
             let pinned = (calls > 0).then(|| (previous[0] + recent[0]) as f64 / calls as f64);
-            p.workload = Workload::learn(
-                &observed,
-                t,
-                s.ratio,
-                (s.cost[1] > 0.).then_some(s.cost[1]),
-                pinned,
-            );
+            p.workload =
+                Workload::learn(&observed, t, (s.cost[1] > 0.).then_some(s.cost[1]), pinned);
             if let Some(load) = &p.workload {
                 peak_buffer = peak_buffer.max(load.extra(t));
             }
@@ -265,13 +259,10 @@ pub(super) fn run(
     if trace.len() < 6 {
         return Ok(json!({"unavailable":"less than one continuous hour of paired readings"}));
     }
-    // Unknown historical calibration must not come from a later reading.
-    let ratio = 0.5;
     let recorded = compare(
         &trace,
         Scenario {
             start: trace[0].start,
-            ratio,
             cost: [0.; 2],
         },
     )?;
@@ -297,13 +288,12 @@ pub(super) fn run(
             tail,
             Scenario {
                 start,
-                ratio,
                 cost: [0., max_cost],
             },
         )?);
     }
     Ok(
-        json!({"order":["Ultra","Max"],"maxPerUltra":ratio,"recordedLoad":recorded,"lastDayScenarios":stress}),
+        json!({"order":["Ultra","Max"],"maxPerUltra":workload::MAX_SHARE,"recordedLoad":recorded,"lastDayScenarios":stress}),
     )
 }
 
@@ -324,7 +314,6 @@ mod tests {
                     reset: DAY,
                 },
             ],
-            ratio: 0.5,
             cost: [0.; 2],
         };
         let bin = |at, bytes| Bin {
@@ -356,7 +345,6 @@ mod tests {
                 used: 100.,
                 reset: DAY,
             }; 2],
-            ratio: 0.5,
             cost: [0.; 2],
         };
         let trace = [Bin {
