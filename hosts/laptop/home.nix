@@ -45,14 +45,16 @@
   systemd.user.services.ryzenadj-laptop = {
     Unit = {
       Description = "Maintain RyzenAdj limits and recover stuck performance throttling";
-      # After a kernel upgrade, ryzen_smu exists only for the new kernel until
-      # reboot; give up instead of retrying modprobe every 5 s indefinitely.
+      # After a kernel upgrade, ryzen_smu can be loaded only for the new kernel.
+      # If it is not already loaded, give up until reboot instead of retrying
+      # modprobe every 5 s indefinitely.
       StartLimitIntervalSec = 120;
       StartLimitBurst = 5;
     };
     Service = {
       Type = "simple";
-      ExecStartPre = "/usr/bin/sudo -n /usr/bin/modprobe ryzen_smu";
+      ExecStartPre =
+        "/bin/sh -c 'test -d /sys/kernel/ryzen_smu_drv || exec /usr/bin/sudo -n /usr/bin/modprobe ryzen_smu'";
       ExecStart = "${lib.getExe pkgs.host-tools} ryzenadj --watch";
       Environment =
         [ "PATH=/usr/bin:/bin" "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus" ];
