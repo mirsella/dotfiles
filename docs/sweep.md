@@ -165,8 +165,10 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   still readable outside the workspace, Sweep archives all the checkout's files
   in a `.files.tar`, even under a disposable `.scratch/`. It keeps modes and
   symlinks, allows up to 100 MiB, and compares an extracted copy before
-  removal. `node_modules`, `CACHEDIR.TAG` directories and nested checkouts are
-  left out and logged; nested checkouts get their own checks.
+  removal. `node_modules`, `CACHEDIR.TAG` directories, nested checkouts and bare
+  repositories are left out and logged; the last two get their own checks.
+  Only a bare repository's refs and its worktrees' edits are saved, not its
+  hooks, config or loose files.
   `sweep restore` checks the archive's checksum and returns the files under
   `files/`, without Git history. Sweep keeps the workspace if the repository is
   missing, unreadable or part of the workspace. The same applies to a T3 or

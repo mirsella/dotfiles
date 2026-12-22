@@ -893,9 +893,26 @@ fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
     let home = temp.path().canonicalize()?;
     let root = home.join(".local/share/opencode/worktree/project");
     let lost = root.join("lost");
-    orphan(&home.join("src/project"), &lost)?;
+    let project = home.join("src/project");
+    orphan(&project, &lost)?;
     orphan(&home.join("src/other"), &lost.join(".scratch/nested"))?;
     fs::write(lost.join(".scratch/output"), "disposable")?;
+    // Saving this worktree's edits adds a branch to the bare repository.
+    git(
+        &lost,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            project.to_str().unwrap(),
+            "mirror.git",
+        ],
+    )?;
+    git(
+        &lost.join("mirror.git"),
+        &["worktree", "add", "-q", "--detach", "../linked"],
+    )?;
+    fs::write(lost.join("linked/note"), "linked copy\n")?;
     orphan(&home.join("src/gone"), &root.join("gone"))?;
     fs::remove_dir_all(home.join("src/gone"))?;
     // The moved repository still lists a worktree its replacement does not.
@@ -934,13 +951,19 @@ fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
     recovery_command(&home, &["restore", "lost"], true)?;
     let restored = home.join("lost-restored");
     for (files, note) in [
-        ("files", "newer copy\n"),
-        ("repo-2/files", "only copy\n"),
+        ("repo-2/files", "newer copy\n"),
+        ("repo-3/files", "only copy\n"),
     ] {
         let files = restored.join(files);
         assert_eq!(fs::read_to_string(files.join("note"))?, note);
-        assert!(!files.join(".scratch").exists());
+        for separate in [".scratch", "mirror.git", "linked"] {
+            assert!(!files.join(separate).exists(), "{separate}");
+        }
     }
+    assert_eq!(
+        fs::read_to_string(restored.join("worktree/note"))?,
+        "linked copy\n"
+    );
     Ok(())
 }
 

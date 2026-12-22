@@ -31,8 +31,8 @@ enum Item {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Selection {
     items: BTreeMap<PathBuf, Item>,
-    /// Package caches, disposable scratch, and checkouts that are inspected on
-    /// their own.
+    /// Package caches, disposable scratch, and checkouts and bare repositories
+    /// that are inspected on their own.
     skipped: BTreeSet<PathBuf>,
 }
 
@@ -99,6 +99,14 @@ fn skipped(directory: &Path) -> Result<bool> {
         .is_some_and(|name| name == "node_modules")
         || (info("CACHEDIR.TAG")?.is_some_and(|tag| tag.is_file())
             && tree_scan::cache_tag(&directory.join("CACHEDIR.TAG")))
+    {
+        return Ok(true);
+    }
+    // A bare repository, as the scan recognizes it. Saving its worktrees' edits
+    // writes to it, so its files would not match what was inspected.
+    if info("HEAD")?.is_some_and(|head| head.is_file() || head.is_symlink())
+        && info("objects")?.is_some_and(|objects| objects.is_dir() || objects.is_symlink())
+        && info("refs")?.is_some_and(|refs| refs.is_dir() || refs.is_symlink())
     {
         return Ok(true);
     }

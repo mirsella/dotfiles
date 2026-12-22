@@ -1225,7 +1225,7 @@ pub(crate) fn apply(
         if let Save::Orphan { checkout, files } = save {
             for path in files.skipped() {
                 println!(
-                    "Not archiving {}: a package cache, disposable scratch or a checkout checked separately",
+                    "Not archiving {}: a package cache, disposable scratch or a repository checked separately",
                     checkout.join(path).display()
                 );
             }
