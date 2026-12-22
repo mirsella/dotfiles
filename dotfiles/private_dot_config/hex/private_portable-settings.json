@@ -258,7 +258,12 @@
         "Tfue code",
         "Chiffy code",
         "G3 Code",
-        "Tiffcode"
+        "Tiffcode",
+        "TFU code",
+        "TF code",
+        "H3 code",
+        "GV code",
+        "GP code"
       ],
       "term": "T3 Code"
     },
@@ -288,14 +293,17 @@
     {
       "sounds_like": [
         "voxrite",
-        "voxtrite"
+        "voxtrite",
+        "box ride"
       ],
       "term": "voxride"
     },
     {
       "sounds_like": [
         "My T-minions",
-        "mighty millions"
+        "mighty millions",
+        "mighty million",
+        "mighty minion"
       ],
       "term": "Mighty Minions"
     },
@@ -308,13 +316,15 @@
     },
     {
       "sounds_like": [
-        "CloudCode"
+        "CloudCode",
+        "cloud code"
       ],
       "term": "Claude Code"
     },
     {
       "sounds_like": [
-        "claude agent"
+        "claude agent",
+        "cloud agent"
       ],
       "term": "claude-agent"
     },
@@ -359,7 +369,8 @@
     },
     {
       "sounds_like": [
-        "engines.md"
+        "engines.md",
+        "adjunct.empty"
       ],
       "term": "AGENTS.md"
     },
@@ -472,7 +483,85 @@
     "transactional",
     "spritesheets",
     "biasing",
-    "API"
+    "API",
+    {
+      "sounds_like": [
+        "cloud max",
+        "cloudmax"
+      ],
+      "term": "Claude Max"
+    },
+    {
+      "sounds_like": [
+        "planet scale"
+      ],
+      "term": "PlanetScale"
+    },
+    {
+      "sounds_like": [
+        "sleeve",
+        "sleeves"
+      ],
+      "term": "Sleev"
+    },
+    {
+      "sounds_like": [
+        "re-off"
+      ],
+      "term": "re-auth"
+    },
+    {
+      "sounds_like": [
+        "ground pass",
+        "crown path"
+      ],
+      "term": "Crown Pass"
+    },
+    {
+      "sounds_like": [
+        "key barrel",
+        "lucky bile",
+        "alibarel"
+      ],
+      "term": "Lucky Barrel"
+    },
+    {
+      "sounds_like": [
+        "flank to counter",
+        "flying to counter"
+      ],
+      "term": "fly-to-counter"
+    },
+    {
+      "sounds_like": [
+        "house clean"
+      ],
+      "term": "house clan"
+    },
+    {
+      "sounds_like": [
+        "clean games"
+      ],
+      "term": "clan games"
+    },
+    {
+      "sounds_like": [
+        "CADI"
+      ],
+      "term": "Caddy"
+    },
+    {
+      "sounds_like": [
+        "tax bar"
+      ],
+      "term": "taskbar"
+    },
+    {
+      "sounds_like": [
+        "native badge"
+      ],
+      "term": "notif badge"
+    }
   ],
   "vocabulary_boost": "normal"
 }
