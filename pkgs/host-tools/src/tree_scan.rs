@@ -106,7 +106,7 @@ const CACHES: &[&[u8]] = &[
 
 /// Whether `path` is a Cache Directory Tagging Specification tag, which caches
 /// such as Cargo's home and SwiftPM's scratch directory put at their root.
-fn cache_tag(path: &Path) -> bool {
+pub(crate) fn cache_tag(path: &Path) -> bool {
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let mut head = [0; SIGNATURE.len()];
     fs::File::open(path)
@@ -387,6 +387,7 @@ impl Walk<'_> {
         // A directory holding HEAD, objects and refs is a bare repository.
         let mut bare = [false; 3];
         let mut checkout = false;
+        let mut empty_marker = false;
         let mut tagged = false;
         // Held back until the listing shows whether this directory is a tagged cache.
         let mut additions = stamp.map(Additions::new);
@@ -437,6 +438,8 @@ impl Walk<'_> {
                     }
                 } else {
                     checkout = true;
+                    empty_marker =
+                        kind.is_file() && entry.metadata().is_ok_and(|info| info.len() == 0);
                 }
             }
             // Without sizes, a file's own time is not needed: the directory's
@@ -529,7 +532,10 @@ impl Walk<'_> {
                 found.saw(time, || path);
             }
         }
-        if checkout && (git == GitScan::Save || git == GitScan::Cache) {
+        // uv puts an empty `.git` file in its cache to stop build tools from
+        // searching for a repository above it. It never held any Git data.
+        let marker = empty_marker && (tagged || git == GitScan::Cache);
+        if checkout && !marker && (git == GitScan::Save || git == GitScan::Cache) {
             let root_scratch = self
                 .own_git
                 .and_then(Path::parent)
@@ -770,6 +776,41 @@ mod tests {
 
     fn age(path: &Path, time: SystemTime) -> Result<()> {
         fs::File::open(path)?.set_modified(time)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_empty_git_file_in_a_cache_is_not_a_checkout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for (path, contents) in [
+            ("uv/sdists-v9/.git", ""),
+            ("uv/.git", ""),
+            ("target/doc/.git", ""),
+            ("uv/broken/.git", "gitdir: missing\n"),
+            ("plain/.git", ""),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, contents)?;
+        }
+        fs::create_dir_all(root.join("uv/clone/.git"))?;
+        fs::write(
+            root.join("uv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
+        let device = root.symlink_metadata()?.dev();
+        for sizes in [false, true] {
+            let found = scan(root, device, None, None, sizes)?;
+            assert_eq!(
+                found.checkouts,
+                [
+                    (root.join("plain"), true),
+                    (root.join("uv/broken"), false),
+                    (root.join("uv/clone"), false),
+                ]
+            );
+        }
         Ok(())
     }
 
