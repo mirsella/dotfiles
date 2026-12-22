@@ -30,14 +30,14 @@ MouseArea {
         colors: panel.colors
         summary: panel.summary
     }
+    Notice {
+        anchors.fill: parent
+        summary: panel.summary
+        ink: panel.ink
+    }
     Column {
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        Text {
-            visible: !!panel.summary.error || !!panel.summary.local
-            text: panel.summary.local ? "Pace  ·  Local" : "Pace  —"
-            color: panel.ink
-        }
         Repeater {
             model: panel.summary.rows || []
             Row {

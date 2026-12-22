@@ -20,12 +20,14 @@ Item {
             font.weight: Font.DemiBold
             color: view.colors.text
         }
-        Text {
-            visible: !!view.summary.error || !!view.summary.local
-            text: view.summary.local ? "Local · native logins" : view.summary.error || ""
-            color: view.colors.soft
+        Notice {
+            summary: view.summary
+            ink: view.colors.text
+            Layout.fillWidth: true
+            Layout.fillHeight: true
         }
         Forecast {
+            visible: (view.summary.rows || []).length > 0
             summary: view.summary
             compact: true
             colors: view.colors

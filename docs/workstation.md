@@ -112,6 +112,8 @@ day-ahead errors, so you can judge how precise the estimate is.
 
 Pace reads [CLIProxy](agents.md#cliproxy) every five minutes. The panel and
 desktop share one refresh timer, report, forecast and routing selection.
+If a check fails, such as at login before the network is up, both show
+**Not connected** and retry after two seconds, backing off to every 30.
 The gateway can reuse a meter snapshot for four minutes. Predator also checks priority every
 minute against the latest gateway signals. A confirmed, fully spent Claude
 week can be reused for 30 minutes at most, never across its reset. A manual

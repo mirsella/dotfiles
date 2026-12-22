@@ -511,9 +511,9 @@ function asOf(report, now) {
 }
 
 function summary(report, now) {
-    if (!report) return { error: "Reading subscriptions…" }
+    if (!report) return { error: "Loading usage…", loading: true }
     if (report.gateway === "Local") return { local: true, rows: [] }
-    if (now - report.checked > 900) return { error: "Usage data is stale" }
+    if (now - report.checked > 900) return { error: "Usage data is stale", hint: "Waiting for refresh…" }
     if (!report.accounts.length) return { error: "No linked subscriptions" }
     const valid = report.accounts.filter(a => !a.unavailable && a.limits && a.limits.weekly)
     const end = Math.max(now, ...valid.map(a => a.limits.weekly.reset))

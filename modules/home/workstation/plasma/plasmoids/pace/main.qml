@@ -11,7 +11,7 @@ PlasmoidItem {
     readonly property bool desktop: Plasmoid.formFactor === PlasmaCore.Types.Planar
     preferredRepresentation: desktop ? fullRepresentation : null
     toolTipMainText: Usage.all.error || "Weekly balance"
-    toolTipSubText: Usage.all.local ? "Local · native logins" : Usage.all.error ? "Open Pace to retry" : Usage.all.rows.map(
+    toolTipSubText: Usage.all.local ? "Local · native logins" : Usage.all.error ? Usage.all.hint || "" : Usage.all.rows.map(
         p => p.label + "   " + (p.missing ? "—" : Pace.percent(p.left) + "  " + Pace.signed(p.delta)
             + "   ↻ " + Pace.duration(p.reset - Usage.now) + " · "
             + Qt.formatDateTime(new Date(p.reset * 1000), "ddd hh:mm"))).join("\n")

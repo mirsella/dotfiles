@@ -96,7 +96,7 @@ Rectangle {
             Label { text: "Weekly balance"; font.pixelSize: 17; font.weight: Font.DemiBold }
             Item { Layout.fillWidth: true }
             Caption {
-                readonly property bool down: !!view.summary.error && (!view.loading || !!view.report)
+                readonly property bool down: !!view.summary.error && !view.summary.loading
                 text: view.report ? (view.report.gateway || "Local") + (down ? " · offline" : "") :
                       (down ? "Offline" : "")
                 color: down ? view.colors.negative : view.colors.mint
@@ -118,7 +118,7 @@ Rectangle {
                 }
             }
         }
-        Label { visible: !!view.summary.error; text: view.summary.error || ""; color: view.colors.soft }
+        Label { visible: !!view.summary.error; text: [view.summary.error, view.summary.hint].filter(Boolean).join(" · "); color: view.colors.soft }
         Label {
             visible: !!view.summary.local
             text: "Apps use their own logins. Shared limits and routing are off."

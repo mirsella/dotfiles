@@ -8,7 +8,10 @@ QtObject {
     property var report: null
     property int now: Date.now() / 1000
     property bool loading: false
-    property bool failed: false
+    // Consecutive failed checks. Paces the retries below.
+    property int failures: 0
+    readonly property bool failed: failures > 0
+    property string lastError: ""
     property string pendingRoute: ""
     property bool routeFailed: false
     readonly property string quotaCommand: 'timeout 55 "$HOME/.nix-profile/bin/host-tools" cliproxy pace'
@@ -16,7 +19,7 @@ QtObject {
     readonly property int forecastTime: Pace.asOf(report, now)
     // Preview the choice immediately. Clearing pendingRoute after a failed
     // command restores the last confirmed forecast in both applets.
-    readonly property var all: failed ? { error: "Usage refresh failed" } :
+    readonly property var all: failed ? { error: "Not connected", hint: "Waiting for refresh…" } :
         Pace.summary(pendingRoute ? Object.assign({}, report, {routing: pendingRoute}) : report, forecastTime)
     property int lastReportCheck: 0
     property string lastSnapshot: ""
@@ -62,7 +65,7 @@ QtObject {
         onNewData: function(source, data) {
             disconnectSource(source)
             try {
-                if (data["exit code"] !== 0) throw new Error("exit " + data["exit code"])
+                if (data["exit code"] !== 0) throw new Error("exit " + data["exit code"] + " " + data.stderr.trim())
                 root.now = Date.now() / 1000
                 if (root.lastSnapshot !== data.stdout) {
                     const result = JSON.parse(data.stdout)
@@ -72,25 +75,35 @@ QtObject {
                     root.lastSnapshot = data.stdout
                 }
                 root.lastReportCheck = root.now
-                root.failed = false
+                if (root.failed) console.info("Pace: reconnected after", root.failures, "failed checks")
+                root.failures = 0
+                root.lastError = ""
             } catch (e) {
-                console.warn("Pace:", e.message)
-                root.failed = true
+                // Log each cause once, not on every retry.
+                if (root.lastError !== e.message) console.warn("Pace:", e.message)
+                root.lastError = e.message
+                root.failures++
             }
             root.loading = false
         }
     }
-    readonly property Timer meter: Timer {
-        interval: 300000
-        running: true
+    // Plasma starts before the network does. Retry after 2 s, doubling to 30 s,
+    // rather than leaving the applet empty until the next five-minute check.
+    readonly property Timer retry: Timer {
+        interval: Math.min(30000, 1000 * 2 ** root.failures)
+        running: root.failed && !root.loading
         repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refresh(true)
+        onTriggered: root.refresh()
     }
     readonly property Timer clock: Timer {
         interval: 30000
         running: true
         repeat: true
-        onTriggered: root.now = Date.now() / 1000
+        triggeredOnStart: true
+        onTriggered: {
+            root.now = Date.now() / 1000
+            // A 300 s timer would pause during suspend. Compare wall time instead.
+            if (!root.failed && root.now - root.lastReportCheck >= 300) root.refresh()
+        }
     }
 }
