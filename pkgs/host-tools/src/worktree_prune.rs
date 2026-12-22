@@ -260,6 +260,9 @@ pub(crate) struct Fingerprint {
     /// In-place edits and Git activity outside the directory scan.
     pub(crate) file_activity: Option<SystemTime>,
     head: Option<String>,
+    /// The candidate itself, when it is a linked worktree whose registration
+    /// is gone.
+    own_orphan: Option<Nested>,
     nested: Vec<Nested>,
     repos: Vec<Repository>,
     /// Work to save before removal.
@@ -1267,15 +1270,25 @@ fn lost_registration(
 
 /// Without its registration, Git can't tell a checkout's edits from its
 /// commits. Its files may be the only copy, so save them even in a cache or a
-/// linked worktree's root scratch.
+/// linked worktree's root scratch. `error` is why Git could not read it, and
+/// stands unless the missing registration is all that is wrong.
 fn check_orphan(
+    candidate: &Path,
+    removed_admin: Option<&Path>,
     checkout: &Path,
     cutoff: SystemTime,
     save_changes: bool,
-    common: PathBuf,
-    admin: PathBuf,
-) -> Result<(Nested, Vec<Save>)> {
-    let files = salvage::orphan::inspect(checkout)?;
+    discard_scratch: bool,
+    error: anyhow::Error,
+) -> Result<(Nested, Save)> {
+    let (common, admin) = match lost_registration(candidate, removed_admin, checkout) {
+        Ok(Some(lost)) => lost,
+        Ok(None) => return Err(error),
+        Err(proof) => {
+            return Err(error.context(format!("cannot rely on its files alone: {proof:#}")));
+        }
+    };
+    let files = salvage::orphan::inspect(checkout, discard_scratch)?;
     let newest = files.newest();
     if let Some((time, path)) = newest {
         keep_unless!(
@@ -1300,7 +1313,7 @@ fn check_orphan(
         checkout: checkout.to_owned(),
         files,
     };
-    Ok((nested, vec![save]))
+    Ok((nested, save))
 }
 
 /// Inspect a nested checkout and save Git history; working-file changes
@@ -1326,15 +1339,17 @@ fn check_nested(
     let top = match git(checkout, &["rev-parse", "--show-toplevel"]) {
         Ok(top) => top,
         Err(error) => {
-            return match lost_registration(candidate, removed_admin, checkout) {
-                Ok(Some((common, admin))) => {
-                    check_orphan(checkout, cutoff, save_changes, common, admin).map_err(passing)
-                }
-                Ok(None) => Err(unreadable(error)),
-                Err(proof) => Err(unreadable(
-                    error.context(format!("cannot rely on its files alone: {proof:#}")),
-                )),
-            };
+            let (nested, save) = check_orphan(
+                candidate,
+                removed_admin,
+                checkout,
+                cutoff,
+                save_changes,
+                false,
+                error,
+            )
+            .map_err(passing)?;
+            return Ok((nested, vec![save]));
         }
     };
     block_unless!(
@@ -1638,9 +1653,19 @@ fn inspect(
             ),
         }));
     }
-    let removed_admin = linked.then(|| admin_dir(folder)).transpose()?;
     let mut nested = Vec::new();
     let mut saves = Vec::new();
+    let mut own_orphan = None;
+    let removed_admin = match linked.then(|| admin_dir(folder)).transpose() {
+        Ok(admin) => admin,
+        Err(error) => {
+            let (orphan, save) = check_orphan(folder, None, folder, cutoff, true, true, error)
+                .map_err(uninspectable)?;
+            own_orphan = Some(orphan);
+            saves.push(save);
+            None
+        }
+    };
     let mut problems = Vec::new();
     // A linked checkout can sort before its common repository. Repair all
     // eligible directory shells first, then run the ordinary checks on both.
@@ -1750,8 +1775,13 @@ fn inspect(
         device: metadata.dev(),
         inode: metadata.ino(),
         modified: Some(metadata.modified()?),
-        file_activity: nested.iter().filter_map(|checkout| checkout.activity).max(),
+        file_activity: own_orphan
+            .iter()
+            .chain(&nested)
+            .filter_map(|checkout| checkout.activity)
+            .max(),
         head: None,
+        own_orphan,
         nested,
         repos,
         saves,
@@ -1766,16 +1796,18 @@ pub(crate) struct Verdict {
     file_activity: Option<SystemTime>,
 }
 
-/// What a linked worktree's removal must save, and its HEAD.
 /// A worktree Git cannot read is broken, not removable.
+fn uninspectable(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Kept>() {
+        error
+    } else {
+        blocked(format!("Git cannot inspect it: {error:#}"))
+    }
+}
+
+/// What a linked worktree's removal must save, and its HEAD.
 pub(crate) fn check_git(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
-    check_git_unchecked(worktree, cutoff).map_err(|error| {
-        if error.downcast_ref::<Kept>().is_some() {
-            error
-        } else {
-            blocked(format!("Git cannot inspect it: {error:#}"))
-        }
-    })
+    check_git_unchecked(worktree, cutoff).map_err(uninspectable)
 }
 
 fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
@@ -1982,6 +2014,10 @@ pub(crate) fn check_worktree(
         keep_unless!(*time < cutoff, "{} changed recently", path.display());
     }
     let tree = inspect_tree(worktree, device, cutoff, true)?;
+    if tree.own_orphan.is_some() {
+        // Its files are all that is left to save; Git has no verdict on it.
+        return Ok(tree);
+    }
     let verdict = precheck
         .git
         .context("an idle worktree has Git's verdict")??;
@@ -2136,7 +2172,8 @@ fn remove_checked_tree(
     saved_refs: BTreeMap<PathBuf, Refs>,
 ) -> Result<()> {
     let removed_admin = workspace_lock.as_ref().map(|lock| lock.admin);
-    let own_git = removed_admin.map(|_| workspace.join(".git"));
+    let linked = removed_admin.is_some() || checked.own_orphan.is_some();
+    let own_git = linked.then(|| workspace.join(".git"));
     let scan = tree_scan::scan(workspace, checked.device, own_git.as_deref(), None, false)?;
     if let Some(path) = scan.unreadable.first() {
         return Err(blocked(format!("{} is not readable", path.display())));
@@ -2176,7 +2213,7 @@ fn remove_checked_tree(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut stale_worktrees = BTreeSet::new();
-    for nested in &checked.nested {
+    for nested in checked.own_orphan.iter().chain(&checked.nested) {
         if nested.orphan {
             ensure!(
                 lost_registration(workspace, removed_admin, &nested.path)?
@@ -2290,7 +2327,7 @@ fn remove_checked_tree(
         }
         if let Save::Orphan { checkout, files } = save {
             ensure!(
-                &salvage::orphan::inspect(checkout)? == files,
+                files.unchanged(checkout)?,
                 "{} changed while sweep saved its files",
                 checkout.display()
             );
@@ -2527,7 +2564,7 @@ fn remove_candidate(
             path.display()
         );
         remove(path, checked, store, Some(common))
-    } else if kind.linked() && dot_git.is_file() {
+    } else if kind.linked() && dot_git.is_file() && checked.own_orphan.is_none() {
         remove(path, checked, store, None)
     } else {
         remove_folder(path, checked, store)?;

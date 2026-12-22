@@ -882,6 +882,51 @@ fn checkout_without_its_registration_stays_when_its_files_are_not_enough() -> Re
 }
 
 #[test]
+fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join(".local/share/opencode/worktree/project");
+    let lost = root.join("lost");
+    orphan(&home.join("src/project"), &lost)?;
+    orphan(&home.join("src/other"), &lost.join(".scratch/nested"))?;
+    fs::write(lost.join(".scratch/output"), "disposable")?;
+    orphan(&home.join("src/gone"), &root.join("gone"))?;
+    fs::remove_dir_all(home.join("src/gone"))?;
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    age(&root, old)?;
+    // An edit in place changes no directory time.
+    fs::write(lost.join("note"), "newer copy\n")?;
+    let auto = || recovery_command(&home, &["auto", "--only", "workspaces"], true);
+    let log = auto()?;
+    assert!(lost.exists(), "{log}");
+    age(&root, old)?;
+    let log = auto()?;
+    assert!(!lost.exists(), "{log}");
+    assert!(
+        log.contains(&format!("Not archiving {}", lost.join(".scratch").display())),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("gone/note"))?,
+        "only copy\n",
+        "{log}"
+    );
+    assert!(log.contains("is unavailable"), "{log}");
+
+    recovery_command(&home, &["restore", "lost"], true)?;
+    let restored = home.join("lost-restored");
+    for (files, note) in [
+        ("files", "newer copy\n"),
+        ("repo-2/files", "only copy\n"),
+    ] {
+        let files = restored.join(files);
+        assert_eq!(fs::read_to_string(files.join("note"))?, note);
+        assert!(!files.join(".scratch").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_managed_worktree_saves_its_own_edits() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;

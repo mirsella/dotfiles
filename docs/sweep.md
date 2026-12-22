@@ -169,9 +169,10 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   left out and logged; nested checkouts get their own checks.
   `sweep restore` checks the archive's checksum and returns the files under
   `files/`, without Git history. Sweep keeps the workspace if the repository is
-  missing, unreadable or part of the workspace. This covers checkouts inside a
-  workspace and at the root of a scratch task. A T3, OpenCode or `~/dev`
-  worktree whose own registration is gone is kept as a failure.
+  missing, unreadable or part of the workspace. The same applies to a T3 or
+  OpenCode worktree whose own registration is gone, except that its root
+  `.scratch/` stays disposable. A `~/dev` worktree in that state is left alone:
+  Sweep finds those only through their repository's worktree list.
 - Preserve anything sweep cannot verify. Too much unsaved data, a
   broken repository, or a nested worktree outside the workspace
   warrants one notification until its state changes. A generated SwiftPM

@@ -31,7 +31,8 @@ enum Item {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Selection {
     items: BTreeMap<PathBuf, Item>,
-    /// Package caches, and checkouts that are inspected on their own.
+    /// Package caches, disposable scratch, and checkouts that are inspected on
+    /// their own.
     skipped: BTreeSet<PathBuf>,
 }
 
@@ -48,6 +49,7 @@ impl Selection {
 pub(crate) struct Files {
     selection: Selection,
     digests: BTreeMap<PathBuf, [u8; 32]>,
+    discard_scratch: bool,
 }
 
 impl Files {
@@ -57,6 +59,11 @@ impl Files {
 
     pub(crate) fn skipped(&self) -> impl Iterator<Item = &Path> {
         self.selection.skipped.iter().map(PathBuf::as_path)
+    }
+
+    /// Whether `checkout` still holds exactly these files.
+    pub(crate) fn unchanged(&self, checkout: &Path) -> Result<bool> {
+        Ok(inspect(checkout, self.discard_scratch)? == *self)
     }
 
     pub(crate) fn newest(&self) -> Option<(SystemTime, &Path)> {
@@ -100,7 +107,7 @@ fn skipped(directory: &Path) -> Result<bool> {
 }
 
 // Check sizes before hashing, so an oversized checkout costs only metadata.
-fn selection(root: &Path) -> Result<Selection> {
+fn selection(root: &Path, discard_scratch: bool) -> Result<Selection> {
     let mut found = Selection::default();
     let mut pending = vec![PathBuf::new()];
     while let Some(directory) = pending.pop() {
@@ -115,7 +122,7 @@ fn selection(root: &Path) -> Result<Selection> {
             }
             let info = entry.metadata()?;
             let item = if info.is_dir() {
-                if skipped(&entry.path())? {
+                if (discard_scratch && path == Path::new(".scratch")) || skipped(&entry.path())? {
                     found.skipped.insert(path);
                     continue;
                 }
@@ -140,20 +147,26 @@ fn selection(root: &Path) -> Result<Selection> {
     Ok(found)
 }
 
-pub(crate) fn inspect(root: &Path) -> Result<Files> {
-    let selection = selection(root)?;
+/// `discard_scratch` leaves out the root `.scratch/`, as for any other linked
+/// worktree that is a workspace of its own.
+pub(crate) fn inspect(root: &Path, discard_scratch: bool) -> Result<Files> {
+    let selection = selection(root, discard_scratch)?;
     let digests = selection
         .files()
         .map(|(path, stamp)| Ok((path.clone(), stamp.digest(&root.join(path))?)))
         .collect::<Result<_>>()?;
-    let files = Files { selection, digests };
+    let files = Files {
+        selection,
+        digests,
+        discard_scratch,
+    };
     verify_selection(root, &files)?;
     Ok(files)
 }
 
 fn verify_selection(root: &Path, files: &Files) -> Result<()> {
     ensure!(
-        selection(root)? == files.selection,
+        selection(root, files.discard_scratch)? == files.selection,
         "{} changed while sweep read it",
         root.display()
     );
@@ -215,7 +228,7 @@ pub(super) fn save(
     let check = tempfile::tempdir_in(directory)?;
     let copy = check.path().join("files");
     let verified = extract(pending.path(), &copy, &sha256)
-        .and_then(|()| inspect(&copy))
+        .and_then(|()| inspect(&copy, false))
         .and_then(|restored| {
             ensure!(
                 files.same_contents(&restored),
@@ -317,12 +330,12 @@ mod tests {
             &|| fs::remove_file(checkout.join("src/late.rs")),
         ];
         for edit in edits {
-            let files = inspect(&checkout)?;
+            let files = inspect(&checkout, false)?;
             edit()?;
             assert!(save(&checkout, &checkout, &files, &store).is_err());
             assert_eq!(fs::read_dir(&store)?.count(), 0);
         }
-        save(&checkout, &checkout, &inspect(&checkout)?, &store)?;
+        save(&checkout, &checkout, &inspect(&checkout, false)?, &store)?;
         assert_eq!(fs::read_dir(&store)?.count(), 1);
         Ok(())
     }
@@ -344,7 +357,7 @@ mod tests {
         fs::create_dir_all(checkout.join("node_modules/dep"))?;
         fs::create_dir_all(checkout.join("other/.git"))?;
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o550))?;
-        let files = inspect(&checkout)?;
+        let files = inspect(&checkout, false)?;
         assert_eq!(
             files.skipped().collect::<Vec<_>>(),
             [Path::new("node_modules"), Path::new("other")]
@@ -354,7 +367,7 @@ mod tests {
         assert_eq!(fs::read_dir(&store)?.count(), 1, "temporary copy survived");
         let restored = temp.path().join("restored");
         extract(&file, &restored, &sha256)?;
-        assert!(files.same_contents(&inspect(&restored)?));
+        assert!(files.same_contents(&inspect(&restored, false)?));
         assert_eq!(
             fs::read_link(restored.join("short"))?,
             Path::new("./sealed/../sealed/run")
