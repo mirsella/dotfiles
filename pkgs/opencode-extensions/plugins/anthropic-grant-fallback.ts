@@ -67,6 +67,9 @@ type TurnRecord = { startedAt: number; reserve: number } | { finishedAt: number;
 // at the balance read before it.
 type Refusal = { at: number; left?: number };
 type Hold = { summary: string; reason: string };
+// Summarizes a hold from a check that failed or had no balance, which doesn't mean the credit ran out.
+const unavailable = "Anthropic grant unavailable";
+const creditLow = "Anthropic grant credit low";
 
 function creditSpent(error: ProviderError) {
   if (error.type === "provider.quota") return true;
@@ -242,6 +245,7 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
   const state = shared();
   const claim = state.claims.then(async () => {
     const [{ credit }, refusal] = await Promise.all([balances(), lastRefusal()]);
+    await rearmMoveNotice(credit).catch((error) => console.error("[grant-fallback] Could not reset the out-of-credit notification", error));
     const checkedAt = credit?.checkedAt ?? Number.NEGATIVE_INFINITY;
     const refusedAt = refusal?.at ?? Number.NEGATIVE_INFINITY;
     if (now - state.attemptedAt >= creditRefreshMs && (now - checkedAt >= creditRefreshMs || refusedAt > checkedAt)) refreshCredit();
@@ -259,7 +263,7 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
     else if (current) {
       if (free < reserve)
         hold = {
-          summary: "Anthropic grant credit low",
+          summary: creditLow,
           reason:
             credit.left <= 0
               ? "has no credit left"
@@ -274,12 +278,15 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
       const id = randomUUID().replaceAll("-", "");
       try {
         const reply = await coordinate("reserve", id, reserve);
-        if (typeof reply.hold === "string") return { reserve, hold: { summary: "Anthropic grant unavailable", reason: reply.hold } };
+        // Predator has no current balance once its reading is stale, as after a night with both machines asleep.
+        if (reply.hold === "no current promotional balance")
+          return { reserve, hold: { summary: unavailable, reason: "has no current balance on Predator" } };
+        if (typeof reply.hold === "string") return { reserve, hold: { summary: creditLow, reason: reply.hold } };
         if (reply.reserve !== reserve) throw new Error("Invalid Predator reservation");
         ticket = id;
       } catch (error) {
         console.warn("[grant-fallback] Could not reserve shared credit, using the matching subscription", error);
-        return { reserve, hold: { summary: "Anthropic grant unavailable", reason: "could not reserve shared credit" } };
+        return { reserve, hold: { summary: unavailable, reason: "could not reserve shared credit" } };
       }
     }
     await writeState(record, JSON.stringify({ startedAt: now, reserve } satisfies TurnRecord)).catch((error) => {
@@ -292,32 +299,53 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
   return claim;
 }
 
-// The first notification of each kind each local day shows on the desktop. Every OpenCode process races to
-// create that day's marker, so only one of them shows it.
-async function notifyOncePerDay(kind: "move" | "unreadable", summary: string, body: string) {
-  const dir = stateDir();
-  const now = new Date();
-  const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
-  const prefix = `notified-${kind}-`;
-  const name = `${prefix}${day}`;
-  await mkdir(dir, { recursive: true });
+// Shows a desktop notification unless its marker file exists. Every OpenCode process races to create the
+// marker, so only one of them shows it.
+async function notifyOnce(marker: string, content: string, summary: string, body: string) {
+  const path = join(stateDir(), marker);
+  await mkdir(stateDir(), { recursive: true });
   try {
-    await writeFile(join(dir, name), "", { flag: "wx" });
+    await writeFile(path, content, { flag: "wx" });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
     throw error;
   }
-  for (const old of await readdir(dir)) if (old.startsWith(prefix) && old !== name) await rm(join(dir, old), { force: true });
   try {
     await run("notify-send", ["--app-name=OpenCode", "--urgency=normal", summary, body], { timeout: 5_000 });
   } catch (error) {
-    // Let the next move try again.
-    await rm(join(dir, name), { force: true });
+    // Let the next one try again.
+    await rm(path, { force: true });
     throw error;
   }
 }
 
-const notifyFailed = (error: unknown) => console.error("[grant-fallback] Could not show the daily notification", error);
+// Running out of credit notifies once, however long the grant stays empty. The marker keeps the lowest credit
+// read since, and a balance read showing more, as when the grant renews, removes it.
+const moveNotice = "notified-move.json";
+
+async function notifyMove(summary: string, body: string) {
+  await notifyOnce(moveNotice, JSON.stringify({ left: (await storedCredit())?.left }), summary, body);
+}
+
+async function rearmMoveNotice(credit: Credit | undefined) {
+  const notice = await readJSON(moveNotice);
+  // Without a marker there is nothing to remove, and another turn may be creating it.
+  if (credit === undefined || notice === undefined || credit.left === notice.left) return;
+  if (credit.left > notice.left) await rm(join(stateDir(), moveNotice), { force: true });
+  else await writeState(moveNotice, JSON.stringify({ left: credit.left }));
+}
+
+// Failed checks notify once each local day.
+async function notifyOncePerDay(kind: "unavailable" | "unreadable", summary: string, body: string) {
+  const now = new Date();
+  const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+  const prefix = `notified-${kind}-`;
+  const marker = `${prefix}${day}`;
+  await notifyOnce(marker, "", summary, body);
+  for (const old of await readdir(stateDir())) if (old.startsWith(prefix) && old !== marker) await rm(join(stateDir(), old), { force: true });
+}
+
+const notifyFailed = (error: unknown) => console.error("[grant-fallback] Could not show a notification", error);
 
 // OpenCode 2.5 marks a running session busy after its last idle; the plugin types don't list `busy` yet.
 const running = (time: object) => {
@@ -364,7 +392,7 @@ export default Plugin.define({
       const record = `turn-${startedAt}-${sessionID}-${randomUUID().slice(0, 8)}.json`;
       const { reserve, hold, ticket } = await claimTurn(record, current.id, startedAt, model !== undefined).catch((error): Claim => {
         console.error("[grant-fallback] Could not check the grant's credit", error);
-        return { reserve: 0, hold: gateway() && model ? { summary: "Anthropic grant unavailable", reason: "could not check credit" } : undefined };
+        return { reserve: 0, hold: gateway() && model ? { summary: unavailable, reason: "could not check credit" } : undefined };
       });
       // Another prompt of the session started its turn meanwhile, and this one joins it.
       const joined = turns.has(sessionID);
@@ -377,11 +405,12 @@ export default Plugin.define({
       if (joined) return;
       await ctx.session.switchModel({ sessionID, model: model as typeof current });
       console.warn(`[grant-fallback] ${grant}/${current.id} ${hold.reason}; ${sessionID} starts this turn on ${subscription}/${model.id}`);
-      await notifyOncePerDay(
-        "move",
-        hold.summary,
-        `${grant}/${current.id} ${hold.reason}, so its turns start on ${subscription}/${model.id} until the credit renews.`,
-      ).catch(notifyFailed);
+      const moved = `${grant}/${current.id} ${hold.reason}, so`;
+      if (hold.summary !== unavailable)
+        await notifyMove(hold.summary, `${moved} its turns start on ${subscription}/${model.id} until the credit renews.`).catch(notifyFailed);
+      // A failed check adds nothing once a notification said turns move until the credit renews.
+      else if (!existsSync(join(stateDir(), moveNotice)))
+        await notifyOncePerDay("unavailable", hold.summary, `${moved} this turn starts on ${subscription}/${model.id}.`).catch(notifyFailed);
     }
 
     await ctx.session.hook("prompt", async (event) => {
@@ -450,8 +479,7 @@ export default Plugin.define({
         console.warn(
           `[grant-fallback] ${grant}/${event.model.id} has no credit left (${event.error.message}); ${event.sessionID} continues on ${subscription}/${model.id}${effort}`,
         );
-        await notifyOncePerDay(
-          "move",
+        await notifyMove(
           "Anthropic grant out of credit",
           `${grant}/${event.model.id} moved to ${subscription}/${model.id}. Grant sessions keep moving to the Claude subscription until the credit renews.`,
         ).catch(notifyFailed);

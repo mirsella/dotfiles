@@ -277,8 +277,9 @@ T3 writes titles and commit messages with
 denied because it exposes the whole model catalog.
 The `anthropic-grant-fallback` plugin moves grant sessions to the matching
 `claude-agent` model when the promotional credit, read through CodexBar, can't
-cover a turn or the grant refuses a request for lack of credit. Its state is in
-`~/.local/state/opencode/anthropic-grant-fallback/`.
+cover a turn or the grant refuses a request for lack of credit. It notifies once
+when the credit runs out, then not again until the credit has renewed. Its state
+is in `~/.local/state/opencode/anthropic-grant-fallback/`.
 Grant requests still go directly to Anthropic. In Predator mode each
 workstation shares the balance and expiration every five minutes, and the
 plugin uses the newer of the local and shared balances. Each turn reserves a

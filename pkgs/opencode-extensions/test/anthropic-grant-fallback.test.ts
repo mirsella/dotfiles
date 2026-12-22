@@ -190,31 +190,30 @@ async function fixture() {
   return { pin, decide, retryAgain, prompt, run, start, idle, announce, finish, breakSessions, switched, stop: stop as () => Promise<void> };
 }
 
+// Shares the credit through Predator, with `script` as the host-tools that reaches it.
+async function predator(script: string) {
+  const home = process.env.HOME!;
+  await mkdir(join(home, ".cliproxy-rs"));
+  await writeFile(join(home, ".cliproxy-rs/gateway.json"), '{"predator":true}');
+  await mkdir(join(home, ".nix-profile/bin"), { recursive: true });
+  await writeFile(join(home, ".nix-profile/bin/host-tools"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+}
+
 const opus = { providerID: "anthropic-grant", id: "claude-opus-5-5", variant: "xhigh" };
 const haiku = { providerID: "anthropic-grant", id: "claude-haiku-5-5", variant: "low" };
 const sonnet = { providerID: "anthropic-grant", id: "claude-sonnet-5-5" };
 const movedOpus = { providerID: "claude-agent", id: "opus", variant: "xhigh" };
 test("Predator reserves an opaque ticket, settles actual cost and refuses a competing turn", async () => {
-  const home = process.env.HOME!;
-  await mkdir(join(home, ".cliproxy-rs"));
-  await writeFile(join(home, ".cliproxy-rs/gateway.json"), '{"predator":true}');
-  await mkdir(join(home, ".nix-profile/bin"), { recursive: true });
-  await writeFile(
-    join(home, ".nix-profile/bin/host-tools"),
-    `#!/bin/sh
-echo "$@" >> "$HOME/claims"
+  await predator(`echo "$@" >> "$HOME/claims"
 if [ "$3" = settle ]; then echo '{"settled":true}'
 elif [ -e "$HOME/taken" ]; then echo '{"hold":"credit reserved on laptop"}'
-else touch "$HOME/taken"; echo '{"reserve":2}'; fi
-`,
-    { mode: 0o755 },
-  );
+else touch "$HOME/taken"; echo '{"reserve":2}'; fi`);
   await writeState("credit.json", { checkedAt: Date.now(), left: 5, total: 200 });
   const { prompt, finish } = await fixture();
   expect(await prompt(opus)).toEqual(opus);
   expect(await prompt(opus, "ses_2")).toEqual(movedOpus);
   await finish(1.25);
-  const [a, b, c] = (await readFile(join(home, "claims"), "utf8")).trim().split("\n");
+  const [a, b, c] = (await readFile(join(process.env.HOME!, "claims"), "utf8")).trim().split("\n");
   expect(a).toMatch(/^cliproxy grant reserve [a-f0-9]{32} 2$/);
   expect(b).not.toBe(a);
   expect(c).toBe(`cliproxy grant settle ${a.split(" ")[3]} 1.25`);
@@ -315,6 +314,7 @@ test("turns in progress reserve credit, and finished ones count what they spent 
   const started = await Promise.all(sessions.map((session) => prompt(opus, session)));
   const [running, done] = sessions.filter((_, index) => started[index] === opus);
   expect(started.filter((model) => model === opus)).toHaveLength(2);
+  expect(await notifications()).toHaveLength(1);
   // A finished turn that spent $3 leaves nothing beside the other's reserve.
   await finish(3, { sessionID: done });
   expect(await prompt(opus, "ses_d")).toEqual(movedOpus);
@@ -556,18 +556,76 @@ test.each([
   else expect(String(warn.mock.calls[0][0])).toContain(warning);
 });
 
-test("only the first move of each day shows a notification", async () => {
-  const { decide } = await fixture();
+test("running out of credit notifies once, and again only after the credit renews", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
+  const { decide, prompt } = await fixture();
+  await writeState("credit.json", { left: 1, total: 200, checkedAt: Date.now() });
+  await prompt(opus);
+  expect(await notifications()).toHaveLength(1);
+  // Haiku still fits, which renews nothing.
+  expect(await prompt(haiku, "ses_2")).toEqual(haiku);
   await decide(opus, exhausted[0]);
-  await decide({ providerID: "anthropic-grant", id: "claude-haiku-5-5" }, exhausted[1]);
+  for (const day of [16, 17, 18]) {
+    setSystemTime(new Date(2026, 11, day, 9));
+    await writeState("credit.json", { left: 0, total: 0, checkedAt: Date.now() });
+    expect(await prompt(opus)).toEqual(movedOpus);
+  }
+  expect(await notifications()).toHaveLength(1);
+  setSystemTime(new Date(2027, 0, 3, 9));
+  await writeState("credit.json", { left: 200, total: 200, checkedAt: Date.now() });
+  expect(await prompt(opus, "ses_3")).toEqual(opus);
+  await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() });
+  expect(await prompt(opus, "ses_4")).toEqual(movedOpus);
   expect(await notifications()).toEqual([
-    "Anthropic grant out of credit|anthropic-grant/claude-opus-5-5 moved to claude-agent/opus. Grant sessions keep moving to the Claude subscription until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $1.00 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 has no credit left, so its turns start on claude-agent/opus until the credit renews.",
   ]);
-  setSystemTime(new Date(2026, 11, 16, 0, 5));
+});
+
+test("a refusal while the balance on file is still high doesn't hide the next time the credit runs out", async () => {
+  setSystemTime(new Date(2026, 11, 15, 9));
+  await writeState("credit.json", { left: 200, total: 200, checkedAt: Date.now() });
+  const { decide, prompt } = await fixture();
   await decide(opus, exhausted[0]);
-  expect(await notifications()).toHaveLength(2);
-  expect((await readdir(stateDir())).sort()).toEqual(["notified-move-2026-12-16", "refused.json"]);
+  for (const [day, left, count] of [[16, 0, 1], [17, 200, 1], [18, 0, 2]]) {
+    setSystemTime(new Date(2026, 11, day, 9));
+    await writeState("credit.json", { left, total: 200, checkedAt: Date.now() });
+    await prompt(opus, `ses_${day}`);
+    expect(await notifications()).toHaveLength(count);
+  }
+});
+
+test("a failed shared reservation notifies daily, but not while the grant is known to be empty", async () => {
+  await predator("exit 1");
+  const { prompt } = await fixture();
+  for (const day of [15, 16]) {
+    setSystemTime(new Date(2026, 11, day, 9));
+    await writeState("credit.json", { left: 100, total: 200, checkedAt: Date.now() });
+    for (const session of ["ses_1", "ses_2"]) expect(await prompt(opus, session)).toEqual(movedOpus);
+  }
+  const unavailable =
+    "Anthropic grant unavailable|anthropic-grant/claude-opus-5-5 could not reserve shared credit, so this turn starts on claude-agent/opus.";
+  expect(await notifications()).toEqual([unavailable, unavailable]);
+  await writeState("credit.json", { left: 0, total: 0, checkedAt: Date.now() });
+  await prompt(opus);
+  // After a night asleep the balance is too old to decide, so the turn tries to reserve.
+  setSystemTime(new Date(2026, 11, 17, 9));
+  expect(await prompt(opus)).toEqual(movedOpus);
+  await refreshed();
+  expect((await notifications()).filter((line) => !line.includes("unreadable"))).toHaveLength(3);
+});
+
+test("a stale balance on Predator doesn't use up the notification for running out of credit", async () => {
+  await predator(`echo '{"hold":"no current promotional balance"}'`);
+  setSystemTime(new Date(2026, 11, 15, 9));
+  await codexbar("$150.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
+  await writeState("credit.json", { left: 150, total: 200, checkedAt: Date.now() - 8 * 60 * 60_000 });
+  const { prompt } = await fixture();
+  expect(await prompt(opus)).toEqual(movedOpus);
+  await refreshed();
+  await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() });
+  expect(await prompt(opus, "ses_2")).toEqual(movedOpus);
+  expect((await notifications()).map((line) => line.split("|")[0])).toEqual(["Anthropic grant unavailable", "Anthropic grant credit low"]);
 });
 
 test("a balance CodexBar can't read shows a daily notification once no balance decides turns", async () => {
@@ -600,7 +658,7 @@ test("a failed notification still moves the session and is tried again on the ne
   expect(await decide(opus, exhausted[0])).toEqual({ retry: true, delay: 0 });
   expect(switched).toHaveLength(1);
   expect(error).toHaveBeenCalledTimes(1);
-  expect(String(error.mock.calls[0][0])).toContain("Could not show the daily notification");
+  expect(String(error.mock.calls[0][0])).toContain("Could not show a notification");
   process.env.NOTIFY_EXIT = "0";
   await decide(opus, exhausted[0]);
   expect(await notifications()).toHaveLength(2);
