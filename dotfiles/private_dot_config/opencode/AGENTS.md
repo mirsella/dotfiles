@@ -4,7 +4,7 @@
 - Agent sessions are private; reading or displaying a secret alone does not warrant rotation.
 - Show visible results inline: the finished result for new work, labeled before/after side by side for changes. Inspect captures first. Use screenshots for static work and recordings for motion or interaction.
 - Give each checkout its own Cargo build/target directories, including baselines; share the Kache cache.
-- Don't run tests by default. If a change could break behavior, run only the tests covering it, once the work is finished. Run full, integration or E2E suites only when I ask, the repo's rules require it, or the change is too broad for targeted tests.
+- Every check, lint, build and test run is a compile, and compiles are the main cost. By default, finish the edits, review the diff, then run at most one: the build if you need captures, otherwise the narrowest check. Add another only if I ask or for a specific risk you can name that the first can't catch. Never compile to verify deletions, text, constants or config.
 
 - Finish background jobs before replying. Before launch, secure a known worker PID or a dedicated lock held for the run; otherwise run in foreground. Block with `tail --pid=<pid> -f /dev/null` or `flock <lock> true`. Shell `wait` works only for that shell’s children. Don’t match commands to find PIDs or sleep/poll.
 
