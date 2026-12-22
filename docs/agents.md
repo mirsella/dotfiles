@@ -495,7 +495,8 @@ PlanetScale limits [service tokens](https://planetscale.com/docs/mcp/service-tok
 to one year; the current one expires on 2027-12-22. Extend it before then, which
 keeps its secret and needs no redeploy (requires a `pscale` newer than 0.307.0):
 `pscale service-token update hv24ok64011b --org voxride --ttl 31536000`. For a new
-token, store only its bearer value, without the token ID.
+token, store only its bearer value, without the token ID. The dashboard's presets
+stop at 90 days, so pick a custom date there.
 
 Google's [Workspace MCP security requirements](https://developers.google.com/workspace/guides/configure-mcp-security)
 include screening requests and responses for prompt injection. The launchers
