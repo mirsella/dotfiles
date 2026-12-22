@@ -509,7 +509,7 @@ impl Sources {
                     .remove(path)
                     .filter(|(at, _)| *at == cutoff)
                     .map(|(_, precheck)| precheck);
-                worktree_prune::check_worktree(
+                let checked = worktree_prune::check_worktree(
                     path,
                     *device,
                     cutoff,
@@ -518,7 +518,14 @@ impl Sources {
                         self.check_owner(candidate, cutoff, true)
                     },
                     precheck,
-                )?
+                )?;
+                // One repository lists it while its Git link names another.
+                if *kind == Kind::Dev && checked.lost_registration() {
+                    return Err(worktree_prune::blocked(
+                        "the repository its .git file names no longer registers it",
+                    ));
+                }
+                checked
             }
         };
         checked.check_recovery()

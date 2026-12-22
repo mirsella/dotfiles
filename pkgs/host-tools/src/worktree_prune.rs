@@ -74,6 +74,15 @@ pub(crate) fn blocked(reason: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
+/// Treat `error` as a blocker, unless it already is a decision to keep.
+fn blocked_by(what: impl std::fmt::Display, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Kept>() {
+        error
+    } else {
+        blocked(format!("{what}: {error:#}"))
+    }
+}
+
 macro_rules! keep_unless {
     ($condition:expr, $($reason:tt)+) => {
         if !$condition {
@@ -279,6 +288,11 @@ struct Repository {
 impl Fingerprint {
     pub(crate) fn identity(&self) -> (u64, u64) {
         (self.device, self.inode)
+    }
+
+    /// Whether the candidate is a linked worktree whose registration is gone.
+    pub(crate) fn lost_registration(&self) -> bool {
+        self.own_orphan.is_some()
     }
 
     /// Reject an offline recovery that cannot finish before any WIP is saved.
@@ -1326,15 +1340,7 @@ fn check_nested(
     save_changes: bool,
 ) -> Result<(Nested, Vec<Save>)> {
     let name = checkout.display();
-    let unreadable =
-        |error: anyhow::Error| blocked(format!("cannot inspect nested {name}: {error:#}"));
-    let passing = |error: anyhow::Error| {
-        if error.downcast_ref::<Kept>().is_some() {
-            error
-        } else {
-            unreadable(error)
-        }
-    };
+    let unreadable = |error| blocked_by(format_args!("cannot inspect nested {name}"), error);
     // Git falls back to an enclosing repository when this one is broken.
     let top = match git(checkout, &["rev-parse", "--show-toplevel"]) {
         Ok(top) => top,
@@ -1348,7 +1354,7 @@ fn check_nested(
                 false,
                 error,
             )
-            .map_err(passing)?;
+            .map_err(unreadable)?;
             return Ok((nested, vec![save]));
         }
     };
@@ -1422,7 +1428,7 @@ fn check_nested(
         return Ok((nested, saves));
     }
     if save_changes && !status.is_empty() {
-        saves.extend(salvage::plan_dirty(checkout, &status, &common).map_err(passing)?);
+        saves.extend(salvage::plan_dirty(checkout, &status, &common).map_err(unreadable)?);
     }
     if saves.is_empty() && head.is_some() && !head_is_referenced(checkout).map_err(unreadable)? {
         saves.push(Save::Wip {
@@ -1660,7 +1666,7 @@ fn inspect(
         Ok(admin) => admin,
         Err(error) => {
             let (orphan, save) = check_orphan(folder, None, folder, cutoff, true, true, error)
-                .map_err(uninspectable)?;
+                .map_err(|error| blocked_by("Git cannot inspect it", error))?;
             own_orphan = Some(orphan);
             saves.push(save);
             None
@@ -1681,15 +1687,8 @@ fn inspect(
             }
         }
         if !repairs.is_empty() {
-            check_repair_idle(folder, device, cutoff, &scan.checkouts).map_err(|error| {
-                if error.is::<Kept>() {
-                    error
-                } else {
-                    blocked(format!(
-                        "cannot verify activity before Git repair: {error:#}"
-                    ))
-                }
-            })?;
+            check_repair_idle(folder, device, cutoff, &scan.checkouts)
+                .map_err(|error| blocked_by("cannot verify activity before Git repair", error))?;
         }
         for checkout in repairs {
             if let Err(error) = repair_packed_refs(folder, checkout) {
@@ -1796,18 +1795,11 @@ pub(crate) struct Verdict {
     file_activity: Option<SystemTime>,
 }
 
-/// A worktree Git cannot read is broken, not removable.
-fn uninspectable(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<Kept>() {
-        error
-    } else {
-        blocked(format!("Git cannot inspect it: {error:#}"))
-    }
-}
-
-/// What a linked worktree's removal must save, and its HEAD.
+/// What a linked worktree's removal must save, and its HEAD. A worktree Git
+/// cannot read is broken, not removable.
 pub(crate) fn check_git(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {
-    check_git_unchecked(worktree, cutoff).map_err(uninspectable)
+    check_git_unchecked(worktree, cutoff)
+        .map_err(|error| blocked_by("Git cannot inspect it", error))
 }
 
 fn check_git_unchecked(worktree: &Path, cutoff: SystemTime) -> Result<Verdict> {

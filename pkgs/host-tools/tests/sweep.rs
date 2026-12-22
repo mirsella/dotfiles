@@ -898,8 +898,21 @@ fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
     fs::write(lost.join(".scratch/output"), "disposable")?;
     orphan(&home.join("src/gone"), &root.join("gone"))?;
     fs::remove_dir_all(home.join("src/gone"))?;
+    // The moved repository still lists a worktree its replacement does not.
+    let dev = home.join("dev");
+    fs::create_dir(&dev)?;
+    let clone = ["clone", "-q", "../src/project", "project"];
+    git(&dev, &clone)?;
+    git(
+        &dev.join("project"),
+        &["worktree", "add", "-q", "--detach", "../worktree"],
+    )?;
+    fs::rename(dev.join("project"), dev.join("moved"))?;
+    git(&dev, &clone)?;
+    fs::write(dev.join("worktree/note"), "only copy\n")?;
     let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
     age(&root, old)?;
+    age(&dev, old)?;
     // An edit in place changes no directory time.
     fs::write(lost.join("note"), "newer copy\n")?;
     let auto = || recovery_command(&home, &["auto", "--only", "workspaces"], true);
@@ -912,12 +925,11 @@ fn worktree_that_lost_its_own_registration_is_saved_or_kept() -> Result<()> {
         log.contains(&format!("Not archiving {}", lost.join(".scratch").display())),
         "{log}"
     );
-    assert_eq!(
-        fs::read_to_string(root.join("gone/note"))?,
-        "only copy\n",
-        "{log}"
-    );
+    for kept in [root.join("gone/note"), dev.join("worktree/note")] {
+        assert_eq!(fs::read_to_string(kept)?, "only copy\n", "{log}");
+    }
     assert!(log.contains("is unavailable"), "{log}");
+    assert!(log.contains("no longer registers it"), "{log}");
 
     recovery_command(&home, &["restore", "lost"], true)?;
     let restored = home.join("lost-restored");

@@ -171,8 +171,9 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   `files/`, without Git history. Sweep keeps the workspace if the repository is
   missing, unreadable or part of the workspace. The same applies to a T3 or
   OpenCode worktree whose own registration is gone, except that its root
-  `.scratch/` stays disposable. A `~/dev` worktree in that state is left alone:
-  Sweep finds those only through their repository's worktree list.
+  `.scratch/` stays disposable. Sweep never removes a `~/dev` worktree in that
+  state, and reports it only if another repository, such as a moved original,
+  still lists it. A `git worktree lock` held in a moved original is not seen.
 - Preserve anything sweep cannot verify. Too much unsaved data, a
   broken repository, or a nested worktree outside the workspace
   warrants one notification until its state changes. A generated SwiftPM
