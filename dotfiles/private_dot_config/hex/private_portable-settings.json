@@ -253,6 +253,7 @@
   "vocabulary": [
     {
       "sounds_like": [
+        "GP code",
         "Tiffy code",
         "TFUS code",
         "Tfue code",
@@ -262,8 +263,7 @@
         "TFU code",
         "TF code",
         "H3 code",
-        "GV code",
-        "GP code"
+        "GV code"
       ],
       "term": "T3 Code"
     },
