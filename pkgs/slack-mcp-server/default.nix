@@ -8,8 +8,8 @@ buildGoModule {
     # https://github.com/korotovsky/slack-mcp-server/issues/247
     owner = "mirsella";
     repo = "slack-mcp-server";
-    rev = "2a022d57893af225159ef401bfe44c94f55e657b";
-    hash = "sha256-mzNBdq/6aHQ8ToBSG8ecWlHLVhQUEx0miCsFyvw76AE=";
+    rev = "edff484444adcc8a1d215266cb07897052c25875";
+    hash = "sha256-6oJJG4PegNVTAzBaiKVyTjHFw9cA0BYNJTEgkB4jiAw=";
   };
   vendorHash = "sha256-J8v/bn+aLOybBCUZkFAF9LpcYb1m50aMUV7Q0BIiK+o=";
   subPackages = [ "cmd/slack-mcp-server" ];
