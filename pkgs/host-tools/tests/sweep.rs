@@ -11,7 +11,8 @@ use std::{
 
 /// Point every per-user location sweep reads at the test home, so no test
 /// reaches the real Trash, caches or package stores. The mount table holds
-/// only the test home, so no mounted drive's Trash is in reach either.
+/// only the test home, so no mounted drive's Trash is in reach either. The
+/// session bus is out of reach too, so no test notifies the desktop.
 trait Isolated {
     fn isolated(&mut self, home: &std::path::Path) -> &mut Self;
 }
@@ -34,6 +35,11 @@ impl Isolated for Command {
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", home.join(".run"))
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", home.join(".run/bus").display()),
+            )
             .env_remove("npm_config_cache")
             .env_remove("PNPM_HOME")
     }
