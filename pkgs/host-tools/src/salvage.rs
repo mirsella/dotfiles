@@ -3,6 +3,7 @@
 //! `sweep/wip/...` branch that is never pushed; a nested clone with unsaved
 //! work becomes a Git bundle or a verified repository archive. Edits that
 //! already match the default branch landed some other way and need no saving.
+pub(crate) mod orphan;
 pub(crate) mod scratch;
 
 use crate::{util, worktree_prune::blocked};
@@ -44,6 +45,11 @@ pub(crate) enum Save {
     Repository { repo: PathBuf },
     /// Also watch an empty selection for new files during a long Git save.
     Scratch(scratch::Files),
+    /// Archive the files of a checkout whose Git registration is gone.
+    Orphan {
+        checkout: PathBuf,
+        files: orphan::Files,
+    },
 }
 
 /// Where recovery files go, and what saved commits note about their workspace.
@@ -92,6 +98,11 @@ pub(crate) enum Place {
     Scratch {
         file: PathBuf,
         count: usize,
+    },
+    Orphan {
+        file: PathBuf,
+        checkout: PathBuf,
+        sha256: String,
     },
 }
 
@@ -1166,10 +1177,9 @@ pub(crate) fn apply(
         }
     }
     let mut saved_refs = BTreeMap::new();
-    if repositories.is_empty() {
-        return Ok(saved_refs);
+    if !repositories.is_empty() {
+        fs::create_dir_all(store.bundles)?;
     }
-    fs::create_dir_all(store.bundles)?;
     // Bound the temporary disk usage and number of concurrent Git processes.
     let jobs = std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(3));
     for (batch, repos) in repositories.chunks(jobs).enumerate() {
@@ -1197,7 +1207,9 @@ pub(crate) fn apply(
                 Place::Bundle { file, .. } => ("bundle", file),
                 Place::ShallowArchive { file } => ("shallow recovery archive", file),
                 Place::PartialArchive { file } => ("partial recovery archive", file),
-                Place::Branch { .. } | Place::Scratch { .. } => unreachable!(),
+                Place::Branch { .. } | Place::Scratch { .. } | Place::Orphan { .. } => {
+                    unreachable!()
+                }
             };
             println!(
                 "Saved {} as {format} {}",
@@ -1206,6 +1218,31 @@ pub(crate) fn apply(
             );
             record(place)?;
             saved_refs.insert(repo.to_owned(), refs);
+        }
+    }
+    // Last, so a repository that can't be saved doesn't add an archive every run.
+    for save in &saves {
+        if let Save::Orphan { checkout, files } = save {
+            for path in files.skipped() {
+                println!(
+                    "Not archiving {}: a package cache or a checkout checked separately",
+                    checkout.join(path).display()
+                );
+            }
+            if !files.is_empty() {
+                let (file, sha256) = orphan::save(workspace, checkout, files, store.bundles)
+                    .with_context(|| format!("save the files of {}", checkout.display()))?;
+                println!(
+                    "Saved the files of {} in {}. Its Git registration was already gone, so sweep could not check its history",
+                    checkout.display(),
+                    file.display()
+                );
+                record(Place::Orphan {
+                    file,
+                    checkout: checkout.clone(),
+                    sha256,
+                })?;
+            }
         }
     }
     Ok(saved_refs)
@@ -1407,6 +1444,7 @@ pub(crate) fn expire(saved: Vec<Saved>, now: u64) -> Vec<Saved> {
                 }
                 Place::Bundle { file, .. }
                 | Place::Scratch { file, .. }
+                | Place::Orphan { file, .. }
                 | Place::ShallowArchive { file }
                 | Place::PartialArchive { file } => {
                     if !file.exists() {

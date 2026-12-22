@@ -1082,6 +1082,11 @@ fn wip(home: &Path, restore: Option<(&str, Option<PathBuf>)>) -> Result<()> {
                 Place::Scratch { file, count } => {
                     println!("    Scratch files ({count}): {}", file.display())
                 }
+                Place::Orphan { file, checkout, .. } => println!(
+                    "    Files of {}, without Git history: {}",
+                    relative(checkout, home),
+                    file.display()
+                ),
             }
         }
     }

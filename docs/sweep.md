@@ -156,6 +156,22 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   Unreadable directories block cleanup. Delete a removed
   worktree's branch once the default branch contains it; otherwise forget
   the cleanup record after 60 days (`branches.json`).
+- An empty `.git` file inside a package cache or a `CACHEDIR.TAG` directory is
+  a marker, such as uv's `sdists-v9/.git`, and not a checkout. Anywhere else, or
+  with contents Git cannot read, it blocks cleanup.
+- A linked checkout can outlive its registration, for example when Cargo
+  recreates the repository it came from. Git then cannot tell its edits from
+  its commits. If the registration is confirmed missing and its repository is
+  still readable outside the workspace, Sweep archives all the checkout's files
+  in a `.files.tar`, even under a disposable `.scratch/`. It keeps modes and
+  symlinks, allows up to 100 MiB, and compares an extracted copy before
+  removal. `node_modules`, `CACHEDIR.TAG` directories and nested checkouts are
+  left out and logged; nested checkouts get their own checks.
+  `sweep restore` checks the archive's checksum and returns the files under
+  `files/`, without Git history. Sweep keeps the workspace if the repository is
+  missing, unreadable or part of the workspace. This covers checkouts inside a
+  workspace and at the root of a scratch task. A T3, OpenCode or `~/dev`
+  worktree whose own registration is gone is kept as a failure.
 - Preserve anything sweep cannot verify. Too much unsaved data, a
   broken repository, or a nested worktree outside the workspace
   warrants one notification until its state changes. A generated SwiftPM

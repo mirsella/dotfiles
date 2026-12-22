@@ -246,6 +246,8 @@ pub(crate) struct Nested {
     swiftpm_cache: Option<PathBuf>,
     /// Remove the checkout registration separately when its repository survives.
     external_registration: bool,
+    /// Its repository no longer has the registration `admin` named.
+    orphan: bool,
 }
 
 /// What must not change between the two passes over a candidate, and what
@@ -293,12 +295,13 @@ impl Fingerprint {
 
     /// What removing it saves first, for the status listing.
     pub(crate) fn plan(&self) -> Option<String> {
-        let (mut branches, mut repositories, mut sources) = (0, 0, 0);
+        let (mut branches, mut repositories, mut sources, mut orphans) = (0, 0, 0, 0);
         for save in &self.saves {
             match save {
                 Save::Wip { .. } => branches += 1,
                 Save::Repository { .. } => repositories += 1,
                 Save::Scratch(files) => sources += files.len(),
+                Save::Orphan { files, .. } => orphans += usize::from(!files.is_empty()),
             }
         }
         let mut parts = Vec::new();
@@ -322,6 +325,12 @@ impl Fingerprint {
             parts.push(format!(
                 "{sources} scratch file{}",
                 if sources == 1 { "" } else { "s" }
+            ));
+        }
+        if orphans > 0 {
+            parts.push(format!(
+                "the files of {orphans} checkout{} without Git metadata",
+                if orphans == 1 { "" } else { "s" }
             ));
         }
         let last = parts.pop()?;
@@ -1184,6 +1193,116 @@ fn swiftpm_cache() -> Option<PathBuf> {
         .map(|path| path.join("org.swift.swiftpm/repositories"))
 }
 
+/// Prove that a linked checkout's registration is gone while its repository
+/// is still there. Returns the repository and the missing registration, or
+/// None when the checkout is broken some other way.
+fn lost_registration(
+    candidate: &Path,
+    removed_admin: Option<&Path>,
+    checkout: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let missing = |path: &Path| match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    };
+    let dot = checkout.join(".git");
+    if !dot.symlink_metadata()?.is_file() {
+        return Ok(None);
+    }
+    let Ok(admin) = linked_admin(checkout) else {
+        return Ok(None);
+    };
+    let Some(registrations) = admin.parent() else {
+        return Ok(None);
+    };
+    if registrations.file_name() != Some(OsStr::new("worktrees"))
+        || !matches!(admin.components().next_back(), Some(Component::Normal(_)))
+        || !missing(&admin)?
+    {
+        return Ok(None);
+    }
+    let common = registrations.parent().context("missing Git directory")?;
+    let common = common
+        .canonicalize()
+        .with_context(|| format!("its repository {} is unavailable", common.display()))?;
+    let actual = util::command_output(salvage::repository_command(&common).args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ]))
+    .with_context(|| format!("read its repository {}", common.display()))?;
+    ensure!(
+        Path::new(OsStr::from_bytes(actual.trim_ascii_end())).canonicalize()? == common,
+        "{} is not a Git repository",
+        common.display()
+    );
+    // Commits only the lost registration named may still be in there.
+    ensure!(
+        !common.starts_with(candidate)
+            && !removed_admin.is_some_and(|admin| common.starts_with(admin)),
+        "its repository {} would be removed too, and its lost history cannot be checked",
+        common.display()
+    );
+    let registrations = common.join("worktrees");
+    if !missing(&registrations)? {
+        for entry in fs::read_dir(&registrations)
+            .with_context(|| format!("read {}", registrations.display()))?
+        {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                continue;
+            }
+            let target = registered_gitdir(&entry.path())?;
+            ensure!(
+                target.canonicalize().unwrap_or(target) != dot,
+                "{} is registered as {}, not as its .git file says",
+                checkout.display(),
+                entry.path().display()
+            );
+        }
+    }
+    Ok(Some((common, admin)))
+}
+
+/// Without its registration, Git can't tell a checkout's edits from its
+/// commits. Its files may be the only copy, so save them even in a cache or a
+/// linked worktree's root scratch.
+fn check_orphan(
+    checkout: &Path,
+    cutoff: SystemTime,
+    save_changes: bool,
+    common: PathBuf,
+    admin: PathBuf,
+) -> Result<(Nested, Vec<Save>)> {
+    let files = salvage::orphan::inspect(checkout)?;
+    let newest = files.newest();
+    if let Some((time, path)) = newest {
+        keep_unless!(
+            time < cutoff,
+            "{} changed recently",
+            checkout.join(path).display()
+        );
+    }
+    let nested = Nested {
+        path: checkout.to_owned(),
+        head: None,
+        common_identity: identity(&common)?,
+        common,
+        admin,
+        save_changes,
+        activity: newest.map(|(time, _)| time),
+        swiftpm_cache: None,
+        external_registration: false,
+        orphan: true,
+    };
+    let save = Save::Orphan {
+        checkout: checkout.to_owned(),
+        files,
+    };
+    Ok((nested, vec![save]))
+}
+
 /// Inspect a nested checkout and save Git history; working-file changes
 /// are disposable in caches and a linked worktree's root scratch.
 fn check_nested(
@@ -1204,7 +1323,20 @@ fn check_nested(
         }
     };
     // Git falls back to an enclosing repository when this one is broken.
-    let top = git(checkout, &["rev-parse", "--show-toplevel"]).map_err(unreadable)?;
+    let top = match git(checkout, &["rev-parse", "--show-toplevel"]) {
+        Ok(top) => top,
+        Err(error) => {
+            return match lost_registration(candidate, removed_admin, checkout) {
+                Ok(Some((common, admin))) => {
+                    check_orphan(checkout, cutoff, save_changes, common, admin).map_err(passing)
+                }
+                Ok(None) => Err(unreadable(error)),
+                Err(proof) => Err(unreadable(
+                    error.context(format!("cannot rely on its files alone: {proof:#}")),
+                )),
+            };
+        }
+    };
     block_unless!(
         Path::new(&top).canonicalize().ok().as_deref() == Some(checkout),
         "nested {name} is not a working Git checkout"
@@ -1262,6 +1394,7 @@ fn check_nested(
         swiftpm_cache,
         // A submodule or separate Git dir is not a linked worktree.
         external_registration: !local_repo && admin.join("commondir").try_exists()?,
+        orphan: false,
         admin,
         common_identity: identity(&common)?,
         save_changes,
@@ -1313,6 +1446,10 @@ fn check_repair_idle(
     for (checkout, _) in checkouts {
         let dot = checkout.join(".git");
         let admin = if dot.symlink_metadata()?.is_file() {
+            // Every file's age is checked below.
+            if lost_registration(folder, None, checkout)?.is_some() {
+                continue;
+            }
             linked_admin(checkout)?
         } else {
             dot
@@ -2040,6 +2177,16 @@ fn remove_checked_tree(
         .collect::<Result<Vec<_>>>()?;
     let mut stale_worktrees = BTreeSet::new();
     for nested in &checked.nested {
+        if nested.orphan {
+            ensure!(
+                lost_registration(workspace, removed_admin, &nested.path)?
+                    .is_some_and(|(common, admin)| common == nested.common && admin == nested.admin)
+                    && identity(&nested.common)? == nested.common_identity,
+                "the repository of {} changed while sweep saved its files",
+                nested.path.display()
+            );
+            continue;
+        }
         ensure!(
             common_dir(&nested.path)? == nested.common
                 && admin_dir(&nested.path)? == nested.admin
@@ -2139,6 +2286,13 @@ fn remove_checked_tree(
                 &salvage::scratch::inspect(workspace)? == files,
                 "scratch sources changed while sweep saved {}",
                 workspace.display()
+            );
+        }
+        if let Save::Orphan { checkout, files } = save {
+            ensure!(
+                &salvage::orphan::inspect(checkout)? == files,
+                "{} changed while sweep saved its files",
+                checkout.display()
             );
         }
     }

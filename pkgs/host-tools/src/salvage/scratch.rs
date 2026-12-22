@@ -26,24 +26,28 @@ impl Source {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Stamp {
+pub(super) struct Stamp {
     size: u64,
     identity: (u64, u64),
     changed: (i64, i64),
-    modified: SystemTime,
-    executable: bool,
+    pub(super) modified: SystemTime,
+    pub(super) mode: u32,
 }
 
 impl Stamp {
-    fn read(meta: &fs::Metadata) -> Result<Self> {
-        ensure!(meta.is_file(), "scratch source is no longer a regular file");
+    pub(super) fn read(meta: &fs::Metadata) -> Result<Self> {
+        ensure!(meta.is_file(), "no longer a regular file");
         Ok(Self {
             size: meta.len(),
             identity: (meta.dev(), meta.ino()),
             changed: (meta.ctime(), meta.ctime_nsec()),
             modified: meta.modified()?,
-            executable: meta.mode() & 0o111 != 0,
+            mode: meta.mode() & 0o777,
         })
+    }
+
+    fn executable(&self) -> bool {
+        self.mode & 0o111 != 0
     }
 
     fn open(&self, path: &Path) -> Result<io::Take<fs::File>> {
@@ -59,6 +63,58 @@ impl Stamp {
         );
         Ok(file.take(self.size + 1))
     }
+
+    /// Hash the file, provided it still matches this stamp.
+    pub(super) fn digest(&self, path: &Path) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        let read = io::copy(&mut self.open(path)?, &mut hash)
+            .with_context(|| format!("hash {}", path.display()))?;
+        ensure!(
+            read == self.size,
+            "{} changed while reading",
+            path.display()
+        );
+        Ok(hash.finalize().into())
+    }
+
+    /// Add `root/name` to the archive, provided it still matches this stamp.
+    pub(super) fn append(
+        &self,
+        tar: &mut tar::Builder<&fs::File>,
+        root: &Path,
+        name: &Path,
+        mode: u32,
+    ) -> Result<()> {
+        let mut contents = self.open(&root.join(name))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(mode);
+        header.set_size(self.size);
+        tar.append_data(&mut header, name, &mut contents)?;
+        ensure!(
+            contents.limit() == 1,
+            "{} changed while archiving",
+            name.display()
+        );
+        Ok(())
+    }
+}
+
+/// Refuse files above the recovery limit, naming the largest one.
+pub(super) fn check_size<'a>(
+    what: &str,
+    files: impl Iterator<Item = (&'a PathBuf, &'a Stamp)> + Clone,
+) -> Result<()> {
+    let total: u128 = files.clone().map(|(_, stamp)| u128::from(stamp.size)).sum();
+    if total > u128::from(SAVE_LIMIT) {
+        let (name, largest) = files.max_by_key(|(_, stamp)| stamp.size).unwrap();
+        anyhow::bail!(
+            "{what} total {total} bytes, above the {} MiB recovery limit; largest: {} ({} bytes)",
+            SAVE_LIMIT >> 20,
+            name.to_string_lossy().escape_debug(),
+            largest.size
+        );
+    }
+    Ok(())
 }
 
 pub(crate) type Files = BTreeMap<PathBuf, Source>;
@@ -97,16 +153,7 @@ fn selection(root: &Path) -> Result<BTreeMap<PathBuf, Stamp>> {
         );
         selected.insert(name, Stamp::read(&entry.metadata()?)?);
     }
-    let total: u128 = selected.values().map(|stamp| u128::from(stamp.size)).sum();
-    if total > u128::from(SAVE_LIMIT) {
-        let (name, largest) = selected.iter().max_by_key(|(_, stamp)| stamp.size).unwrap();
-        anyhow::bail!(
-            "scratch sources total {total} bytes, above the {} MiB recovery limit; largest: {} ({} bytes)",
-            SAVE_LIMIT >> 20,
-            name.to_string_lossy().escape_debug(),
-            largest.size
-        );
-    }
+    check_size("scratch sources", selected.iter())?;
     Ok(selected)
 }
 
@@ -130,18 +177,8 @@ pub(crate) fn inspect(root: &Path) -> Result<Files> {
 fn fingerprint(root: &Path, selected: BTreeMap<PathBuf, Stamp>) -> Result<Files> {
     let mut files = Files::new();
     for (name, stamp) in selected {
-        let path = root.join(&name);
-        let mut file = stamp.open(&path)?;
-        let mut hash = Sha256::new();
-        let read =
-            io::copy(&mut file, &mut hash).with_context(|| format!("hash {}", path.display()))?;
-        ensure!(
-            read == stamp.size,
-            "{} changed while reading",
-            path.display()
-        );
         let info = Source {
-            digest: hash.finalize().into(),
+            digest: stamp.digest(&root.join(&name))?,
             stamp,
         };
         files.insert(name, info);
@@ -156,17 +193,12 @@ pub(super) fn save(root: &Path, expected: &Files, directory: &Path) -> Result<Pa
     let mut tar = tar::Builder::new(pending.as_file());
     // Stream each file once. Verify the bytes from the extracted archive below.
     for (name, info) in expected {
-        let mut contents = info.stamp.open(&root.join(name))?;
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(if info.stamp.executable { 0o700 } else { 0o600 });
-        header.set_size(info.stamp.size);
-        header.set_cksum();
-        tar.append_data(&mut header, name, &mut contents)?;
-        ensure!(
-            contents.limit() == 1,
-            "{} changed while archiving",
-            name.display()
-        );
+        let mode = if info.stamp.executable() {
+            0o700
+        } else {
+            0o600
+        };
+        info.stamp.append(&mut tar, root, name, mode)?;
     }
     tar.into_inner()?.sync_all()?;
     let check = tempfile::tempdir_in(directory)?;
@@ -177,7 +209,7 @@ pub(super) fn save(root: &Path, expected: &Files, directory: &Path) -> Result<Pa
             restored
                 .get(name)
                 .is_some_and(|copy| copy.digest == info.digest
-                    && copy.stamp.executable == info.stamp.executable),
+                    && copy.stamp.executable() == info.stamp.executable()),
             "could not verify scratch source {}",
             name.display()
         );

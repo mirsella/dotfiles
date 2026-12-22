@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, PermissionsExt},
     path::Path,
     process::Command,
     time::{Duration, SystemTime},
@@ -705,6 +705,179 @@ fn partial_recovery_saves_promised_blob_clones_but_blocks_missing_trees() -> Res
     ])?;
     assert!(cleaned.contains("Saved "));
     assert!(!workspace.exists());
+    Ok(())
+}
+
+#[test]
+fn empty_git_markers_go_only_with_a_cache() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join("dev/scratch");
+    for (path, contents) in [
+        ("cached/uv/sdists-v9/.git", ""),
+        ("invalid/uv/sdists-v9/.git", "not a gitfile"),
+        ("plain/notes/.git", ""),
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(&file, contents)?;
+    }
+    for name in ["cached", "invalid"] {
+        fs::write(
+            root.join(name).join("uv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
+    }
+    age(&root, SystemTime::now() - Duration::from_secs(8 * 86_400))?;
+    let log = recovery_command(&home, &["auto", "--only", "workspaces"], true)?;
+    assert!(!root.join("cached").exists(), "{log}");
+    for kept in ["invalid/uv/sdists-v9", "plain/notes"] {
+        let path = root.join(kept);
+        assert!(path.join(".git").exists(), "{log}");
+        assert!(
+            log.contains(&format!("cannot inspect nested {}", path.display())),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+/// A linked worktree of `project` at `checkout`, with its registration gone.
+fn orphan(project: &Path, checkout: &Path) -> Result<()> {
+    if !project.exists() {
+        fs::create_dir_all(project)?;
+        git(project, &["init", "--quiet"])?;
+        fs::write(project.join("note"), "original\n")?;
+        git(project, &["add", "."])?;
+        git(project, &["commit", "-qm", "initial"])?;
+    }
+    fs::create_dir_all(checkout.parent().unwrap())?;
+    let path = checkout.to_str().unwrap();
+    git(project, &["worktree", "add", "-q", "--detach", path])?;
+    fs::write(checkout.join("note"), "only copy\n")?;
+    let pointer = fs::read_to_string(checkout.join(".git"))?;
+    fs::remove_dir_all(pointer.trim().strip_prefix("gitdir: ").unwrap())?;
+    Ok(())
+}
+
+#[test]
+fn checkout_without_its_registration_is_saved_as_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    let project = home.join("src/project");
+    let job = home.join("dev/scratch/job");
+    let lost = job.join("lost");
+    orphan(&project, &lost)?;
+    age(&job, old)?;
+    // An edit in place changes no directory time.
+    fs::write(lost.join("note"), "newer copy\n")?;
+    let auto = || recovery_command(&home, &["auto", "--only", "workspaces"], true);
+    let log = auto()?;
+    assert!(lost.exists(), "{log}");
+    age(&job, old)?;
+    let preview = recovery_command(&home, &["clean", "--dry-run"], true)?;
+    assert!(
+        preview.contains("the files of 1 checkout without Git metadata") && lost.exists(),
+        "{preview}"
+    );
+    let log = auto()?;
+    assert!(!job.exists(), "{log}");
+    assert!(log.contains("could not check its history"), "{log}");
+    let listing = recovery_command(&home, &["wip"], true)?;
+    assert!(listing.contains("without Git history"), "{listing}");
+    let log = recovery_command(&home, &["restore", "job"], true)?;
+    assert!(log.contains("there is no history"), "{log}");
+    let files = home.join("job-restored/files");
+    assert_eq!(fs::read_to_string(files.join("note"))?, "newer copy\n");
+    assert!(!files.join(".git").exists());
+
+    // A damaged archive must not restore as if it were intact.
+    let index = home.join("state/saved.json");
+    let mut entries: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    let archive = Path::new(entries[0]["place"]["file"].as_str().unwrap()).to_owned();
+    let mut bytes = fs::read(&archive)?;
+    bytes[600] ^= 1;
+    fs::write(&archive, bytes)?;
+    let log = recovery_command(&home, &["restore", "job", "--into", "damaged"], false)?;
+    assert!(log.contains("checksum changed"), "{log}");
+    assert!(!home.join("damaged/files").exists());
+    entries[0]["at"] = 0.into();
+    fs::write(index, serde_json::to_vec(&entries)?)?;
+    recovery_command(&home, &["wip"], true)?;
+    assert!(!archive.exists(), "the archive outlived its retention");
+    Ok(())
+}
+
+#[test]
+fn disposable_scratch_still_saves_a_checkout_without_its_registration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    let project = home.join("dev/project");
+    let parent = home.join("dev/parent");
+    git(&home, &["init", "-q", project.to_str().unwrap()])?;
+    git(&project, &["commit", "-qm", "initial", "--allow-empty"])?;
+    git(
+        &project,
+        &["worktree", "add", "-qb", "parent", parent.to_str().unwrap()],
+    )?;
+    orphan(
+        &home.join("src/dependency"),
+        &parent.join(".scratch/lab/lost"),
+    )?;
+    age(&parent, old)?;
+    age(&project.join(".git/worktrees"), old)?;
+    let log = recovery_command(&home, &["auto", "--only", "workspaces"], true)?;
+    assert!(!parent.exists(), "{log}");
+    recovery_command(&home, &["restore", "parent"], true)?;
+    assert_eq!(
+        fs::read_to_string(home.join("parent-restored/files/note"))?,
+        "only copy\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn checkout_without_its_registration_stays_when_its_files_are_not_enough() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join("dev/scratch");
+    let unreadable = home.join("src/unreadable");
+    orphan(&home.join("src/gone"), &root.join("gone/lost"))?;
+    fs::remove_dir_all(home.join("src/gone"))?;
+    orphan(&unreadable, &root.join("unreadable/lost"))?;
+    orphan(&root.join("inside/project"), &root.join("inside/lost"))?;
+    orphan(&home.join("src/renamed"), &root.join("renamed/lost"))?;
+    let other = home.join("src/renamed/.git/worktrees/other");
+    fs::create_dir_all(&other)?;
+    fs::write(
+        other.join("gitdir"),
+        format!("{}\n", root.join("renamed/lost/.git").display()),
+    )?;
+    orphan(&home.join("src/large"), &root.join("large/lost"))?;
+    fs::File::create(root.join("large/lost/dump"))?.set_len(100 << 20)?;
+    age(&root, SystemTime::now() - Duration::from_secs(8 * 86_400))?;
+    let git_dir = unreadable.join(".git");
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o000))?;
+    let log = recovery_command(&home, &["auto", "--only", "workspaces"], true);
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o700))?;
+    let log = log?;
+    for (name, reason) in [
+        ("gone", "is unavailable"),
+        ("unreadable", "Permission denied"),
+        ("inside", "would be removed too"),
+        ("renamed", "is registered as"),
+        ("large", "100 MiB recovery limit; largest: dump"),
+    ] {
+        let lost = root.join(name).join("lost");
+        assert_eq!(fs::read_to_string(lost.join("note"))?, "only copy\n");
+        assert!(
+            log.lines()
+                .any(|line| line.contains(lost.to_str().unwrap()) && line.contains(reason)),
+            "{name}: {log}"
+        );
+    }
     Ok(())
 }
 

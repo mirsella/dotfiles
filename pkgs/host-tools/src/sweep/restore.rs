@@ -101,6 +101,22 @@ pub(super) fn run(home: &Path, saved: &[Saved], name: &str, into: Option<PathBuf
             fs::create_dir(&dir)?;
             dir
         };
+        if let Place::Orphan {
+            file,
+            checkout,
+            sha256,
+        } = place
+        {
+            let files = root.join("files");
+            salvage::orphan::extract(file, &files, sha256)
+                .with_context(|| format!("restore {}", file.display()))?;
+            println!(
+                "Restored the files of {} at {}. Its Git registration was gone before cleanup, so there is no history",
+                checkout.display(),
+                files.display()
+            );
+            continue;
+        }
         restore_git(place, &root)
             .with_context(|| format!("restore Git work in {}", root.display()))?;
     }
@@ -141,7 +157,7 @@ fn restore_git(place: &Place, root: &Path) -> Result<()> {
                 ensure!(entry.unpack_in(root)?, "unsafe repository archive path");
             }
         }
-        Place::Scratch { .. } => unreachable!(),
+        Place::Scratch { .. } | Place::Orphan { .. } => unreachable!(),
     }
     let refs = salvage::verified_refs(&repo)?;
     println!("Restored repository {}", repo.display());
