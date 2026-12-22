@@ -90,7 +90,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 vocabulary: terms,
                 family: Some(RunExtension::ParakeetVocabulary(
                     ParakeetVocabularyOptions {
-                        // Match Hex's Normal vocabulary boost.
+                        // Above Hex's Normal (1.5): over 151 saved dictations
+                        // it fixed three more terms and broke none.
                         boost: Some(2.5),
                         sounds_like: aliases,
                         ..ParakeetVocabularyOptions::default()
