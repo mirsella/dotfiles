@@ -435,9 +435,10 @@ elicitation still get results with content omitted under
 `DATA_PROTECTION_POLICY`.
 Both PostHog connections use CLI mode: `exec` discovers and runs commands on
 demand. `posthog` uses the Le Média Positif key; `posthog-voxride` uses a
-separate OAuth grant per host, scoped to Mighty Minions. The bridge keeps its
-rotating token in private state under `~/.local/state/agent-mcp/posthog-voxride/`.
-Authorize each host separately rather than copying its OAuth state.
+personal API key limited to the Mighty Minions project, with PostHog's MCP
+Server scopes. Neither key expires. PostHog's OAuth grants lapse after 30 days
+without a refresh, so don't use them here. The feature list omits SQL, so
+`tools=execute-sql` adds it.
 OpenCode starts Linear and PostHog with compact guidance. Each exposes
 `dotfiles_mcp_guidance` in Code Mode to read the original startup instructions;
 PostHog also accepts `section: "exec"` for the original command schema.
@@ -486,13 +487,15 @@ into `/var/lib` instead of pairing each app again.
 
 To renew a shared credential, replace its entry in `secrets/agent-mcp.json` with SOPS,
 activate the host configuration and reconnect the affected MCP. The Fly org
-token expires after one year. For Google, renew the offline grant for the same
+token expires in 2126. For Google, renew the offline grant for the same
 account using an [agent-enabled Desktop OAuth client](https://developers.google.com/workspace/guides/configure-mcp-servers).
 The SOPS entry is a JSON string containing `client_id`, `client_secret`,
 `refresh_token`, and `token_endpoint_auth_method` set to `client_secret_post`.
-For PlanetScale, issue a new
-[service token](https://planetscale.com/docs/mcp/service-token) before expiration
-and store only its bearer value, without the token ID.
+PlanetScale limits [service tokens](https://planetscale.com/docs/mcp/service-token)
+to one year; the current one expires on 2027-12-22. Extend it before then, which
+keeps its secret and needs no redeploy (requires a `pscale` newer than 0.307.0):
+`pscale service-token update hv24ok64011b --org voxride --ttl 31536000`. For a new
+token, store only its bearer value, without the token ID.
 
 Google's [Workspace MCP security requirements](https://developers.google.com/workspace/guides/configure-mcp-security)
 include screening requests and responses for prompt injection. The launchers

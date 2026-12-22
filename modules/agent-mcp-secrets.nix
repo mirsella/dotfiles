@@ -4,7 +4,7 @@ let
   credentials = builtins.attrNames (builtins.listToAttrs (map (server: {
     name = server.credential;
     value = null;
-  }) (builtins.filter (server: !(server.oauth or false)) (builtins.attrValues inventory.direct))));
+  }) (builtins.attrValues inventory.direct)));
 in
 home: builtins.listToAttrs (map (key: {
   name = "agent-mcp-${key}";

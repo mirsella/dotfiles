@@ -45,7 +45,7 @@ let
   launchTarget = name: server:
     let
       # Google Workspace OAuth clients; google-messages is a plain bearer server.
-      google = lib.elem (server.credential or "") [ "google-personal" "google-work" ];
+      google = lib.elem server.credential [ "google-personal" "google-work" ];
       stateName =
         if google && lib.hasSuffix "-voxride" name
         then "${lib.removeSuffix "-voxride" name}-work"
@@ -76,7 +76,6 @@ let
           "--disable-resource-parameter"
           "--static-oauth-client-info" "@${credentialDir}/${server.credential}"
         ]
-        else if server.oauth or false then bridge
         else withCredential "AGENT_MCP_TOKEN" (bridge ++ [
           "--header" "Authorization: Bearer \${AGENT_MCP_TOKEN}"
         ]);
