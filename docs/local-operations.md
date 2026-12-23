@@ -47,10 +47,11 @@
   Locale changes take effect after a fresh login.
 - On Arch, `host-tools arch-maintenance` installs root-owned Nix GC/cache
   settings, Timeshift retention, storage timers, the SSH fail2ban jail, the I/O
-  scheduler udev rule, memory policy and the `/usr/local/bin/pass-cli` file-key
-  wrapper. The Nix daemon ignores cache settings from an untrusted Home Manager
-  config. System Caddy (`/etc/caddy/Caddyfile`, `caddy.service`) and pacman
-  hooks remain manual.
+  scheduler udev rule, memory policy, the `/usr/local/bin/pass-cli` file-key
+  wrapper and `/etc/security/pam_env.conf`, which gives every session, including
+  `ssh <host> <command>`, its `CARGO_HOME` and `RUSTUP_HOME`. The Nix daemon
+  ignores cache settings from an untrusted Home Manager config. System Caddy
+  (`/etc/caddy/Caddyfile`, `caddy.service`) and pacman hooks remain manual.
 - Laptop uses Plasma lid defaults. Predator stays awake; `lid-screen.nix`
   blanks only its display on lid close. Its Freebox is `192.168.1.1`. SMART
   runs daily short and weekly long tests on all six drives. If the Toshiba's
@@ -199,11 +200,6 @@ On Arch, after verifying key-based access, install
 `/etc/ssh/sshd_config.d/00-local-key-only.conf` (root-owned, mode `0644`).
 Run `sudo sshd -t` before `sudo systemctl reload sshd`, then test a new login
 before closing the current session.
-
-On `main`, also install
-[`sshd-cargo-env.conf`](../arch/maintenance/sshd-cargo-env.conf) as
-`/etc/ssh/sshd_config.d/01-cargo-env.conf` the same way, so that builds started
-with `ssh main <command>` go through Kache.
 
 The Chezmoi `ssh/<hostname>` template directory and the `SSH backup: <hostname>`
 notes in Proton Pass contain copies encrypted to the desktop identity and,

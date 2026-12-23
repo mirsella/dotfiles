@@ -112,6 +112,12 @@
     users.mirsella.imports = [ ../home/common ];
   };
 
+  # PAM sets these for every session, like arch/maintenance/pam_env.conf on Arch.
+  environment.sessionVariables = {
+    CARGO_HOME = "$HOME/.local/share/cargo";
+    RUSTUP_HOME = "$HOME/.local/share/rustup";
+  };
+
   environment.systemPackages = with pkgs; [
     vim git ffmpeg imagemagick ntfs3g curl wget htop lm_sensors efibootmgr sops
     host-tools

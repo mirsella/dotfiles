@@ -26,7 +26,8 @@ let xdg_cache_home = ($env.XDG_CACHE_HOME? | default $"($env.HOME)/.cache")
 let local_bin = $"($env.HOME)/.local/bin"
 
 # SSH logins skip environment.d, so tools started from them (including T3 and its
-# agents) would fall back to ~/.rustup and the system gem path.
+# agents) would miss the Android SDK and use the system gem path. PAM sets the
+# Cargo and rustup homes everywhere except Termux, which has no PAM.
 $env.ANDROID_HOME = $android_home
 $env.CARGO_HOME = $cargo_home
 $env.RUSTUP_HOME = ($env.RUSTUP_HOME? | default $"($env.HOME)/.local/share/rustup")

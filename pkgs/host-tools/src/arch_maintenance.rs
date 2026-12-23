@@ -225,6 +225,7 @@ pub fn apply(source: &Path, oom_only: bool) -> Result<()> {
             &["trigger", "--subsystem-match=block", "--action=change"],
         )?;
     }
+    install(source, "pam_env.conf", "/etc/security/pam_env.conf")?;
     for name in units {
         for suffix in ["service", "timer"] {
             let unit = format!("{name}.{suffix}");

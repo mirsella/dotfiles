@@ -13,12 +13,9 @@
     gpu.enable = false;
   };
 
-  # `ssh main bash -lc` skips environment.d and Nushell's env.nu. Without these,
-  # Cargo uses ~/.cargo, which has no Kache wrapper, and builds uncached. SDDM
-  # sources this file too, so keep it POSIX sh.
+  # `ssh main bash -lc` skips environment.d and Nushell's env.nu. SDDM sources
+  # this file too, so keep it POSIX sh.
   home.file.".profile".text = ''
-    export CARGO_HOME="''${CARGO_HOME:-$HOME/.local/share/cargo}"
-    export RUSTUP_HOME="''${RUSTUP_HOME:-$HOME/.local/share/rustup}"
     export PATH="$HOME/.local/bin:$PATH"
   '';
 

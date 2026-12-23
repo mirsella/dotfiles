@@ -313,10 +313,14 @@ let
     MemoryAccounting = true;
     BindReadOnlyPaths = [ "/var/lib/camofox-downloads:${state}/workspace/downloads" ];
   };
-  agentEnvironment = ownerEnvironment // {
+  # System services skip PAM, so resolve its Cargo and rustup homes here.
+  cargoEnvironment = lib.mapAttrs (_: lib.replaceStrings [ "$HOME" ] [ ownerHome ]) {
+    inherit (config.environment.sessionVariables) CARGO_HOME RUSTUP_HOME;
+  };
+  agentEnvironment = ownerEnvironment // cargoEnvironment // {
     HOME = lib.mkForce ownerHome;
     HERMES_MANAGED = lib.mkForce "false";
-    PATH = lib.mkForce "/run/wrappers/bin:${ownerHome}/.local/share/cargo/bin:/etc/profiles/per-user/${owner}/bin:/run/current-system/sw/bin:${lib.makeBinPath [ tools package pkgs.systemd ]}";
+    PATH = lib.mkForce "/run/wrappers/bin:${cargoEnvironment.CARGO_HOME}/bin:/etc/profiles/per-user/${owner}/bin:/run/current-system/sw/bin:${lib.makeBinPath [ tools package pkgs.systemd ]}";
   };
   renderEnvironment = ''
     test -r ${lib.escapeShellArg config.sops.secrets.hermes_gateway_env.path}

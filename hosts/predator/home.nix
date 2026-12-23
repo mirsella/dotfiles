@@ -22,13 +22,6 @@ in
 
   home.sessionPath = [ "$HOME/.local/share/cargo/bin" ];
 
-  home.sessionVariables = {
-    CARGO_HOME = "$HOME/.local/share/cargo";
-    RUSTUP_HOME = "$HOME/.local/share/rustup";
-  };
-
-  home.file.".rustup".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/.local/share/rustup";
-
   home.packages = with pkgs; [
     age
     aspell
