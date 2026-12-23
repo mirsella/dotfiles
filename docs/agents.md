@@ -341,6 +341,15 @@ Foreground control uses the logged-in Plasma Wayland session;
 run `computer-use-mcp init` there to approve portal access. `computer-use-mcp doctor`
 checks prerequisites without requesting access or proving capture and input.
 
+The `claude-chat-continuity` plugin shrinks images that tools return to
+`claude-agent` chats to WebP. OpenCode removes old images once a chat holds
+25 MiB of them, and each removal starts a new Claude session and rewrites its
+prompt cache ([#63870](https://github.com/anomalyco/opencode/issues/63870)).
+Smaller images make that rarer, but don't prevent it. Attached images and those
+already in a chat keep their size. Drop the shrinking once OpenCode stops
+removing images for `claude-agent`
+([#68323](https://github.com/anomalyco/opencode/pull/68323)).
+
 The retained extensions include Git diff handling: `git-no-ext-diff` adds
 `--no-ext-diff` to agent `git diff` and `git show` calls, because the global
 `diff.external = difft` otherwise prints difftastic's side-by-side view instead
@@ -648,7 +657,14 @@ subagents and background helpers, which it would otherwise cache for five
 minutes. The named route can instead shorten Claude Code's TTL to five minutes
 and warm up to eight times at 275-second intervals, covering about 42
 minutes. Neither case needs more than an hour of idle affinity. CLIProxy
-keeps sessions and subagents on the same ready account. For new
+keeps sessions and subagents on the same ready account. OpenCode can give a
+running Claude chat a new session ID, so the `claude-chat-continuity` plugin
+puts OpenCode's own chat ID in the first message and CLIProxy goes by that,
+even after compaction. Chats without it, such as those started before
+24 December 2026, are recognized by the text of their first message and count
+as new once compacted. Requests saved this way have the reason
+`new-session-id` in the Pace events. Compactions and forked chats always add a
+few, but a clear rise means something is replacing sessions again. For new
 conversations, choose a Claude policy in the
 [Pace popup](workstation.md#pace) or run `host-tools cliproxy route`
 with `paced-reset` (default), `max-first` or `ultra-first`. The choice

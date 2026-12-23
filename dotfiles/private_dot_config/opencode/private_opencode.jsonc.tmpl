@@ -68,7 +68,8 @@
         "launcher": {{ $launcher | toJson }},
         "pluginServers": ["browser", "computer_use", "context7-broker"]
       }
-    }{{ end }}{{ end }}
+    }{{ end }}{{ if stat (joinPath .chezmoi.homeDir ".config/opencode/claude-chat-continuity.path") }},
+    { "package": "{file:~/.config/opencode/claude-chat-continuity.path}" }{{ end }}{{ end }}
   ],
   "update": "disable",
   "formatter": {},

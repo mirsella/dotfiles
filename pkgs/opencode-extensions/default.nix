@@ -57,6 +57,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       echo "export { default } from '../runtime/$1.js';" > "$out/share/opencode/$2/server.js"
     }
     installPlugin anthropic-grant-fallback anthropic-grant-fallback
+    installPlugin claude-chat-continuity claude-chat-continuity
     installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin local-models local-models
     installPlugin mcp-on-demand mcp-on-demand
