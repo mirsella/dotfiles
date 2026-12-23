@@ -16,6 +16,9 @@ const RECHECK: Duration = Duration::from_secs(5 * 60);
 const CLIPROXY_STATE: &str = "/var/lib/cliproxy/.cliproxy-rs";
 /// Agents pause between turns; don't restart CLIProxy during a session.
 const CLIPROXY_QUIET: Duration = Duration::from_secs(10 * 60);
+/// Out-link of the last build that hasn't been activated. It keeps that system
+/// through the midnight garbage collection so the next build can reuse it.
+const CANDIDATE: &str = "/nix/var/nix/gcroots/predator-upgrade";
 const MAINTENANCE: &[&str] = &[
     "db-backup.service",
     "ente-db-backup.service",
@@ -184,17 +187,17 @@ pub struct Window {
     end: u32,
 }
 
-/// The build takes over two hours on Predator, so it starts early enough to
-/// finish before activation opens.
+/// A build usually takes under 30 minutes, but large rebuilds have taken over
+/// two hours. One that starts late may miss the activation window and fail.
 pub const BUILD: Window = Window {
     phase: "build",
     start: 1,
-    end: 4,
+    end: 6,
 };
 const ACTIVATION: Window = Window {
     phase: "activation",
     start: 4,
-    end: 7,
+    end: 8,
 };
 
 impl Window {
@@ -291,7 +294,6 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         inputs.join(", ")
     );
     let scratch = tempfile::tempdir_in("/run")?;
-    let result = scratch.path().join("system");
     let target = format!("{source}#nixosConfigurations.{host}.config.system.build.toplevel");
     let hermes_input = format!("github:NousResearch/hermes-agent/{release}");
     // Nix exposes the input revision but discards the tag used to select it.
@@ -314,11 +316,11 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         "hermes-release-stamp",
         &stamp_input,
         "--out-link",
-        util::path(&result)?,
+        CANDIDATE,
         &target,
     ]);
     util::run("nix", &args)?;
-    let system = result.canonicalize()?;
+    let system = Path::new(CANDIDATE).canonicalize()?;
     let candidate = util::read(system.join("etc/hermes-release-revision"))?;
     let current = util::read("/etc/hermes-release-revision")?;
     // The out-link protects the candidate throughout both activation checks.
@@ -338,6 +340,8 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
             eprintln!("Predator's new system is installed and will take effect after reboot");
         }
     }
+    // The system profile now holds this build.
+    fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
     collect_unused()
 }
 
@@ -387,13 +391,13 @@ mod tests {
     }
 
     #[test]
-    fn build_opens_at_one_and_activation_closes_at_seven() -> Result<()> {
+    fn build_opens_at_one_and_activation_closes_at_eight() -> Result<()> {
         assert!(!BUILD.open(0)?);
-        assert!(BUILD.open(1)? && BUILD.open(3)?);
-        assert!(BUILD.open(4).is_err() && BUILD.open(23).is_err());
+        assert!(BUILD.open(1)? && BUILD.open(5)?);
+        assert!(BUILD.open(6).is_err() && BUILD.open(23).is_err());
         assert!(!ACTIVATION.open(3)?);
-        assert!(ACTIVATION.open(4)? && ACTIVATION.open(6)?);
-        assert!(ACTIVATION.open(7).is_err());
+        assert!(ACTIVATION.open(4)? && ACTIVATION.open(7)?);
+        assert!(ACTIVATION.open(8).is_err());
         Ok(())
     }
 

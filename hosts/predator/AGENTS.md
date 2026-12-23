@@ -10,7 +10,7 @@
 - Adding a package that Predator can't build within that cap: list it in
   `workstationBuilt` in `flake.nix`.
 - The daily upgrade uses the deployed Nix-store source, starts building
-  in an idle slot from 01:00 to 04:00, activates in one from 04:00 to 07:00,
+  in an idle slot from 01:00 to 06:00, activates in one from 04:00 to 08:00,
   and needs 30 GiB free on root. It refreshes every flake input except
   `HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`
   and selects the latest stable Hermes release without writing `flake.lock`

@@ -179,7 +179,7 @@
     flake = "path:${inputs.self.outPath}#${config.networking.hostName}";
     operation = "switch";
     upgrade = false;
-    # The build may start from 01:00; activation waits for 04:00 to 07:00.
+    # The build may start from 01:00 to 06:00; activation waits for 04:00 to 08:00.
     dates = "01:00";
     randomizedDelaySec = "0";
     persistent = false;

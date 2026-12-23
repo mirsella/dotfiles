@@ -48,12 +48,15 @@ logins, active SSH or web connections, CLIProxy requests in the last 10
 minutes, active Hermes work, heavy load, or running backups or storage
 maintenance. CLIProxy use comes from its `pace-events-*.jsonl` request log,
 not from sockets: Caddy keeps idle upstream connections to `:8317`. The build
-takes over two hours on Predator, so it must start in an idle slot before 04:00. Activation waits for an idle slot
-from 04:00 to 07:00. Each check also needs 30 GiB free on root. Without an
-idle slot or free space before the build, the run skips the day; after the
-build, it fails. The idle check runs before the build, after the build, and
-again after any pre-switch Hermes backup. A failed run, but not a skipped one,
-emails its recent log through `failure-alert@`.
+must start in an idle slot before 06:00. It usually takes under 30 minutes, but
+large rebuilds have taken over two hours, so a late one can miss activation,
+which waits for an idle slot from 04:00 to 08:00. Each check also needs 30 GiB
+free on root. Without an idle slot or free space before the build, the run
+skips the day; after the build, it fails.
+`/nix/var/nix/gcroots/predator-upgrade` keeps a build that wasn't activated,
+so the next run can reuse it. The idle check runs before the build, after the
+build, and again after any pre-switch Hermes backup. A failed run, but not a
+skipped one, emails its recent log through `failure-alert@`.
 The upgrade runs `nix store gc` after a successful switch. If the build
 leaves less than 30 GiB free, it also collects before the activation check
 while the result link protects the new system. Only the existing midnight
@@ -68,8 +71,10 @@ effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful
 switch. Until the dedicated ping URL is installed from the `nixos-upgrade`
 key in `secrets/predator-upgrade-healthchecks.yaml` (SOPS-encrypted), the job
-does not run. Set the check to a one-day period with six hours of grace
-for the idle window and build. Skipped or failed runs send no ping.
+does not run. Set the check to a one-day period with three days and
+six hours of grace. It then alerts after four nights without a successful
+upgrade, once the fourth night's window has closed. Skipped or failed runs
+send no ping.
 Before a manual Predator deployment, stop `nixos-upgrade.timer` and wait
 for any queued or running `nixos-upgrade.service` to finish. Otherwise a
 build already in progress could switch the server back to its older source.
