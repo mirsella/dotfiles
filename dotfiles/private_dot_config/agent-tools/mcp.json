@@ -7,8 +7,8 @@
   },
   "computerUse": {
     "package": "@mirsella/computer-use-mcp",
-    "version": "2.2.1",
-    "npmIntegrity": "sha512-ojlvA/HCEpL3Z0ggBA9W9k3NKkRAf7uXTziicUZQAqTpyh5L/HH9QW1QQRxIsarKNjk317KpXh/h4MUXlfJxuA=="
+    "version": "2.3.0",
+    "npmIntegrity": "sha512-izOdERhSEksaX6eHYRDRURDVrW2JidhiI1hz3Roy6ODaYakNE7zVh/E2fQ63rorMqzqYuSuD9lNWpCJfLLRINw=="
   },
   "servers": {
     "context7-broker": {
