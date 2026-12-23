@@ -241,18 +241,22 @@ Haiku, on the same login.
 
 The bootstrap seeds the latest OpenCode v2 on first install. T3 and the CLI
 updater own subsequent releases.
-Its service runs `~/.local/bin/opencode`.
-The native service records its runtime URL, PID and generated password in
+When enabled, the native service records its runtime URL, PID and generated password in
 `~/.local/state/opencode/service.json` and uses the fixed Basic username
 `opencode`; `~/.config/opencode/service.json` remains a fallback.
 The idle watchdog reads each server's credential from its environment or the
 native service state and monitors only `opencode serve` processes that expose
 the v2 API.
 
-The shared `opencode.service` on port 14096 is retired. The CLI and T3
-use their own or the lazily started background service.
-The Nushell `oc`/`occ` shortcuts use that discovery; `opencode-plugin-update`
-uses the native package updater.
+The shared `opencode.service` on port 14096 is retired. T3 runs its own
+server, and each CLI command, including `oc`/`occ`, runs a private one that
+exits with it. Chezmoi keeps the native background service off with `disabled`
+in `service.json`: any `opencode` command, even one run by an agent, would
+start it, and it would resume chats T3's server is already running. The two
+servers then keep replacing each other's Claude sessions, which rewrites
+their prompt caches ([#51213](https://github.com/anomalyco/opencode/issues/51213)).
+Drop the setting once that is fixed. `opencode-plugin-update` uses the native
+package updater.
 
 Chezmoi owns native `opencode.jsonc` and global `cli.json`. The server config
 uses `plugins` and native MCP, permission and provider settings. OpenCode

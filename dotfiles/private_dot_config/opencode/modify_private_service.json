@@ -1,0 +1,9 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Agents run `opencode` commands too. Without this, one starts a background server
+       that resumes the chats T3's server is already running (anomalyco/opencode#51213). */ -}}
+{{- $service := mustFromJson (default "{}" (trim .chezmoi.stdin)) -}}
+{{- if eq (index $service "disabled") true -}}
+  {{- .chezmoi.stdin -}}
+{{- else -}}
+  {{- set $service "disabled" true | toPrettyJson }}
+{{ end -}}

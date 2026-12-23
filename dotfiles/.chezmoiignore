@@ -34,7 +34,11 @@
 .config/npm/npmrc
 
 # OpenCode generates device-local service credentials and connection state.
+# On workstations a modify template only adds `disabled` to service.json.
 .config/opencode/service*.json
+{{- if has .chezmoi.hostname (list "main" "laptop") }}
+!.config/opencode/service.json
+{{- end }}
 # The v2 service keeps its runtime URL, PID and password in the state directory.
 .local/state/opencode/
 .local/state/opencode/**
