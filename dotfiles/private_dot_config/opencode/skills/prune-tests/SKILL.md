@@ -10,7 +10,9 @@ Prune every test that guards no behavior.
 
 Keep a test only if it depends on the intended behavior: it should change only when that behavior changes, and fail only when it regresses.
 
-If another test already guards the same behavior, prune the copy.
+For each test you keep, say in one line which regression it catches. If you can't, prune it.
+
+If another test already guards the same behavior, prune the copy, but name the surviving test first. If you can't find one, it isn't a copy: keep it, or report the gap.
 
 Prune tests that depend on:
 
@@ -28,6 +30,7 @@ For example:
 - It tests the browser: a `<button>` renders, or a click event fires. The browser is already tested.
 - It mocks the unit under test, then asserts what the mock returns.
 - It asserts what the type system already guarantees.
+- No build or test command ever runs it: a feature flag that doesn't compile on the test platform, a skip condition that is always true, a config nothing calls.
 
 **The implementation:** it changes whenever the code does, even when behavior didn't.
 
@@ -39,8 +42,14 @@ For example:
 **2. Prune**
 
 - Delete every test that isn't anchored to intended behavior.
-- Where one also covers behavior something relies on, rewrite it against that behavior instead.
-- Delete production code that only existed for the tests you removed.
+- Where one also covers behavior something relies on, rewrite it against that behavior instead. If the user said to delete rather than rewrite, delete it and report what is no longer covered.
+- Delete production code that only existed for the tests you removed. Before calling code dead, check the config of every environment, including what a missing setting defaults to.
+
+**3. Check the leftovers**
+
+- Compile or typecheck every test target, even if you don't run the tests.
+- Remove helpers, fixtures and imports that nothing uses any more.
+- Look for stray attributes and decorators above the tests you kept. A leftover `#[cfg]` or `skip` turns a kept test off without an error.
 
 **What done looks like**
 
