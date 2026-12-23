@@ -83,9 +83,9 @@ registered its target directory, and it registers only targets with Cargo's
 `CACHEDIR.TAG`. Cargo writes that tag only into a target directory it creates
 itself, so a worktree whose `target/` some other tool created first is never a
 donor. Mighty Minions' `scripts/seed-assets.sh` writes the tag when it seeds a
-new worktree. Worktrees created before that fix were tagged by hand on Dec 19.
-With both fixes, the first `libgame_client` edit in a fresh worktree imported a
-donor and compiled in 41 s instead of seeding in 252 s (Dec 19, laptop).
+new worktree. With both fixes, the first `libgame_client` edit in a fresh
+worktree imported a donor and compiled in 41 s instead of seeding in 252 s
+(Dec 19, laptop).
 
 Main keeps 300 GiB and the laptop 200 GiB, both with executable caching off and
 no remote. On Dec 8-11 at 150 GiB, main recompiled 27k compiler-seconds of
