@@ -173,6 +173,49 @@ Nextcloud unmounted: unavailable mounts can stall local Trash scans.
 `~/Documents/Nextcloud` is not a cloud path; the sync-client plugin is
 unnecessary for WebDAV browsing.
 
+## Voxride Google Drive
+
+On `main` and `laptop`, `voxride:` in the same rclone config holds the Voxride
+shared drives, one top-level folder each, read-only:
+
+```sh
+rclone lsl voxride:cards --include '*.fla' --max-age 14d
+rclone copy voxride:cards/area_tower/area_tower.fla .scratch/
+```
+
+It signs in as `lucas@voxride.com` through the Google app the Workspace MCPs use. A
+new shared drive needs an entry in `upstreams`; `rclone backend drives
+voxride-account:` lists their ids.
+
+If Google rejects the token (`invalid_grant`), an agent can sign in again by itself:
+
+1. The live config is a read-only link, so work on a private copy. The stub
+   `xdg-open` keeps rclone from opening the link in the user's own browser:
+
+   ```sh
+   D=$XDG_RUNTIME_DIR/voxride-drive; mkdir -m 700 $D
+   install -m 600 ~/.config/rclone/rclone.conf $D/rclone.conf
+   printf '#!/bin/sh\n' > $D/xdg-open; chmod +x $D/xdg-open
+   ```
+
+2. In the background, run `PATH=$D:$PATH rclone --config $D/rclone.conf config
+   reconnect voxride-account: --auto-confirm > $D/log 2>&1`.
+3. Open the full `http://127.0.0.1:53682/auth?state=...` link from the log in the
+   `browser` MCP. Opening that address without its `state` ends the attempt.
+4. Choose `lucas@voxride.com`. If Google asks for the password, let the Proton Pass
+   extension fill it, or use the `pass` skill. Allow only if the page asks for
+   nothing but "See and download all your Google Drive files".
+5. Once `rclone --config $D/rclone.conf lsf voxride:` lists the drives, save the
+   config, commit and push it, apply Home Manager as usual, and delete `$D`. An
+   uncommitted token is lost at the next deploy from another session:
+
+   ```sh
+   jq -Rs . < $D/rclone.conf | sops set --value-stdin secrets/webdav.yaml '["rclone_conf"]'
+   ```
+
+Don't revoke the old token: that can remove the whole app's access and break the
+Workspace MCPs with it.
+
 ## SSH keys and recovery
 
 | SSH alias | Address | Role | Accepts logins from |
