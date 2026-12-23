@@ -161,6 +161,8 @@ its next turn. For example, Max can help Ultra make it through the next
 six hours even if Max is behind its own weekly pace. Moves work both ways,
 but Pace keeps a reserve for other Ultra users. A confirmed Max five-hour
 rejection stops each affected chat once. A resend can use Ultra.
+New chats also avoid Max while its five-hour limit is behind pace, if Ultra
+can cover the work until that limit resets.
 See [CLIProxy](agents.md#cliproxy) for the thresholds and exceptions.
 
 Pace counts a chat as active after two successful calls in 20 minutes,

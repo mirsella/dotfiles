@@ -111,6 +111,16 @@ function rate(a, t) {
     return (hours ? hours[date.getHours()] : (a.daily ?? 0) / 24) / 3600
 }
 
+function usage(a, t, end) {
+    let total = 0
+    while (t < end) {
+        const next = Math.min(end, (Math.floor(t / 3600) + 1) * 3600)
+        total += rate(a, t) * (next - t)
+        t = next
+    }
+    return total
+}
+
 // Integrate each local hour once, including the next cycle when a reset is
 // inside the chart. The paired cut search reuses these totals at every step.
 function totals(profile, checked, end) {
@@ -152,7 +162,11 @@ function jointDemand(load, plans, checked, end) {
             maxMine: mine(t, max - pacedLead) / load.ratio,
             maxFixed: fixed(t, max - pacedLead), maxBridge: maxDemand(t, firstReset),
             bridge: mine(t, firstReset), external: outside(t, firstReset) + burst,
-            windowDemand: reset => maxDemand(t, Math.min(reset, firstReset))
+            windowDemand: reset => maxDemand(t, Math.min(reset, firstReset)),
+            ultraDemand: reset => {
+                const until = Math.min(reset, target + pacedLead)
+                return mine(t, until) + outside(t, until) + burst
+            }
         }
     }
 }
@@ -225,7 +239,6 @@ function schedule(plans, checked, end) {
                 if (checked < t && t < end) times.push(t)
     times.sort((a,b) => a - b)
     const steps = []
-    let reserve = 0
     const source = plans[0].source
     const load = paired && source.workload
     const joint = load && jointDemand(load, plans, checked, end)
@@ -240,11 +253,7 @@ function schedule(plans, checked, end) {
     // Include the rest of the new week when Ultra resets before Max.
     const reset = plans[0].reset
     const ultraTarget = reset - pacedLead
-    for (let t = end; paired && !load && end > reset && t < ultraTarget + 7 * day;) {
-        const next = Math.min(ultraTarget + 7 * day, (Math.floor(t / 3600) + 1) * 3600)
-        reserve += rate(source, t) * (next - t)
-        t = next
-    }
+    let reserve = paired && !load && end > reset ? usage(source, end, ultraTarget + 7 * day) : 0
     // Sample the local-hour profile once, not once per routing decision.
     let hour, mine, other, native, sharedRate
     let until = times.pop()
@@ -303,10 +312,16 @@ function route(plans, left, mode, step, t, max, share) {
     const mGap = left[1] - Math.max(100 * b / maxSpan, j ? j.maxIncoming : 0)
     const dest = j && rescue(j, left, share, max, fast, uGap, t, ultra, m)
     if (dest != null) return dest
+    // Match paced_reset: a Max window in deficit outranks weekly pace while
+    // Ultra can carry all the work until that window resets.
+    if (fast) {
+        const work = j ? j.ultraDemand(max.reset) : usage(plans[0].source, t, Math.min(max.reset, ultra))
+        if (left[0] >= 2 + work) return 0
+    }
     if (uGap < 0 && mGap < 0)
         return !j || uGap / Math.max(a, 3600) <= mGap / Math.max(b, 3600) ? 1 : 0
     if (uGap < 0) return 1
-    if (mGap < 0 || (fast && uGap > 2)) return 0
+    if (mGap < 0) return 0
     return ultra < m ? 0 : 1
 }
 

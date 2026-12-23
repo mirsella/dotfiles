@@ -661,6 +661,12 @@ falls behind, new chats go to the other. If both fall behind, Pace compares
 the shortfall per hour left. Without enough joint history it uses Max first
 when both are behind.
 
+Max's five-hour window comes before weekly pace. While its usage is more than
+five points ahead of the clock, new chats go to Ultra, even if Ultra is behind
+for the week. The exception is when Ultra can't cover all expected work until
+that window resets, or Ultra refills if sooner, with two points to spare. Then
+the weekly rules decide.
+
 With recent calls on the source plan, Paced reset can move a chat either
 way. In the twelve hours before reset, it checks whether ongoing
 chats would empty that plan before its target. The other plan must be

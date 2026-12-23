@@ -442,6 +442,7 @@ Rectangle {
                 font.weight: Font.DemiBold
             }
             Label { text: "Start on the plan that resets first, unless it's running short." }
+            Label { text: "Skip Max while its 5h limit is behind pace and Ultra can cover." }
             Label { text: "In the last 12h, small chats can move to the other plan" }
             Label { text: "if it can cover the gap. In the last 2h, use expiring surplus." }
         }

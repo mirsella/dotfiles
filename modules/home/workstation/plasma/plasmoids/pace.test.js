@@ -168,11 +168,10 @@ assert.equal(defaultRoute.cut, undefined)
 const fast = {...fresh, limits: {...fresh.limits, session: {used: 55, reset: now + 3 * 3600}}}
 const slack = account("Ultra", 10, 3, 24)
 const firstRoute = u => pace.routeAt(pace.summary({checked: now, routing: "paced-reset", accounts: [u, fast]}, now).rows[0], now)
-assert.equal(firstRoute(account("Ultra", 21, 5, 9.6)), "Ultra")
-assert.equal(firstRoute(account("Ultra", 21, 5, 16)), "Max")
-assert.equal(firstRoute(account("Ultra", 32, 5, null)), "Max")
-assert.equal(firstRoute(account("Ultra", 85, 1, 9.6)), "Max")
-assert.equal(firstRoute(account("Ultra", 99, 1/24, 80)), "Max")
+// Ultra is behind its week. It needs six points to carry the three hours
+// until Max's 5h reset, plus two spare.
+assert.equal(firstRoute(account("Ultra", 91, 1, 48)), "Ultra")
+assert.equal(firstRoute(account("Ultra", 93, 1, 48)), "Max")
 const paired = (u, m) => pace.summary({checked: now, routing: "paced-reset", accounts: [u, m]}, now).rows[0].plans
 close(at(paired(slack, fresh)[0], 1 / 24), 90)
 const diversion = pace.summary({checked: now, routing: "paced-reset", accounts: [slack, fast]}, now).rows[0]
@@ -210,13 +209,18 @@ assert.equal(pace.summary({checked: now, routing: "paced-reset", accounts: [
 ]}, now).rows[0].cut, 36)
 assert.equal(pace.routeAt(forecast("paced-reset", fresh), now + 2 * day), "Ultra")
 close(at(paired(account("Ultra", 10, 1, 24), fresh)[0], 1 / 24), 89)
-close(at(route("paced-reset", fast).plans[0], 0.5), 17)
 const outside = {...openai, split: {mine: 0, other: 10}}
 assert.equal(pace.summary({checked: now, accounts:[outside]}, now).rows[0].cut, null)
 // Prior routing should not force all observed personal usage into the Ultra
 // reserve. Leave room for external demand, pinned work and Max overflow.
 const joint = {mine: Array(24).fill(1), external: Array(24).fill(0.25),
                pinned: 0.5, ratio: 0.5, burst: 2, until: now + 3600}
+// With a learned workload, covering Max's 5h deficit takes 3h of our work and
+// other users' (3.6), the burst (1) and two spare points.
+const covering = {...joint, mine: Array(24).fill(0.6), external: Array(24).fill(0.6), pinned: 1, burst: 1}
+const cover = used => firstRoute({...account("Ultra", used, 2, 28.8), workload: covering})
+assert.equal(cover(93.3), "Ultra")
+assert.equal(cover(93.5), "Max")
 const sharedLoad = {...account("Ultra", 78, 1, 50), workload: joint, recentRequests: 1}
 const pairRow = (u, m, routing="paced-reset") => pace.summary({checked:now, accounts:[u, m], routing}, now).rows[0]
 const spare = pairRow(sharedLoad, {...fresh, recentRequests: 1})

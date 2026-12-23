@@ -445,7 +445,6 @@ fn paced_reset(
     p: Option<&Pattern>,
     spans: [i64; 2],
 ) -> Decision {
-    let fast = personal.max_running_fast(now);
     let weeks = [ultra, max];
     let load = p.and_then(|p| p.workload.as_ref());
     let gaps = [0, 1].map(|i| {
@@ -479,9 +478,20 @@ fn paced_reset(
         100. - w.used - floor.max(forecast) - margin
     });
     let soon = usize::from(max.reset <= ultra.reset);
+    // More chats on a Max window in deficit would soon hit its cap and stop
+    // every chat there. Waiting clears the deficit, so weekly pace can give way
+    // if Ultra can carry all the work until that window resets.
+    let spare_session = personal.max_running_fast(now)
+        && personal.session.is_some_and(|s| {
+            let until = s.reset.min(ultra.reset);
+            let work = p.map_or(0., |p| p.demand(now, until)) + load.map_or(0., |l| l.extra(now));
+            100. - ultra.used >= 2. + work
+        });
     let rescue = load.and_then(|l| l.rescue(now, weeks, personal, gaps[0]));
     let dest = if let Some(dest) = rescue {
         dest
+    } else if spare_session {
+        0
     } else if gaps[0] < 0. && gaps[1] < 0. && load.is_none() {
         1
     } else if gaps[0] < 0. && gaps[1] < 0. {
@@ -489,7 +499,7 @@ fn paced_reset(
         usize::from(pressure(0) <= pressure(1))
     } else if gaps[0] < 0. {
         1
-    } else if gaps[1] < 0. || (fast && gaps[0] > 2.) {
+    } else if gaps[1] < 0. {
         0
     } else {
         soon
@@ -1516,6 +1526,48 @@ mod tests {
             decide(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?.choice,
             -1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_max_session_in_deficit_outranks_weekly_pace() -> Result<()> {
+        // Both plans are short for the week and Max would get the chat.
+        let pick = |session, ultra| {
+            let limits = |used, reset| Limits {
+                weekly: Some(Window { used, reset }),
+                ..Default::default()
+            };
+            let max = Limits {
+                session: Some(Window {
+                    used: session,
+                    reset: 2 * HOUR,
+                }),
+                ..limits(83., 3 * DAY)
+            };
+            let busy = Pattern {
+                workload: None,
+                margin: initial_margin(),
+                day_margin: None,
+                daily: 60.,
+                seconds: DAY,
+                hourly: [2.5; 24],
+                weekend: None,
+            };
+            decide(
+                Routing::PacedReset,
+                &max,
+                &limits(ultra, 2 * DAY),
+                0,
+                Some(&busy),
+            )
+            .map(|d| d.choice)
+        };
+        // Three of the five hours have passed: 65% is the most Max can use.
+        assert_eq!(pick(64., 60.)?, 1);
+        assert_eq!(pick(66., 60.)?, -1);
+        // Ultra needs five points until the window resets, plus two spare.
+        assert_eq!(pick(66., 92.)?, -1);
+        assert_eq!(pick(66., 94.)?, 1);
         Ok(())
     }
 
