@@ -32,7 +32,7 @@
     "chatWidth": true,
     "effortDisplay": true,
     "loadBalancingEnabled": true,
-    "loadBalancingWeights": {"*": true},
+    "loadBalancingWeights": false,
     "appearanceContrast": true,
     "panelAnimationDurationMs": true,
     "browserDefaultViewport": {"_tag": true, "width": true, "height": true},

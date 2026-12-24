@@ -3202,11 +3202,11 @@ mod tests {
     fn empty_managed_maps_are_stable_across_repeated_restores() {
         let policy = Policy::new();
         let saved =
-            json!({"loadBalancingWeights": {}, "providerModelPreferences": {}, "favorites": []});
-        let mut current = json!({"loadBalancingWeights": null, "providerModelPreferences": {}, "future-local-field": "keep"});
+            json!({"threadDetailsItems": {}, "providerModelPreferences": {}, "favorites": []});
+        let mut current = json!({"threadDetailsItems": null, "providerModelPreferences": {}, "future-local-field": "keep"});
         policy.merge_section("client", &mut current, &saved);
         let first = current.clone();
-        assert!(current.get("loadBalancingWeights").is_none());
+        assert!(current.get("threadDetailsItems").is_none());
         assert!(current.get("providerModelPreferences").is_none());
         assert_eq!(current["future-local-field"], "keep");
         for _ in 0..3 {

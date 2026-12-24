@@ -71,7 +71,8 @@ Chezmoi stores portable T3 preferences and project registrations in
 captures fields listed in `pkgs/host-tools/src/t3-settings-allowlist.json`.
 It excludes credentials, provider environment variables, browser profiles,
 saved connections, microphone devices, extra tracked project folders,
-onboarding state and window geometry. Raw `~/.t3` and Electron profile
+onboarding state, window geometry and load-balancing weights, because each
+workstation prefers the other one. Raw `~/.t3` and Electron profile
 directories are ignored by chezmoi. Conversations and attachments need a
 separate backup.
 T3 launches its own OpenCode server for providers without `serverUrl`.
