@@ -23,8 +23,8 @@ import { promisify } from "node:util";
 const grant = "anthropic-grant";
 const subscription = "claude-agent";
 const subscriptionModels: Record<string, string> = {
-  "claude-opus-5-5": "opus",
-  "claude-sonnet-5-5": "sonnet",
+  "claude-opus-5-6": "opus",
+  "claude-sonnet-5-6": "sonnet",
   "claude-haiku-5-5": "haiku",
 };
 // claude-agent offers these efforts on every model. The grant's Haiku adds `none`, which has no
@@ -42,8 +42,8 @@ const refusalHoldMs = 60 * 60_000;
 // A turn starts on the grant only while the credit left covers its model's reserve. A median Opus turn
 // costs about $1.50 and a review round less. A model without an entry reserves the Opus amount.
 const turnReserve: Record<string, number> = {
-  "claude-opus-5-5": 2,
-  "claude-sonnet-5-5": 1,
+  "claude-opus-5-6": 2,
+  "claude-sonnet-5-6": 1,
   "claude-haiku-5-5": 0.05,
 };
 // A turn whose OpenCode process stopped never finishes; its reserve lapses after this long.
@@ -251,7 +251,7 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
     if (now - state.attemptedAt >= creditRefreshMs && (now - checkedAt >= creditRefreshMs || refusedAt > checkedAt)) refreshCredit();
     // Also prunes records that no longer count, even while no balance decides.
     const pending = await pendingSpend(Math.max(checkedAt, now - creditTrustMs), now);
-    const reserve = turnReserve[modelID] ?? turnReserve["claude-opus-5-5"];
+    const reserve = turnReserve[modelID] ?? turnReserve["claude-opus-5-6"];
     const central = movable && gateway();
     const current = credit && checkedAt > refusedAt && now - checkedAt < creditTrustMs;
     const free = current ? credit.left - pending : Infinity;

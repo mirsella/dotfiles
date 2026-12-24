@@ -199,9 +199,9 @@ async function predator(script: string) {
   await writeFile(join(home, ".nix-profile/bin/host-tools"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
 }
 
-const opus = { providerID: "anthropic-grant", id: "claude-opus-5-5", variant: "xhigh" };
+const opus = { providerID: "anthropic-grant", id: "claude-opus-5-6", variant: "xhigh" };
 const haiku = { providerID: "anthropic-grant", id: "claude-haiku-5-5", variant: "low" };
-const sonnet = { providerID: "anthropic-grant", id: "claude-sonnet-5-5" };
+const sonnet = { providerID: "anthropic-grant", id: "claude-sonnet-5-6" };
 const movedOpus = { providerID: "claude-agent", id: "opus", variant: "xhigh" };
 test("Predator reserves an opaque ticket, settles actual cost and refuses a competing turn", async () => {
   await predator(`echo "$@" >> "$HOME/claims"
@@ -290,7 +290,7 @@ test("turns start on the subscription once the credit left can't cover their mod
   await writeState("credit.json", { left: 0.99, total: 200, checkedAt: Date.now() });
   expect(await prompt(sonnet, "ses_4")).toEqual({ providerID: "claude-agent", id: "sonnet" });
   expect(await notifications()).toEqual([
-    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $1.99 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-6 can spend $1.99 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
   ]);
 });
 
@@ -577,8 +577,8 @@ test("running out of credit notifies once, and again only after the credit renew
   await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() });
   expect(await prompt(opus, "ses_4")).toEqual(movedOpus);
   expect(await notifications()).toEqual([
-    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 can spend $1.00 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
-    "Anthropic grant credit low|anthropic-grant/claude-opus-5-5 has no credit left, so its turns start on claude-agent/opus until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-6 can spend $1.00 more, but a turn reserves $2.00, so its turns start on claude-agent/opus until the credit renews.",
+    "Anthropic grant credit low|anthropic-grant/claude-opus-5-6 has no credit left, so its turns start on claude-agent/opus until the credit renews.",
   ]);
 });
 
@@ -604,7 +604,7 @@ test("a failed shared reservation notifies daily, but not while the grant is kno
     for (const session of ["ses_1", "ses_2"]) expect(await prompt(opus, session)).toEqual(movedOpus);
   }
   const unavailable =
-    "Anthropic grant unavailable|anthropic-grant/claude-opus-5-5 could not reserve shared credit, so this turn starts on claude-agent/opus.";
+    "Anthropic grant unavailable|anthropic-grant/claude-opus-5-6 could not reserve shared credit, so this turn starts on claude-agent/opus.";
   expect(await notifications()).toEqual([unavailable, unavailable]);
   await writeState("credit.json", { left: 0, total: 0, checkedAt: Date.now() });
   await prompt(opus);
@@ -648,7 +648,7 @@ test("a balance CodexBar can't read shows a daily notification once no balance d
   await decide(opus, exhausted[0]);
   expect(await notifications()).toEqual([
     "Anthropic grant credit unreadable|CodexBar hasn't read the Claude Platform credit for 6 hours: Claude Console session expired. Until it can, grant turns move to the Claude subscription only after the grant refuses one.",
-    "Anthropic grant out of credit|anthropic-grant/claude-opus-5-5 moved to claude-agent/opus. Grant sessions keep moving to the Claude subscription until the credit renews.",
+    "Anthropic grant out of credit|anthropic-grant/claude-opus-5-6 moved to claude-agent/opus. Grant sessions keep moving to the Claude subscription until the credit renews.",
   ]);
 });
 
