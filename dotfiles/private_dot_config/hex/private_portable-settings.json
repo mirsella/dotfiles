@@ -223,7 +223,7 @@
   "paste_with_shift": true,
   "pause_browser_media": false,
   "raw_dictation_hotkey": null,
-  "recording_audio_behavior": "do_nothing",
+  "recording_audio_behavior": "pause_media",
   "recording_duck_volume": 0.2,
   "release_microphone_while_idle": false,
   "second_dictation_hotkey": null,
