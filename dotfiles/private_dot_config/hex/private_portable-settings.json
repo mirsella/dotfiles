@@ -42,27 +42,19 @@
       },
       "replacements": [
         {
-          "matched_phrase": "Tiffy code",
-          "output": "T3 Code"
-        },
-        {
-          "matched_phrase": "TFUS code",
-          "output": "T3 Code"
-        },
-        {
-          "matched_phrase": "Tfue code",
-          "output": "T3 Code"
-        },
-        {
-          "matched_phrase": "Chiffy code",
-          "output": "T3 Code"
-        },
-        {
           "matched_phrase": "Tiffy",
           "output": "T3"
         },
         {
           "matched_phrase": "TFUS",
+          "output": "T3"
+        },
+        {
+          "matched_phrase": "Tfue",
+          "output": "T3"
+        },
+        {
+          "matched_phrase": "Chiffy",
           "output": "T3"
         },
         {
@@ -254,16 +246,11 @@
     {
       "sounds_like": [
         "GP code",
-        "Tiffy code",
-        "TFUS code",
-        "Tfue code",
-        "Chiffy code",
-        "G3 Code",
-        "Tiffcode",
-        "TFU code",
         "TF code",
         "H3 code",
-        "GV code"
+        "G3 Code",
+        "GV code",
+        "Tiffcode"
       ],
       "term": "T3 Code"
     },
@@ -271,7 +258,10 @@
       "sounds_like": [
         "tiffy",
         "TFUS",
-        "Tiff"
+        "Tiff",
+        "Tfue",
+        "TFU",
+        "Chiffy"
       ],
       "term": "T3"
     },
