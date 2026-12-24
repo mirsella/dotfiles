@@ -1,1 +1,2 @@
-* merge=mergiraf
+# Off until https://codeberg.org/mergiraf/mergiraf/issues/883 is fixed: it can merge wrongly without a conflict.
+# * merge=mergiraf
