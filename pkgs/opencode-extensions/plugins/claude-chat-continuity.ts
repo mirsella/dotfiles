@@ -4,9 +4,15 @@ import type { ToolHooks } from "@opencode/plugin/promise/tool";
 
 const claude = "claude-agent";
 
+// When to remove each part:
+// - Image shrinking (`shrink` and its limits): once the installed OpenCode no longer drops old
+//   images for claude-agent, https://github.com/anomalyco/opencode/pull/68323.
+// - `taggedSince`: once chats started before it are no longer used.
+// - The tag: once OpenCode sends its chat ID with Claude requests and CLIProxy reads that instead,
+//   https://github.com/anomalyco/opencode/issues/54881.
+
 // Any change to a chat's history makes OpenCode fork its Claude session, which rewrites the
 // prompt cache. Tagging a chat that started without the tag would do that, so leave those alone.
-// Remove this once chats from before then are no longer used.
 const taggedSince = Date.UTC(2026, 11, 24);
 
 // OpenCode drops old images once a chat holds 25 MiB of them, which also forks the session.

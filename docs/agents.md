@@ -353,9 +353,8 @@ The `claude-chat-continuity` plugin shrinks images that tools return to
 25 MiB of them, and each removal starts a new Claude session and rewrites its
 prompt cache ([#63870](https://github.com/anomalyco/opencode/issues/63870)).
 Smaller images make that rarer, but don't prevent it. Attached images and those
-already in a chat keep their size. Drop the shrinking once OpenCode stops
-removing images for `claude-agent`
-([#68323](https://github.com/anomalyco/opencode/pull/68323)).
+already in a chat keep their size. The plugin file says when each part can be
+removed.
 
 The retained extensions include Git diff handling: `git-no-ext-diff` adds
 `--no-ext-diff` to agent `git diff` and `git show` calls, because the global
