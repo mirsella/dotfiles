@@ -498,14 +498,19 @@
     "threadGroupsEnabled": true,
     "usageModelAliases": {
       "deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
-      "haiku": "claude-haiku-5-5",
-      "opus": "claude-opus-5-5"
+      "haiku": "claude-haiku-5-5"
     },
     "usagePriceOverrides": {
       "deepseek-v4.1-flash": {
         "cacheReadCostPerMillionTokens": 0.006,
         "inputCostPerMillionTokens": 0.3,
         "outputCostPerMillionTokens": 1.2
+      },
+      "opus": {
+        "cacheReadCostPerMillionTokens": 0.2,
+        "cacheWriteCostPerMillionTokens": 5,
+        "inputCostPerMillionTokens": 4,
+        "outputCostPerMillionTokens": 20
       }
     },
     "workflowsEnabled": true
