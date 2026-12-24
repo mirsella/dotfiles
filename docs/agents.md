@@ -232,9 +232,10 @@ T3 environment. Tokens stay in Hermes's private cache.
 
 Hermes's main model is `opus` on the Claude subscription, at the version
 Predator's Claude Code gives that alias (5.6 from 2.1.354), through Nous's
-`claude-subscription-directsdk` provider plugin (pinned in Nix). The plugin
-drives the unmodified Claude Code CLI with the owner's own login, so sign in
-once on Predator:
+`claude-subscription-directsdk` provider plugin (pinned in Nix). When a
+Claude Code update changes the alias, Hermes follows from its second start.
+The plugin drives the unmodified Claude Code CLI with the owner's own login, so
+sign in once on Predator:
 
 ```sh
 ssh -t predator 'claude auth login'
