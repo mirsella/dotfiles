@@ -275,8 +275,8 @@ Claude Platform promotional credit. Its key is the SOPS secret
 `anthropic_grant_api_key`, which Home Manager installs at
 `~/.config/opencode/anthropic-grant-key`, outside every process environment:
 the grant rejects Claude Code traffic, so Claude Code must stay on the
-subscription. Select `anthropic-grant` explicitly to use Opus 5.6, Sonnet 5.6
-or Haiku 5.5. We exclude Fable because of its cost.
+subscription. Select `anthropic-grant` explicitly to use Opus or Sonnet
+(5.6 or 5.5) or Haiku 5.5. We exclude Fable because of its cost.
 T3 writes titles and commit messages with
 `anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
 denied because it exposes the whole model catalog.
