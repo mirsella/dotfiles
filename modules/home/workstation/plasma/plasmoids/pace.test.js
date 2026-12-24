@@ -56,7 +56,7 @@ close(at(claude, 3.5), 45 + 50)
 close(at(shared, 6, true) * 2 + at(personal, 6, true), 140)
 assert.equal(claude.downtime, 0)
 assert.equal(ai.downtime, 88 * 3600)
-assert.equal(ai.cut, 62)
+assert.equal(ai.cut, 61)
 assert.equal(at(ai, 3), 0)
 assert.equal(at(ai, 6, true), 0)
 assert.equal(at(ai, 6), 100)
@@ -65,7 +65,9 @@ const early = pace.summary({checked: now, accounts: [ultra, account("ChatGPT", 5
 assert.equal(early.plans[0].empty, null)
 assert.equal(at(early, 5), 0)
 close(early.downtime, 40 * 3600)
-assert.equal(early.cut, 34)
+close(early.wait.end - early.wait.start, 40 * 3600)
+assert.equal(early.wait.capped, false)
+assert.equal(early.cut, 33)
 // Different sampling times: interpolate only where both meters have data.
 const recorded = pace.summary({checked: now, accounts: [
     {...ultra, trace: [[now - day, 100]]},
@@ -81,10 +83,6 @@ assert.ok(at(slow, 1) > at(claude, 1))
 const simultaneous = pace.summary({checked: now, accounts: [max, account("Ultra", 100, 2, 24)]}, now).rows[0]
 assert.equal(at(simultaneous, 2, true), 0)
 assert.equal(at(simultaneous, 2), 150)
-const margins = pace.summary({checked: now, accounts: [
-    max, {...account("Ultra", 100, 2, 24), margin: 3, dayMargin: 6}
-]}, now)
-assert.equal(pace.schedule(margins.rows[0].plans, now, margins.end)[0].margin, 6)
 assert.equal(at(simultaneous.plans[1], 2), 100)
 assert.equal(at(pace.summary({checked: now, accounts: [max]}, now).rows[0], 2), 50)
 assert.equal(simultaneous.points.filter(p => p[0] === now + 2 * day).length, 2)
@@ -101,7 +99,7 @@ assert.equal(project(account("Ultra", 77, 1, 24)).risk, true)
 assert.equal(project(account("Ultra", 98, 1, null)).points.length, 1)
 assert.equal(project(account("Ultra", 98, 1, 0)).empty, null)
 // At one point per hour, a 45-minute balance covers a reset an hour
-// away. Moving the reported reset a minute later should trigger a cut.
+// away. An hour without a plan is acceptable; a minute more needs a cut.
 for (const plan of ["Ultra", "Max", "ChatGPT"]) {
     const solo = minutes => pace.summary({checked: now, accounts: [
         account(plan, 99.25, minutes / 1440, 24)
@@ -112,7 +110,8 @@ for (const plan of ["Ultra", "Max", "ChatGPT"]) {
     close(exact.downtime, 900)
     close(at(exact.plans[0], 1/24), 100)
     assert.equal(solo(61).plans[0].risk, true)
-    assert.equal(solo(61).cut, 3)
+    assert.equal(solo(105).cut, undefined)
+    assert.equal(solo(106).cut, 3)
     assert.equal(solo(10).delta, 0.75)
 }
 const hourly = Array(24).fill(0)
@@ -136,8 +135,8 @@ const direct = pace.summary({checked: now, routing:"max-first", accounts:[native
 close(at(direct.plans[0], 1), 76)
 close(at(direct.plans[1], 1), 100)
 const tightNative = {...account("Ultra", 88, 1, 24), split: nativeOnly.split}
-const nativeCut = a => pace.summary({checked: now, routing:"max-first", accounts:[a, fresh]}, now).rows[0].cut
-assert.equal(nativeCut(tightNative), 50)
+const nativeCut = a => pace.summary({checked: now, routing:"max-first", accounts:[a, max]}, now).rows[0].cut
+assert.equal(nativeCut(tightNative), 48)
 assert.equal(nativeCut({...tightNative, split: {mine: 6, other: 18, routable: 0}}), null)
 const defaultRoute = route("paced-reset", fresh)
 const warmup = route("paced-reset", {...account("Max", 0, 7, null), sampleSeconds: null})
@@ -148,7 +147,7 @@ close(at(defaultRoute.plans[0], 0.5), 17)
 close(at(defaultRoute.plans[1], 0.5), 82)
 close(at(route("ultra-first", fresh).plans[0], 0.5), 8)
 close(at(route("soonest-reset", fresh).plans[0], 0.5), 17)
-assert.equal(defaultRoute.downtime, 0)
+assert.equal(defaultRoute.wait, null)
 assert.equal(defaultRoute.plans[0].risk, false)
 const tiny = route("max-first", account("Max", 99, 2, 0))
 close(at(tiny.plans[0], 0.5), 8.5)
@@ -159,10 +158,10 @@ close(at(route("paced-reset", blocked).plans[0], 1 / 24), 19)
 const bothBlocked = pace.summary({checked: now, routing: "paced-reset", accounts: [blocked,
     {...ultra, limits: {...ultra.limits, session: {used: 100, reset: now + 1500}}}
 ]}, now).rows[0]
-assert.equal(bothBlocked.downtime, 1500)
+assert.deepEqual({...bothBlocked.wait}, {start: now, end: now + 1500, capped: true})
 assert.equal(pace.routeAt(bothBlocked, now), "Limited")
 assert.equal(pace.routeAt(bothBlocked, now + 1500), "Ultra")
-assert.equal(bothBlocked.cut, null)
+assert.equal(bothBlocked.cut, undefined)
 assert.equal(defaultRoute.cut, undefined)
 // At 2h elapsed, 55% used is ten points beyond the 45% threshold.
 const fast = {...fresh, limits: {...fresh.limits, session: {used: 55, reset: now + 3 * 3600}}}
@@ -172,6 +171,13 @@ const firstRoute = u => pace.routeAt(pace.summary({checked: now, routing: "paced
 // until Max's 5h reset, plus two spare.
 assert.equal(firstRoute(account("Ultra", 91, 1, 48)), "Ultra")
 assert.equal(firstRoute(account("Ultra", 93, 1, 48)), "Max")
+// Max is behind its week too, but resets a day before Ultra. Spend it first if
+// Ultra can carry the 24 points until then, plus two spare.
+const lastMax = u => pace.routeAt(pace.summary({checked: now, routing: "paced-reset", accounts: [
+    {...account("Ultra", u, 2, 24), workload: {mine: Array(24).fill(0.5), external: Array(24).fill(0.5),
+        pinned: 1, ratio: 0.5, burst: 0, until: now}}, account("Max", 95, 1, 0)]}, now).rows[0], now)
+assert.equal(lastMax(74), "Max")
+assert.equal(lastMax(75), "Ultra")
 const paired = (u, m) => pace.summary({checked: now, routing: "paced-reset", accounts: [u, m]}, now).rows[0].plans
 close(at(paired(slack, fresh)[0], 1 / 24), 90)
 const diversion = pace.summary({checked: now, routing: "paced-reset", accounts: [slack, fast]}, now).rows[0]
@@ -199,14 +205,15 @@ assert.equal(pace.routeAt(capped, now + 5 * 3600), "Max")
 assert.equal(pace.routeAt(capped, now + 3 * day), "")
 close(at(capped, 6 / 24), 134)
 assert.equal(capped.delta, paced.delta)
-// Check the smallest cut with staggered weekly and five-hour caps.
+// Check the smallest cut with staggered weekly and five-hour caps. Waits add up to
+// more than an hour here, but only the longest one counts.
 const uneven = [account("Ultra", 85, 39 / 24, 43), account("Max", 32, 29 / 24, 3)]
 uneven[0].limits.session = {used: 53, reset: now + 3600}
 uneven[1].limits.session = {used: 57, reset: now + 3600}
 assert.equal(pace.summary({checked: now, routing: "paced-reset", accounts: [
     {...uneven[0], sessionCost: 18, recentRequests: 8},
     {...uneven[1], sessionCost: 7, recentRequests: 10}
-]}, now).rows[0].cut, 36)
+]}, now).rows[0].cut, 6)
 assert.equal(pace.routeAt(forecast("paced-reset", fresh), now + 2 * day), "Ultra")
 close(at(paired(account("Ultra", 10, 1, 24), fresh)[0], 1 / 24), 89)
 const outside = {...openai, split: {mine: 0, other: 10}}
@@ -242,11 +249,11 @@ assert.equal(earliest(account("Ultra", 60, 1, 10)), "Ultra")
 assert.equal(earliest(account("Ultra", 95, 1, 10)), "Max")
 assert.equal(earliest(account("Ultra", 99, 1/24, 50)), "Max")
 assert.equal(pace.routeAt(pairRow(account("Ultra", 88, 1, 10), account("Max", 70, 3, 10), "paced-reset"), now), "Max")
-// At 1.2 points per hour, Ultra runs out two hours early. Max is behind
+// At 1.2 points per hour, Ultra runs out an hour early. Max is behind
 // weekly pace but has enough to cover the six hours until Ultra refills.
 const hourlyLoad = {mine: Array(24).fill(0.6), external: Array(24).fill(0.6),
                     pinned: 1, ratio: 0.5, burst: 0, until: now}
-const shortUltra = {...account("Ultra", 95.2, 6/24, 28.8), workload: hourlyLoad, recentRequests: 1}
+const shortUltra = {...account("Ultra", 94, 6/24, 28.8), workload: hourlyLoad, recentRequests: 1}
 const bridge = account("Max", 90, 3, 0)
 const pacedRow = (u, m) => pairRow(u, m, "paced-reset")
 assert.equal(pace.routeAt(pacedRow(shortUltra, bridge), now), "Max")
@@ -259,23 +266,22 @@ assert.equal(pace.routeAt(pacedRow({...shortUltra, workload: {...hourlyLoad, cos
 const shortMax = {...account("Max", 95.2, 6/24, 0), recentRequests: 1}
 const room = {...slack, workload: {...hourlyLoad, pinned: 0}}
 assert.equal(pace.routeAt(pacedRow(room, shortMax), now), "Ultra")
-// The other plan is capped for five hours. Both plans need to last longer.
+// The other plan is capped for five hours. Ultra running out early leaves its
+// other users without a plan, but Max's matters only through our own downtime.
 for (const plan of ["Ultra", "Max"]) {
     const other = account(plan === "Ultra" ? "Max" : "Ultra", 0, 6/24, 0)
     other.limits.session = {used: 100, reset: now + 5 * 3600}
     const only = left => pacedRow(account(plan, 100 - left, 6/24, 24), other)
     const i = plan === "Ultra" ? 0 : 1
-    assert.equal(only(5).plans[i].risk, true)
-    assert.ok(only(5).cut > 0)
     assert.equal(only(6).plans[i].risk, false)
-    assert.equal(only(6).cut, undefined)
-    assert.equal(only(4.75).plans[i].risk, true)
-    assert.ok(only(4.75).cut > 5)
+    assert.equal(only(4).plans[i].risk, plan === "Ultra")
+    assert.equal(only(4).cut, undefined)
+    assert.equal(only(3.9).plans[i].risk, true)
+    assert.ok(only(3.9).cut > 0)
 }
 // External use of 0.6 points/hour needs 0.45 at 20:00 to reach 20:45.
 const last = {...account("Ultra", 99.6, 1/24, 24), workload: hourlyLoad}
 assert.equal(pace.routeAt(pacedRow(last, bridge), now), "Max")
-assert.equal(pacedRow(last, bridge).cut, null)
 const outsideOnly = left => pacedRow({...account("Ultra", 100 - left, 1/24, 24),
     workload: {...hourlyLoad, mine: Array(24).fill(0)}}, bridge)
 const atTarget = outsideOnly(0.45)
@@ -331,7 +337,7 @@ assert.deepEqual([...refill.points.filter(p => p[0] === now + day).map(p => Math
 assert.deepEqual([...refill.points.filter(p => p[0] === now + 3 * day).map(p => Math.round(p[1]))], [52, 100])
 assert.deepEqual([...project(bank(account("Max", 60, 3, 24), now + day, false)).refills], [now + 3 * day])
 assert.deepEqual([...project(bank(account("Max", 60, 3, 24), now + 4 * day)).refills], [now + 3 * day])
-const behind = account("Max", 70, 4, 1)
+const behind = account("Max", 70, 6, 1)
 const routeNow = a => pace.summary({checked: now, accounts: [account("Ultra", 20, 5, 1), a], routing: "paced-reset"}, now).rows[0].routes[0][1]
 assert.equal(routeNow(behind), 0)
 assert.equal(routeNow(bank(behind, now + day)), 1)

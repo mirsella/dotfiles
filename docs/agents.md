@@ -683,13 +683,18 @@ it in `/var/lib/cliproxy/.cliproxy-rs/claude-routing.json`.
 15 minutes before their own weekly resets. It budgets the next hour of
 personal work. In the hour before Ultra's target it accounts for the time it takes
 to shift ongoing Max chats to Ultra.
-Ultra also needs room for other users and work Max can't cover. Its error
-margin tapers to zero over the six hours before Ultra's target. If one plan
-falls behind, new chats go to the other. If both fall behind, Pace compares
+Ultra also needs room for other users and work Max can't cover. Pace keeps four
+points in reserve, tapering to zero over the six hours before Ultra's target.
+The reserve ignores forecast errors, which mostly come from your own spikes.
+If one plan falls behind, new chats go to the other. If both fall behind, Pace compares
 the shortfall per hour left. Without enough joint history it uses Max first
 when both are behind.
 
-Max's five-hour window comes before weekly pace. While its usage is more than
+If Max resets before Ultra, new chats use Max up even when it's behind for the
+week, because its balance expires first. This applies while Ultra can cover all
+expected work until Max resets, with two points to spare.
+
+Max's five-hour window comes before both rules. While its usage is more than
 five points ahead of the clock, new chats go to Ultra, even if Ultra is behind
 for the week. The exception is when Ultra can't cover all expected work until
 that window resets, or Ultra refills if sooner, with two points to spare. Then

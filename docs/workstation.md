@@ -64,14 +64,14 @@ plan's next refill, then return to the real weekly reset, which **Reset**
 still shows. Pace never uses a reset for you. Once you use one, Pace ends the
 plan's CLIProxy cooldown at its next check so new chats can go there again.
 
-**Runs out** predicts when each plan will run out. **Downtime** adds up
-the time when weekly or five-hour limits block every plan for a provider
-through the end of the chart, including after a refill. **Est. cut**
-estimates how much less work you can do to keep each plan available
-until its target. If a weekly balance runs out in the last 15 minutes,
-Pace still shows any downtime but suggests no cut for that gap.
+**Runs out** predicts when each plan will run out. **Downtime** is the longest
+predicted stretch in the chart when weekly or five-hour limits block every plan
+for a provider, and when it starts. Hover over it for the cause and the total.
+**Est. cut** estimates how much less work to do to keep every wait within an hour. Shorter waits aren't shown in red. **Runs out** is
+red when a plan ends early, except for Max while Ultra keeps waits within that
+hour.
 For OpenAI, Pace only forecasts usage. A dash means no cut is suggested. **Unavoidable**
-means even stopping your own usage wouldn't meet the target.
+means even stopping your own usage wouldn't be enough.
 The graph and estimates use the same simulation. It
 rechecks the selected policy every ten minutes and at caps and resets.
 Other people's usage stays on the original account. Pace uses the last
@@ -131,14 +131,14 @@ the forecast. Only the open popup needs the cut estimate.
 After an hour of readings Pace can project the average since reset. Once it has a full day,
 it learns when the account tends to be busy or quiet. It keeps up to 28 days
 in `/var/lib/cliproxy/.cliproxy-rs/pace-history.json` on Predator and gives readings three days ago
-half the weight of today's. Weekdays and weekends get separate hourly
-patterns once each has six weighted hours of readings. Pace compares
+half the weight of today's. Readings and request counts keep ten-minute detail
+throughout, which shows how much other people use Ultra while you're idle.
+Weekdays and weekends get separate hourly patterns once each has six weighted
+hours of readings. Pace compares
 six-hour predictions with later readings and adjusts future demand by up
 to 30% either way. It skips resets, corrections and capped periods.
 Pace also scores predicted balances at six hours, one day and just before
-reset. After four completed checks the reserve margin blends the 80th
-percentile of absolute errors with four prior observations at two points.
-It stays between one and eight points. A plan change starts a new history.
+reset. These scores don't affect routing. A plan change starts a new history.
 
 **Claude →** shows the likely account for the next conversation.
 Both workstations read the same report and send policy changes directly to
@@ -155,7 +155,8 @@ increase across at least two quiet ten-minute periods adds up to five
 points of temporary protection, fading over an hour.
 
 **Paced reset** starts with the plan that refills first, but diverts
-new chats if that plan looks likely to run out too soon. If ongoing chats
+new chats if that plan looks likely to run out too soon. If Max refills
+first and Ultra can cover the work until then, it uses Max up instead. If ongoing chats
 would still empty it before its target, Pace can move a small chat on
 its next turn. For example, Max can help Ultra make it through the next
 six hours even if Max is behind its own weekly pace. Moves work both ways,

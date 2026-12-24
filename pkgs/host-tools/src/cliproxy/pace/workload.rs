@@ -489,8 +489,6 @@ mod tests {
             hourly: [10. / 24.; 24],
             weekend: None,
             seconds: DAY,
-            margin: 2.,
-            day_margin: None,
         };
         let soon = Window {
             used: 99.,

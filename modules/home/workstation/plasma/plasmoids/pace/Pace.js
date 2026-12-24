@@ -2,6 +2,10 @@ const day = 86400
 // Match PACED_LEAD. Never shift the actual refill or the bridge to it.
 const pacedLead = 15 * 60
 const pacedWeek = 7 * day - pacedLead
+// Match ULTRA_RESERVE.
+const ultraReserve = 4
+// Longest wait without a usable plan that the cut estimate accepts.
+const maxWait = 3600
 const fiveHours = 5 * 3600
 const routes = [
     { id: "paced-reset", label: "Paced reset" },
@@ -254,6 +258,8 @@ function schedule(plans, checked, end) {
     const reset = plans[0].reset
     const ultraTarget = reset - pacedLead
     let reserve = paired && !load && end > reset ? usage(source, end, ultraTarget + 7 * day) : 0
+    // Work left until the next refill of either plan.
+    let bridge = paired && !load ? usage(source, end, Math.min(...plans.map(p => refillAfter(p, end)))) : 0
     // Sample the local-hour profile once, not once per routing decision.
     let hour, mine, other, native, sharedRate
     let until = times.pop()
@@ -279,14 +285,15 @@ function schedule(plans, checked, end) {
             native = other.map((fixed, i) => fixed * nativeShare[i])
         }
         if (plans[0].refills.includes(until)) reserve = 0
+        if (plans.some(p => p.refills.includes(until))) bridge = 0
         const target = refillAfter(plans[0], t) - pacedLead
         if (!load && t < target) reserve += sharedRate * (until - t)
-        const margin = (target - t > 21600 ? source.dayMargin : null) ?? source.margin ?? 2
+        if (!load) bridge += sharedRate * (until - t)
         const jointLoad = joint ? joint(t, target) : null
         let current = mine
         for (const [extra, observed] of bursts)
             current += surge(extra, observed, t, until) / (until - t)
-        steps.push({t, until, target, mine: current, other, native, demand: reserve, margin, jointLoad})
+        steps.push({t, until, target, mine: current, other, native, demand: reserve, bridge, jointLoad})
         until = t
     }
     return steps.reverse()
@@ -308,16 +315,15 @@ function route(plans, left, mode, step, t, max, share) {
     const j = step.jointLoad
     const a = Math.max(0, step.target - t), b = Math.max(0, m - t - pacedLead)
     const demand = j ? protectedDemand(j, left[1], max, t, step.target, share) : step.demand
-    const uGap = left[0] - Math.max(100 * a / ultraSpan, demand) - step.margin * Math.min(1, a / 21600)
+    const uGap = left[0] - Math.max(100 * a / ultraSpan, demand) - ultraReserve * Math.min(1, a / 21600)
     const mGap = left[1] - Math.max(100 * b / maxSpan, j ? j.maxIncoming : 0)
     const dest = j && rescue(j, left, share, max, fast, uGap, t, ultra, m)
     if (dest != null) return dest
-    // Match paced_reset: a Max window in deficit outranks weekly pace while
-    // Ultra can carry all the work until that window resets.
-    if (fast) {
-        const work = j ? j.ultraDemand(max.reset) : usage(plans[0].source, t, Math.min(max.reset, ultra))
-        if (left[0] >= 2 + work) return 0
-    }
+    // Match paced_reset: while Ultra can carry all the work, spare a Max window
+    // in deficit, and otherwise spend Max's balance if it expires first.
+    const covers = work => left[0] >= 2 + work
+    if (fast && covers(j ? j.ultraDemand(max.reset) : usage(plans[0].source, t, Math.min(max.reset, ultra)))) return 0
+    if (m < ultra && covers(j ? j.ultraDemand(m) : step.bridge)) return 1
     if (uGap < 0 && mGap < 0)
         return !j || uGap / Math.max(a, 3600) <= mGap / Math.max(b, 3600) ? 1 : 0
     if (uGap < 0) return 1
@@ -344,6 +350,10 @@ function addPoint(points, t, value, checked) {
     points.push([t, value])
 }
 
+function tooLong(wait) {
+    return !!wait && wait.end - wait.start > maxWait + 1
+}
+
 function simulate(plans, mode, steps, fraction, record) {
     const left = plans.map(p => p.left)
     const paired = plans.length === 2
@@ -358,8 +368,7 @@ function simulate(plans, mode, steps, fraction, record) {
     // individual cache sizes. Shift the mix over one hour after a change.
     const [ultra, max] = plans.map(p => p.source.recentRequests || 0)
     let ultraShare = plans[0].source.workload?.pinned ?? (paired && ultra + max > 0 ? ultra / (ultra + max) : null)
-    let downtime = 0
-    let short = false
+    let downtime = 0, gap = null, wait = null
     const rates = [], zero = [], cap = []
     for (const step of steps) {
         // A plan may run out partway through the hour. Route the remainder
@@ -405,17 +414,17 @@ function simulate(plans, mode, steps, fraction, record) {
             }
             if (dest < 0) {
                 downtime += next - t
-                // Show the real gap, but don't recommend a cut just to
-                // stretch an exhausted week through its final 15 minutes.
-                const onTarget = plans.some((p, i) => !left[i] && t >= refillAfter(p, t) - pacedLead - 1)
-                if (!onTarget && downtime > 1) short = true
+                // A wait can span several steps. If a plan still has weekly balance,
+                // only its five-hour limit is in the way.
+                if (gap?.end !== t) gap = { start: t, end: t, capped: left.some(v => v > 0) }
+                gap.end = next
+                if (!wait || gap.end - gap.start > wait.end - wait.start) wait = gap
             }
             for (let i = 0; i < plans.length; ++i) {
                 const p = plans[i]
                 const w = windows[i]
                 w.used = cap[i] <= next ? 100 : w.used + rates[i] * w.cost * (next - t)
                 left[i] = zero[i] <= next ? 0 : Math.max(0, left[i] - rates[i] * (next - t))
-                if (p.left && !left[i] && next < p.target - 1) short = true
                 if (record) {
                     if (!left[i] && p.empty === null && next < p.refills[0]) p.empty = next
                     addPoint(p.points, next, left[i], steps[0].t)
@@ -427,11 +436,12 @@ function simulate(plans, mode, steps, fraction, record) {
                     if (record) p.points.push([next, 100])
                 }
             }
-            if (short && !record) return { short }
+            // The cut search only needs to know that this run failed.
+            if (!record && tooLong(wait)) return { short: true }
             t = next
         }
     }
-    return { downtime, short, routes }
+    return { downtime, wait, short: tooLong(wait), routes }
 }
 
 function forecast(row, mode, checked, end) {
@@ -443,10 +453,14 @@ function forecast(row, mode, checked, end) {
     const result = simulate(plans, mode, steps, 1, true)
     if (result.routes.length) row.routes = result.routes
     row.downtime = result.downtime
+    row.wait = result.wait
+    // Running out of Max early is fine while Ultra covers it. Nothing replaces
+    // Ultra for its other users.
     for (const p of plans)
-        p.risk = p.empty !== null && p.empty < p.target - 1
+        p.risk = p.empty !== null && p.empty < p.target - 1 &&
+            (plans.length === 1 || p.plan !== "Max" || result.short)
     if (!result.short) return
-    if (plans.every(p => !p.left) || !steps.some(s => s.mine > 0 || s.native.some(n => n > 0))) {
+    if (!steps.some(s => s.mine > 0 || s.native.some(n => n > 0))) {
         row.cut = null
         return
     }

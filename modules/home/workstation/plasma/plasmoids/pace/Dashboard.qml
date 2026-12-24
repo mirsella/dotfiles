@@ -18,7 +18,7 @@ Rectangle {
     readonly property var rows: summary.rows || []
     readonly property bool hasSplit: rows.some(r => r.plans.some(p => p.source && p.source.split))
     readonly property bool hasBanked: rows.some(r => r.plans.some(p => p.banked?.length))
-    readonly property bool hasGap: rows.some(r => r.downtime > 0)
+    readonly property bool hasGap: rows.some(r => r.wait)
     readonly property bool hasCut: visible && rows.some(r => r.cut !== undefined)
     signal refresh()
     signal selectRoute(string mode)
@@ -67,14 +67,15 @@ Rectangle {
     component Timing: Row {
         required property var time
         property bool empty: false
+        property string span: ""
         property bool risk: false
         height: view.rowHeight
         spacing: 5
         anchors.horizontalCenter: parent.horizontalCenter
         Label {
             anchors.verticalCenter: parent.verticalCenter
-            text: parent.empty ? "Empty" : !parent.time ? "—" :
-                  parent.time <= view.now ? "Now" : Pace.duration(parent.time - view.now)
+            text: parent.span || (parent.empty ? "Empty" : !parent.time ? "—" :
+                  parent.time <= view.now ? "Now" : Pace.duration(parent.time - view.now))
             color: parent.risk ? view.colors.negative : view.colors.text
             font.weight: Font.Medium
         }
@@ -149,9 +150,9 @@ Rectangle {
                             HoverHandler { id: explanation }
                             QQC.ToolTip.visible: explanation.hovered && !!QQC.ToolTip.text
                             QQC.ToolTip.text: ({
-                                "Runs out": "Red means the plan may run out more than 15 minutes before its next reset.",
+                                "Runs out": "Red means the plan may run out more than 15 minutes before its next reset.\nMax only turns red if a wait would also exceed an hour.",
                                 "Banked": "Time left to use a banked limit reset.",
-                                "Downtime": "Total time no plan is usable due to a weekly or five-hour limit."
+                                "Downtime": "Longest time with no usable plan at your predicted pace, and when it starts."
                             })[text] ?? ""
                         }
                     }
@@ -255,10 +256,18 @@ Rectangle {
                                 }
                             }
                         }
-                        Metric {
+                        Timing {
+                            readonly property var wait: card.row.wait
                             visible: view.hasGap
-                            text: card.row.downtime == null ? "—" : card.row.downtime ? Pace.duration(card.row.downtime) : "0h"
-                            color: card.row.downtime ? view.colors.negative : view.colors.soft
+                            time: wait?.start
+                            span: wait ? Pace.duration(wait.end - wait.start) : wait === null ? "None" : ""
+                            risk: Pace.tooLong(wait)
+                            HoverHandler { id: waitInfo }
+                            QQC.ToolTip.visible: waitInfo.hovered && !!wait
+                            QQC.ToolTip.text: !wait ? "" : (wait.capped ?
+                                "Waiting for a five-hour limit. There's still weekly balance." :
+                                "No weekly balance left until a reset.") +
+                                "\nTotal downtime: " + Pace.duration(card.row.downtime) + "."
                         }
                         Metric {
                             visible: view.hasCut
@@ -267,8 +276,8 @@ Rectangle {
                             HoverHandler { id: slowdown }
                             QQC.ToolTip.visible: slowdown.hovered && card.row.cut !== undefined
                             QQC.ToolTip.text: !visible ? "" : card.row.cut === null ?
-                                "Even if you stop now, a limit or early depletion is still expected." :
-                                "Estimated cut to keep each plan available until\n15 minutes before its next reset."
+                                "Even if you stop now, expect a wait of more than an hour." :
+                                "Estimated cut to keep every wait within an hour."
                         }
                         // One compact line per five-hour window, started or not.
                         Repeater {
@@ -442,6 +451,7 @@ Rectangle {
                 font.weight: Font.DemiBold
             }
             Label { text: "Start on the plan that resets first, unless it's running short." }
+            Label { text: "If Max resets first and Ultra can cover, use Max up." }
             Label { text: "Skip Max while its 5h limit is behind pace and Ultra can cover." }
             Label { text: "In the last 12h, small chats can move to the other plan" }
             Label { text: "if it can cover the gap. In the last 2h, use expiring surplus." }

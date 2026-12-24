@@ -47,17 +47,6 @@ impl Score {
             "mae":(count>0).then(|| self.errors.iter().map(|(_,e)| e.abs()).sum::<f64>() / count as f64),
             "last":self.errors.last().map(|(_,e)| e)})
     }
-
-    fn buffer(&self) -> Option<f64> {
-        let mut errors: Vec<_> = self.errors.iter().map(|(_, e)| e.abs()).collect();
-        if errors.len() < 4 {
-            return None;
-        }
-        errors.sort_by(f64::total_cmp);
-        let p80 = errors[(errors.len() * 4).div_ceil(5) - 1];
-        // Four prior checks at two points keep one surprise from dominating.
-        Some(((8. + p80 * errors.len() as f64) / (errors.len() + 4) as f64).clamp(1., 8.))
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,8 +116,6 @@ impl Feedback {
         for (score, h) in self.scores.iter_mut().zip([Some(HORIZON), Some(DAY), None]) {
             score.check(now, current, pattern, h);
         }
-        pattern.margin = self.scores[0].buffer().unwrap_or(2.);
-        pattern.day_margin = self.scores[1].buffer();
     }
 }
 
@@ -221,7 +208,7 @@ impl Traffic {
     // The local auth-files response already has per-login ten-minute counters.
     // Don't drain the gateway's usage queue or keep request contents.
     pub(super) fn record(&mut self, now: i64, file: &Value) {
-        self.local.retain(|&t, _| t >= now - 7 * DAY);
+        self.local.retain(|&t, _| t >= now - super::HISTORY);
         let Some(success) = file["success"].as_u64() else {
             return;
         };
@@ -420,8 +407,6 @@ mod tests {
         let mut run = |t, used, reset| {
             let mut p = Pattern {
                 workload: None,
-                margin: 2.,
-                day_margin: None,
                 daily: 24.,
                 hourly: [1.; 24],
                 weekend: Some([1.; 24]),
@@ -438,15 +423,13 @@ mod tests {
     }
 
     #[test]
-    fn scores_only_mature_forecasts_and_bounds_the_reserve() {
+    fn scores_only_mature_forecasts() {
         let p = Pattern {
             workload: None,
             daily: 24.,
             seconds: DAY,
             hourly: [1.; 24],
             weekend: None,
-            margin: 2.,
-            day_margin: None,
         };
         let mut s = Score::default();
         let mut reset = Score::default();
@@ -456,11 +439,8 @@ mod tests {
         };
         for i in 0..=4 {
             s.check(i * HORIZON, week(i as f64 * 20.), &p, Some(HORIZON));
-            if i < 4 {
-                assert_eq!(s.buffer(), None);
-            }
         }
-        assert_eq!(s.buffer(), Some(8.));
+        assert_eq!(s.metrics()["n"], 4);
         reset.check(DAY, week(80.), &p, None);
         reset.check(DAY + HOUR - 100, week(83.), &p, None);
         assert_eq!(reset.metrics()["last"], 2.);

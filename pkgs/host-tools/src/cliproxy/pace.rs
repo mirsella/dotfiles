@@ -21,6 +21,8 @@ const HOUR: i64 = 3600;
 const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
 pub(super) const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 const BIN: i64 = 600;
+// How far from a bin's edge a reading still counts for it.
+const BIN_EDGE: i64 = 210;
 const HISTORY: i64 = 28 * DAY;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -59,19 +61,12 @@ struct Activity {
 struct Pattern {
     #[serde(default)]
     workload: Option<Workload>,
-    #[serde(default = "initial_margin")]
-    margin: f64,
-    #[serde(default, rename = "dayMargin")]
-    day_margin: Option<f64>,
     daily: f64,
     #[serde(rename = "sampleSeconds")]
     seconds: i64,
     hourly: [f64; 24],
     #[serde(default)]
     weekend: Option<[f64; 24]>,
-}
-fn initial_margin() -> f64 {
-    2.
 }
 
 fn slot(at: i64) -> (usize, usize) {
@@ -85,14 +80,6 @@ fn slot(at: i64) -> (usize, usize) {
 }
 
 impl Pattern {
-    fn margin_for(&self, horizon: i64) -> f64 {
-        if horizon > 6 * HOUR {
-            self.day_margin.unwrap_or(self.margin)
-        } else {
-            self.margin
-        }
-    }
-
     fn demand(&self, mut start: i64, end: i64) -> f64 {
         if let Some(load) = &self.workload {
             let (mine, external, _) = load.demand(start, end);
@@ -127,7 +114,7 @@ impl History {
                 .iter()
                 .take(2)
                 .min_by_key(|(at, _)| (at - t).abs())
-                .filter(|(at, _)| (at - t).abs() <= 210)
+                .filter(|(at, _)| (at - t).abs() <= BIN_EDGE)
                 .map(|(_, w)| *w)
         };
         let (a, b) = (nearest(start)?, nearest(end)?);
@@ -164,13 +151,10 @@ impl History {
             .take()
             .filter(|a| (now - HISTORY..=now).contains(&a.imported));
         let prior = self.prior(now);
-        // Keep fine-grained recent readings and one per hour further back.
-        let mut bucket = None;
+        // Further back, keep only the readings that `pair` can match to request counts.
         self.samples.retain(|(at, _)| {
-            if !(now - HISTORY..now).contains(at) {
-                return false;
-            }
-            *at >= now - 7 * DAY || bucket.replace(at / HOUR) != Some(at / HOUR)
+            (now - HISTORY..now).contains(at)
+                && (*at >= now - 7 * DAY || (at + BIN_EDGE) % BIN <= 2 * BIN_EDGE)
         });
         if self.samples.last().is_none_or(|(at, _)| now - at >= 120) {
             self.samples.push((now, current));
@@ -185,8 +169,6 @@ impl History {
                 let daily = current.used * DAY as f64 / cycle as f64;
                 Pattern {
                     workload: None,
-                    margin: initial_margin(),
-                    day_margin: None,
                     daily,
                     seconds: cycle,
                     hourly: prior.map(|share| share * daily),
@@ -269,8 +251,6 @@ impl History {
         };
         Some(Pattern {
             workload: None,
-            margin: initial_margin(),
-            day_margin: None,
             daily,
             seconds,
             hourly: if split { rates(0) } else { hourly },
@@ -430,6 +410,10 @@ pub enum Routing {
 // Each weekly spending target follows the provider's actual reset time.
 const PACED_LEAD: i64 = 15 * 60;
 const PACED_WEEK: i64 = 7 * DAY - PACED_LEAD;
+// Ultra points kept for other people's use beyond what Pace learned. Don't size
+// it from forecast errors: those come mostly from the owner's own spikes, and
+// the owner scales their work to the remaining balance.
+const ULTRA_RESERVE: f64 = 4.;
 
 struct Decision {
     choice: i64,
@@ -467,32 +451,34 @@ fn paced_reset(
                 }
             },
         );
-        // Other Ultra users can still spend during the next polling gap.
-        // Release this protection as we reach the spending window.
-        let margin = if i == 0 && until > now {
-            p.map_or_else(initial_margin, |p| p.margin_for(until - now))
-                * ((until - now) as f64 / (6 * HOUR) as f64).min(1.)
+        // Release the reserve as we reach the spending window.
+        let reserve = if i == 0 {
+            ULTRA_RESERVE * ((until - now) as f64 / (6 * HOUR) as f64).clamp(0., 1.)
         } else {
             0.
         };
-        100. - w.used - floor.max(forecast) - margin
+        100. - w.used - floor.max(forecast) - reserve
     });
     let soon = usize::from(max.reset <= ultra.reset);
+    // Can Ultra carry all the work until then, with two points to spare?
+    let ultra_covers = |until: i64| {
+        let work = p.map_or(0., |p| p.demand(now, until.min(ultra.reset)))
+            + load.map_or(0., |l| l.extra(now));
+        100. - ultra.used >= 2. + work
+    };
     // More chats on a Max window in deficit would soon hit its cap and stop
-    // every chat there. Waiting clears the deficit, so weekly pace can give way
-    // if Ultra can carry all the work until that window resets.
-    let spare_session = personal.max_running_fast(now)
-        && personal.session.is_some_and(|s| {
-            let until = s.reset.min(ultra.reset);
-            let work = p.map_or(0., |p| p.demand(now, until)) + load.map_or(0., |l| l.extra(now));
-            100. - ultra.used >= 2. + work
-        });
+    // every chat there. Waiting clears the deficit, so weekly pace can give way.
+    let spare_session =
+        personal.max_running_fast(now) && personal.session.is_some_and(|s| ultra_covers(s.reset));
+    // Max's leftovers expire before Ultra's. Don't stretch them to the reset
+    // when Ultra can take over whenever they run out.
+    let spend_max = max.reset < ultra.reset && ultra_covers(max.reset);
     let rescue = load.and_then(|l| l.rescue(now, weeks, personal, gaps[0]));
     let dest = if let Some(dest) = rescue {
         dest
     } else if spare_session {
         0
-    } else if gaps[0] < 0. && gaps[1] < 0. && load.is_none() {
+    } else if spend_max || (gaps[0] < 0. && gaps[1] < 0. && load.is_none()) {
         1
     } else if gaps[0] < 0. && gaps[1] < 0. {
         let pressure = |i: usize| gaps[i] / (weeks[i].reset - now - PACED_LEAD).max(HOUR) as f64;
@@ -820,8 +806,6 @@ impl Gateway {
             "recentRequests":history.traffic.recent(now), "sessionCost":session_cost,
             "checks":history.feedback.checks, "error6h":history.feedback.error,
             "accuracy":history.feedback.accuracy(),
-            "margin":rate.as_ref().map_or(initial_margin(),|p|p.margin),
-            "dayMargin":rate.as_ref().and_then(|p|p.day_margin),
             "weekend":rate.as_ref().and_then(|p|p.weekend),
             "observedActive":history.samples.iter().any(|(t,w)| *t>=now-DAY && w.used<100.),
             "daily":rate.as_ref().map(|p|p.daily), "sampleSeconds":rate.as_ref().map(|p|p.seconds),
@@ -1451,7 +1435,7 @@ mod tests {
             ..Limits::default()
         };
         // Max is behind its week, but only has to last until tomorrow.
-        let max = |ends, weekly| limits(70., 4 * DAY, ends, weekly);
+        let max = |ends, weekly| limits(70., 6 * DAY, ends, weekly);
         let ultra = limits(20., 5 * DAY, 6 * DAY, true);
         let pick =
             |max: &Limits| decide(Routing::PacedReset, max, &ultra, 0, None).map(|d| d.choice);
@@ -1461,7 +1445,7 @@ mod tests {
         // Expired, or not before the real reset: nothing changes.
         assert_eq!(pick(&max(0, true))?, -1);
         assert_eq!(ultra.refill(0), None);
-        assert_eq!(max(DAY, true).current_week(0)?.reset, 4 * DAY);
+        assert_eq!(max(DAY, true).current_week(0)?.reset, 6 * DAY);
         Ok(())
     }
 
@@ -1479,8 +1463,6 @@ mod tests {
         assert_eq!(paced(&max, &week(DAY), 0)?, -1);
         let busy = Pattern {
             workload: None,
-            margin: initial_margin(),
-            day_margin: None,
             daily: 60.,
             seconds: DAY,
             hourly: [2.5; 24],
@@ -1502,8 +1484,8 @@ mod tests {
         assert_eq!(paced(&max, &low, 2 * HOUR - 30 * 60)?, 1);
         assert_eq!(paced(&max, &low, 2 * HOUR - 15 * 60)?, -1);
         assert_eq!(paced(&max, &low, 2 * HOUR - 60)?, -1);
-        assert_eq!(paced(&low, &max, HOUR)?, -1);
-        assert_eq!(paced(&low, &max, 2 * HOUR - 15 * 60)?, 1);
+        // Max's last points expire first and Ultra can take over.
+        assert_eq!(paced(&low, &max, HOUR)?, 1);
         assert!(paced(&max, &week(0), 0).is_err());
         assert_eq!(
             decide(Routing::MaxFirst, &max, &week(DAY), 0, None)?.choice,
@@ -1546,8 +1528,6 @@ mod tests {
             };
             let busy = Pattern {
                 workload: None,
-                margin: initial_margin(),
-                day_margin: None,
                 daily: 60.,
                 seconds: DAY,
                 hourly: [2.5; 24],
