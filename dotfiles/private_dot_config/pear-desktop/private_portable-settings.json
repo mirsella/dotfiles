@@ -12,6 +12,7 @@
     "resumeOnStart": true,
     "startAtLogin": false,
     "startingPage": "",
+    "swapLikeButtonsOrder": false,
     "tray": true,
     "trayClickPlayPause": true,
     "usePodcastParticipantAsArtist": false
@@ -29,10 +30,16 @@
     "amuse": {
       "enabled": false
     },
+    "clock": {
+      "enabled": false
+    },
     "discord": {
       "listenAlong": true
     },
     "do-not-track": {
+      "enabled": true
+    },
+    "downloader": {
       "enabled": true
     },
     "notifications": {},

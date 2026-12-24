@@ -133,7 +133,7 @@
     "defaultAutoPull": true,
     "defaultModelSelection": {
       "instanceId": "opencode",
-      "model": "openai/gpt-6.3-astra",
+      "model": "claude-agent/opus",
       "options": [
         {
           "id": "variant",
@@ -142,6 +142,16 @@
       ]
     },
     "defaultThreadEnvMode": "local",
+    "fallbackModelSelection": {
+      "instanceId": "opencode",
+      "model": "openai/gpt-6.3-astra",
+      "options": [
+        {
+          "id": "variant",
+          "value": "high"
+        }
+      ]
+    },
     "favorites": [
       {
         "model": "opencode/deepseek-v4.1-flash-free",
@@ -163,6 +173,7 @@
     "githubStarPromptDismissed": true,
     "guestSharingEnabled": true,
     "idleCompaction": "beforeCacheExpires",
+    "promptSuggestionsEnabled": false,
     "providerModelPreferences": {
       "acpRegistry_opencode": {
         "hiddenModels": [
@@ -502,7 +513,6 @@
   "desktop": {
     "localEnvironmentEnabled": false,
     "serverExposureMode": "network-accessible",
-    "updateChannel": "nightly",
     "updateChannelConfiguredByUser": true
   },
   "providers": {
@@ -535,12 +545,12 @@
   },
   "keybindings": [
     {
-      "command": "thread.recent.next",
+      "command": "thread.next",
       "key": "ctrl+tab",
       "when": "isDesktop"
     },
     {
-      "command": "thread.recent.previous",
+      "command": "thread.previous",
       "key": "ctrl+shift+tab",
       "when": "isDesktop"
     },
@@ -1056,6 +1066,15 @@
         "faviconPath": null,
         "projectIcon": null,
         "title": "COCFARM"
+      },
+      "settings": {}
+    },
+    {
+      "workspace_root": "~/dev/bevy",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "bevy"
       },
       "settings": {}
     },
