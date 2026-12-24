@@ -663,7 +663,9 @@ subagents and background helpers, which it would otherwise cache for five
 minutes. The named route can instead shorten Claude Code's TTL to five minutes
 and warm up to eight times at 275-second intervals, covering about 42
 minutes. Neither case needs more than an hour of idle affinity. CLIProxy
-keeps sessions and subagents on the same ready account. OpenCode can give a
+keeps sessions and subagents on the same ready account. It saves these
+assignments to `pace-affinity.json` in its state directory every minute and when
+it stops, so they survive a restart. OpenCode can give a
 running Claude chat a new session ID, so the `claude-chat-continuity` plugin
 puts OpenCode's own chat ID in the first message and CLIProxy goes by that,
 even after compaction. Chats without it, such as those started before

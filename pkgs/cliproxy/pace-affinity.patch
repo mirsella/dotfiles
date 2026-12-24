@@ -1,3 +1,91 @@
+diff --git a/crates/cliproxy/src/main.rs b/crates/cliproxy/src/main.rs
+index 8650d73..53ed51d 100644
+--- a/crates/cliproxy/src/main.rs
++++ b/crates/cliproxy/src/main.rs
+@@ -1431,6 +1431,24 @@ async fn serve(
+         google: Default::default(),
+     };
+     let rt = Arc::new(Runtime::new(config, credentials, executors).with_plugin_host(plugins));
++    // Running chats stay on their plan across a restart. The saves in between cover a crash.
++    let affinity = std::env::var_os("PACE_ACTIVITY_DIR").map(|dir| PathBuf::from(dir).join("pace-affinity.json"));
++    if let Some(path) = affinity.clone() {
++        if let Err(error) = rt.store().restore_affinity(&path) {
++            tracing::warn!(%error, "could not restore session bindings; running chats may change plan");
++        }
++        let store = rt.store().clone();
++        tokio::spawn(async move {
++            loop {
++                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
++                let (store, path) = (store.clone(), path.clone());
++                let saved = tokio::task::spawn_blocking(move || store.save_affinity(&path)).await;
++                if let Ok(Err(error)) = saved {
++                    tracing::warn!(%error, "could not save session bindings");
++                }
++            }
++        });
++    }
+     // What each file credential was loaded from, for Go-exact management saves.
+     rt.store().note_loaded(&read);
+     rt.set_local_model(local_model);
+@@ -1538,6 +1556,11 @@ async fn serve(
+             _ = &mut server => cleanup.await,
+         }
+     }
++    if let Some(path) = affinity
++        && let Err(error) = rt.store().save_affinity(&path)
++    {
++        tracing::warn!(%error, "could not save session bindings");
++    }
+     // Server.Stop closes the HTTP server without draining (http.Server.Close).
+     drop(server);
+     served
+diff --git a/crates/cpa-server/src/affinity.rs b/crates/cpa-server/src/affinity.rs
+index 3f446f8..cc93ba6 100644
+--- a/crates/cpa-server/src/affinity.rs
++++ b/crates/cpa-server/src/affinity.rs
+@@ -19,6 +19,14 @@ struct Group {
+     aliases: Vec<Key>,
+ }
+ 
++/// A group as kept across restarts; `until` is its deadline in Unix seconds.
++#[derive(serde::Serialize, serde::Deserialize)]
++pub struct Saved {
++    auth: String,
++    until: u64,
++    keys: Vec<Key>,
++}
++
+ #[derive(Default)]
+ pub struct Cache {
+     entries: HashMap<Key, u64>,
+@@ -157,6 +165,27 @@ impl Cache {
+         *self = Self::default();
+     }
+ 
++    pub fn save(&self, now: Instant, wall: u64) -> Vec<Saved> {
++        self.groups
++            .values()
++            .filter(|g| now < g.deadline)
++            .map(|g| Saved {
++                auth: g.auth.clone(),
++                until: wall + (g.deadline - now).as_secs(),
++                keys: g.aliases.clone(),
++            })
++            .collect()
++    }
++
++    pub fn restore(&mut self, saved: &[Saved], now: Instant, wall: u64, ttl: Duration) {
++        for group in saved {
++            let left = Duration::from_secs(group.until.saturating_sub(wall)).min(ttl);
++            if !left.is_zero() {
++                self.bind(&group.auth, &group.keys, now, left);
++            }
++        }
++    }
++
+     #[cfg(test)]
+     pub fn is_empty(&self) -> bool {
+         self.entries.is_empty()
 diff --git a/crates/cpa-server/src/claude.rs b/crates/cpa-server/src/claude.rs
 index f153973..c2fd9b4 100644
 --- a/crates/cpa-server/src/claude.rs
@@ -173,7 +261,7 @@ index cf61e1f..70cf109 100644
  }
  
 diff --git a/crates/cpa-server/src/runtime.rs b/crates/cpa-server/src/runtime.rs
-index b73ef6d..0c10db3 100644
+index b73ef6d..7ee97d9 100644
 --- a/crates/cpa-server/src/runtime.rs
 +++ b/crates/cpa-server/src/runtime.rs
 @@ -1295,6 +1295,12 @@ pub struct Selection {
@@ -189,7 +277,36 @@ index b73ef6d..0c10db3 100644
      /// A request without an explicit session, for the LCP matcher (Go `pickLCP`). Set
      /// only with session affinity on; it then decides the binding instead of `session`.
      pub lcp: Option<Arc<crate::lcp::Request>>,
-@@ -2110,7 +2116,7 @@ impl CredentialStore {
+@@ -1853,6 +1859,28 @@ impl CredentialStore {
+             .clone()
+     }
+ 
++    /// Saves which credential each running chat is bound to, for [`Self::restore_affinity`].
++    pub fn save_affinity(&self, path: &Path) -> std::io::Result<()> {
++        let saved = {
++            let scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
++            scheduler.affinity.save(Instant::now(), unix_now())
++        };
++        write_bytes_atomic(path, &serde_json::to_vec(&saved)?)
++    }
++
++    /// Keeps running chats on their credential after a restart. Call before serving.
++    pub fn restore_affinity(&self, path: &Path) -> std::io::Result<()> {
++        let bytes = match std::fs::read(path) {
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
++            read => read?,
++        };
++        let saved: Vec<crate::affinity::Saved> = serde_json::from_slice(&bytes)?;
++        let ttl = self.policy.read().unwrap_or_else(PoisonError::into_inner).session_affinity_ttl;
++        let mut scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
++        scheduler.affinity.restore(&saved, Instant::now(), unix_now(), ttl);
++        Ok(())
++    }
++
+     /// Go `RestoreCooldownStates`: live records of live credentials whose cooling is
+     /// enabled, then a rewrite that drops everything else.
+     fn restore_cooldowns(&self, dir: &std::path::Path) {
+@@ -2110,7 +2138,7 @@ impl CredentialStore {
      /// [`Self::select_ranked`] with the choice a plugin scheduler made.
      pub(crate) fn select_picked(
          self: &Arc<Self>,
@@ -198,7 +315,7 @@ index b73ef6d..0c10db3 100644
          policy: Arc<Policy>,
          admit: &Admit<'_>,
          ranks: &crate::scheduler::Ranks<'_>,
-@@ -2121,7 +2127,20 @@ impl CredentialStore {
+@@ -2121,7 +2149,20 @@ impl CredentialStore {
              let inner = self.read();
              let mut scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
              let configured = matches!(pick, Pick::Configured);
@@ -219,7 +336,7 @@ index b73ef6d..0c10db3 100644
              let refs: Vec<(&Credential, &str)> = candidates.iter().map(|(c, p)| (c.as_ref(), p.as_str())).collect();
              let chosen = match &pick {
                  // Go serves the candidate from its pre-call snapshot without checking it
-@@ -2146,6 +2165,7 @@ impl CredentialStore {
+@@ -2146,6 +2187,7 @@ impl CredentialStore {
                  }
              };
              let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
@@ -227,8 +344,20 @@ index b73ef6d..0c10db3 100644
              let generation = scheduler.reserve_probe(c, m, now);
              (Arc::clone(c), lcp, generation, scheduler.dispatch())
          };
+@@ -3901,6 +3943,11 @@ pub(crate) fn credentials_changed(a: &Credential, b: &Credential) -> bool {
+         || use_siwc(a) != use_siwc(b)
+ }
+ 
++fn unix_now() -> u64 {
++    let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH);
++    now.map_or(0, |d| d.as_secs())
++}
++
+ /// Replaces `path` with `bytes` through an exclusively created, uniquely named 0600
+ /// sibling and a rename. The temp name does not end in `.json`, so a crash never leaves
+ /// a loadable credential.
 diff --git a/crates/cpa-server/src/scheduler.rs b/crates/cpa-server/src/scheduler.rs
-index 3f658b2..70660d3 100644
+index 3f658b2..73ea3b2 100644
 --- a/crates/cpa-server/src/scheduler.rs
 +++ b/crates/cpa-server/src/scheduler.rs
 @@ -427,6 +427,7 @@ pub struct ErrorRule {
@@ -325,10 +454,12 @@ index 3f658b2..70660d3 100644
              matched: false,
              stop: request,
              cooldown: !crate::classify::skips_cooldown(error),
-@@ -705,6 +740,10 @@ pub(crate) struct Scheduler {
+@@ -704,7 +739,11 @@ pub(crate) struct Scheduler {
+     cursors: HashMap<(String, String), usize>,
      pub(crate) cooldowns: HashMap<(String, String), Cooldown>,
      /// Session affinity bindings (Go `SessionAffinitySelector.cache`).
-     affinity: crate::affinity::Cache,
+-    affinity: crate::affinity::Cache,
++    pub(crate) affinity: crate::affinity::Cache,
 +    last_pace_move: Option<Instant>,
 +    pace_sample: Option<u64>,
 +    pace_paused: HashMap<String, (Instant, bool)>,
@@ -653,7 +784,7 @@ index d729678..5544fac 100644
      assert_eq!(res.headers()["content-type"], "application/json");
      assert!(res.headers().get("request-id").is_none() && res.headers().get("x-secret").is_none());
 diff --git a/crates/cpa-server/tests/scheduler_attempts.rs b/crates/cpa-server/tests/scheduler_attempts.rs
-index 7abbda3..777f83c 100644
+index 7abbda3..b72074b 100644
 --- a/crates/cpa-server/tests/scheduler_attempts.rs
 +++ b/crates/cpa-server/tests/scheduler_attempts.rs
 @@ -21,6 +21,7 @@ enum Mode {
@@ -694,7 +825,7 @@ index 7abbda3..777f83c 100644
          Self {
              url,
              rt,
-@@ -185,6 +200,174 @@ impl Fixture {
+@@ -185,6 +200,201 @@ impl Fixture {
      }
  }
  
@@ -741,6 +872,33 @@ index 7abbda3..777f83c 100644
 +            assert_eq!(fixture.seen().last().unwrap(),"Bearer fake-a");
 +        }
 +    }
++}
++
++#[tokio::test]
++async fn chats_keep_their_plan_across_a_restart() {
++    use serde_json::json;
++    let policy = Policy {
++        session_affinity: true,
++        session_affinity_ttl: std::time::Duration::from_secs(3600),
++        ..Policy::default()
++    };
++    let client = wreq::Client::new();
++    let account = async |fixture: &Fixture, id: &str| {
++        client.post(format!("{}/v1/messages", fixture.url))
++            .header("x-claude-code-session-id", id)
++            .json(&json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":id}]}))
++            .send().await.unwrap();
++        fixture.seen().last().unwrap().clone()
++    };
++    let path = std::env::temp_dir().join(format!("pace-affinity-{}.json", std::process::id()));
++    let before = Fixture::new(Mode::MaxLimit(false), &[json!({"priority":-1}), json!({})], policy.clone()).await;
++    assert_eq!(account(&before, "running").await, "Bearer fake-b");
++    before.rt.store().save_affinity(&path).unwrap();
++    let after = Fixture::new(Mode::MaxLimit(false), &[json!({"priority":1}), json!({})], policy).await;
++    after.rt.store().restore_affinity(&path).unwrap();
++    std::fs::remove_file(&path).unwrap();
++    assert_eq!(account(&after, "running").await, "Bearer fake-b");
++    assert_eq!(account(&after, "new").await, "Bearer fake-a");
 +}
 +
 +#[tokio::test]
