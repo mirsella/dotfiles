@@ -224,7 +224,8 @@ refresh its tools. T3 grants expire after 30 days; repeat the login to renew
 them, or revoke access under **Settings → Sharing & access** on the relevant
 T3 environment. Tokens stay in Hermes's private cache.
 
-Hermes's main model is Opus 5.5 on the Claude subscription, through Nous's
+Hermes's main model is `opus` on the Claude subscription, at the version
+Predator's Claude Code gives that alias (5.6 from 2.1.354), through Nous's
 `claude-subscription-directsdk` provider plugin (pinned in Nix). The plugin
 drives the unmodified Claude Code CLI with the owner's own login, so sign in
 once on Predator:

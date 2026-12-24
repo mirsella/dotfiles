@@ -114,6 +114,21 @@
           };
           python3Packages = final.python3.pkgs;
         })
+        # Hermes gets Opus and Sonnet 5.6 from Claude Code 2.1.354. Use nixpkgs
+        # master's newer pin until the locked channel has it.
+        (_: prev: {
+          claude-code = if prev.lib.versionAtLeast prev.claude-code.version "2.1.354"
+            then prev.claude-code
+            else prev.claude-code.override {
+              manifest = {
+                version = "2.1.357";
+                platforms.linux-x64 = {
+                  binary = "claude.zst";
+                  checksum = "c81b613497998c45b2e87dfb0416a35aefbe0656a7401a05b98d4b108032d2df";
+                };
+              };
+            };
+        })
         (final: _: (import ./pkgs final) // inputPackages final)
         (_: _: workstationBuilt)
       ];

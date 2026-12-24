@@ -108,8 +108,8 @@ let
     src = pkgs.fetchFromGitHub {
       owner = "NousResearch";
       repo = "hermes-official-plugins";
-      rev = "6620f7ca295d86cc622e9dc4d5817fd5a695297f";
-      hash = "sha256-YxZ5+TSOeLy4JCdPPpwNwBQBLB2+WevKd8fXcjsXc7E=";
+      rev = "4ee5f2e99f354acd93753763439c268fa40af808";
+      hash = "sha256-5Z3M3J7+ezgDi/l+SCDN5kHE24X4MlECI+jsx3omR4U=";
     };
   } ''
     cp -r "$src/claude-subscription-directsdk" "$out"
@@ -258,6 +258,7 @@ let
       --set HERMES_HOME ${state}/.hermes --set HERMES_MANAGED false \
       --set HERMES_RUNTIME_DIR ${pkgs.emptyDirectory} \
       --set CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND ${claudeCommand} \
+      --set DISABLE_AUTOUPDATER 1 \
       ${lib.concatMapStringsSep " \\\n      " (name: "--unset ${name}") blockedInferenceEnvironment}
   '';
   hermesMaintenanceIdle = pkgs.writeTextFile {
@@ -441,6 +442,8 @@ in {
         # Keep the exception below the state root, away from auth and history.
         HERMES_MEDIA_ALLOW_DIRS = "${state}/workspace";
         CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND = claudeCommand;
+        # Nix updates Claude Code; stop the plugin from running `claude update`.
+        DISABLE_AUTOUPDATER = "1";
         CAMOFOX_URL = "http://127.0.0.1:9378";
         CAMOFOX_USER_ID = "home-browser";
         CAMOFOX_SESSION_KEY = "home-browser";
@@ -492,7 +495,7 @@ in {
         agent.reasoning_effort = reasoningEffort;
         # Kyllene manages the pinned Herald Push install; keep it enabled across switches.
         plugins.enabled = [ "browser-policy" "camofox" "next-prompt" "herald-push" ];
-        # Opus 5.5 on the Claude subscription; auxiliary tasks other than /review
+        # Opus on the Claude subscription; auxiliary tasks other than /review
         # use Sonnet and Haiku.
         model = { provider = claudeProvider; default = "opus"; base_url = ""; api_key = ""; };
         # Never spill into paid extra usage once the plan limit is reached.
