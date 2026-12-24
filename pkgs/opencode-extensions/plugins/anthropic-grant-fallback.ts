@@ -22,7 +22,7 @@ import { promisify } from "node:util";
 // processes, so the state lives in files they all share.
 const grant = "anthropic-grant";
 const subscription = "claude-agent";
-const subscriptionModels: Record<string, string> = {
+const subscriptionModels: Record<string, keyof typeof turnReserve | undefined> = {
   "claude-opus-5-6": "opus",
   "claude-opus-5-5": "opus",
   "claude-sonnet-5-6": "sonnet",
@@ -42,14 +42,8 @@ const creditTrustMs = 6 * 60 * 60_000;
 // it renews. A spend limit refuses requests while credit is left, and a few cents can't cover a request.
 const refusalHoldMs = 60 * 60_000;
 // A turn starts on the grant only while the credit left covers its model's reserve. A median Opus turn
-// costs about $1.50 and a review round less. A model without an entry reserves the Opus amount.
-const turnReserve: Record<string, number> = {
-  "claude-opus-5-6": 2,
-  "claude-opus-5-5": 2,
-  "claude-sonnet-5-6": 1,
-  "claude-sonnet-5-5": 1,
-  "claude-haiku-5-5": 0.05,
-};
+// costs about $1.50 and a review round less. A model with no subscription equivalent reserves the Opus amount.
+const turnReserve = { opus: 2, sonnet: 1, haiku: 0.05 };
 // A turn whose OpenCode process stopped never finishes; its reserve lapses after this long.
 const abandonedTurnMs = 3 * 60 * 60_000;
 
@@ -255,7 +249,7 @@ function claimTurn(record: string, modelID: string, now: number, movable: boolea
     if (now - state.attemptedAt >= creditRefreshMs && (now - checkedAt >= creditRefreshMs || refusedAt > checkedAt)) refreshCredit();
     // Also prunes records that no longer count, even while no balance decides.
     const pending = await pendingSpend(Math.max(checkedAt, now - creditTrustMs), now);
-    const reserve = turnReserve[modelID] ?? turnReserve["claude-opus-5-6"];
+    const reserve = turnReserve[subscriptionModels[modelID] ?? "opus"];
     const central = movable && gateway();
     const current = credit && checkedAt > refusedAt && now - checkedAt < creditTrustMs;
     const free = current ? credit.left - pending : Infinity;
