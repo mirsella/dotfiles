@@ -14,7 +14,7 @@ Use one read-only reviewer for the first review and its rechecks. Honor
 model and effort overrides.
 By default, the reviewer matches your own model's vendor:
 
-- Claude: `anthropic-grant/claude-opus-5-5` at `xhigh`. If it fails, report
+- Claude: `anthropic-grant/claude-opus-5-6` at `xhigh`. If it fails, report
   why and rerun the round on `claude-agent/opus` at `xhigh`.
 - OpenAI: `openai/gpt-6.3-astra` at `medium`.
 - Others: your own model and effort.
