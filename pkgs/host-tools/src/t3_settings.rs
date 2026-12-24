@@ -1057,9 +1057,6 @@ fn capture(policy: &Policy, home: &Path, base_dir: &Path) -> Result<Bundle> {
     Ok(bundle)
 }
 
-/// Carries over bundle projects whose checkout is absent on this host, so a
-/// capture here does not drop projects that only exist on another machine.
-/// Removing such a project from the shared bundle is a manual edit.
 /// The projects sync treats as this host's view of projects checked out only
 /// elsewhere: those of the last synced bundle. Taking them from the incoming
 /// bundle would make another host's project edit look like a local one and
@@ -1076,6 +1073,9 @@ fn synced_projects(load: &StateLoad, incoming: &Bundle) -> Vec<PortableProject> 
     })
 }
 
+/// Carries over bundle projects whose checkout is absent on this host, so a
+/// capture here does not drop projects that only exist on another machine.
+/// Removing such a project from the shared bundle is a manual edit.
 fn keep_absent_projects(live: &mut Bundle, shared: &[PortableProject], home: &Path) {
     let before = live.projects.len();
     for project in shared {
