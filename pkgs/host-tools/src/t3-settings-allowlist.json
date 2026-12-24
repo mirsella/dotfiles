@@ -4,9 +4,11 @@
     "favorites": [{"provider": true, "model": true}],
     "modelPreferences": {"*": {"hiddenModels": [true], "modelOrder": [true]}},
     "script": {"id": true, "name": true, "command": true, "icon": true, "runOnWorktreeCreate": true, "runOnSettle": true, "async": true, "previewUrl": true, "autoOpenPreview": true},
+    "usageModel": {"provider": true, "model": true},
     "snoozePreset": {"kind": true, "minutes": true, "day": true, "time": true},
     "writingStyle": {"mode": true, "useTemplates": true, "customInstructions": true}
   },
+  "localProjects": ["~/dev/COCFARM"],
   "client": {
     "browserProfiles": false,
     "browserDefaultProfileId": false,
@@ -138,6 +140,7 @@
     "sourceControlHosts": false,
     "usageLimitSources": false,
     "usageModelAliases": {"*": true},
+    "usageModelFilter": {"include": ["$usageModel"], "exclude": ["$usageModel"]},
     "usagePriceOverrides": {"*": {"inputCostPerMillionTokens": true, "outputCostPerMillionTokens": true, "cacheReadCostPerMillionTokens": true, "cacheWriteCostPerMillionTokens": true}},
     "worktreesDirectory": false,
     "previousWorktreesDirectories": false,

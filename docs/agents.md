@@ -94,6 +94,11 @@ agent-provider logins remain device-local.
 Capture and apply report unknown field paths without printing their values.
 Add a field to the allowlist to capture it, or set its rule to `false` to
 explicitly ignore it. Known exclusions do not produce warnings.
+`localProjects` in the allowlist names projects that belong to one machine:
+capture leaves them out of the bundle, and they stay registered where they are.
+`usageModelFilter` hides OpenCode's `claude-agent` models from T3's usage page:
+the Claude Code logs already count those requests, with exact versions. Add any
+new `claude-agent` model to it.
 A managed client or server key that the running T3 version's server binary
 and client assets never mention is retired. Capture leaves it out of the
 bundle, apply deletes it from live settings, and both warn so the entry can be

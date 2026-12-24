@@ -95,6 +95,15 @@ impl Policy {
         )
     }
 
+    /// Projects that belong to one machine stay out of the shared bundle.
+    fn is_local_project(&self, workspace_root: &str) -> bool {
+        self.0["localProjects"]
+            .as_array()
+            .expect("allowlist local projects")
+            .iter()
+            .any(|root| root == workspace_root)
+    }
+
     fn rule<'a>(&'a self, rule: &'a Value) -> &'a Value {
         if let Some(name) = rule.as_str() {
             return self.0["definitions"]
@@ -1023,9 +1032,13 @@ fn capture(policy: &Policy, home: &Path, base_dir: &Path) -> Result<Bundle> {
         if Path::new(root) == base_dir.join("scratch") {
             continue;
         }
+        let workspace_root = portable_path(root, home);
+        if policy.is_local_project(&workspace_root) {
+            continue;
+        }
         let id = project["id"].as_str().context("Project requires an ID")?;
         projects.push(PortableProject {
-            workspace_root: portable_path(root, home),
+            workspace_root,
             attributes: policy.capture("project", &project, &format!("projects.{id}"))?,
             settings: overrides.remove(id).unwrap_or_else(object),
         });

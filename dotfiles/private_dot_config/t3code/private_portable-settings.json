@@ -136,7 +136,7 @@
       "options": [
         {
           "id": "variant",
-          "value": "high"
+          "value": "medium"
         }
       ]
     },
@@ -499,6 +499,34 @@
     "usageModelAliases": {
       "deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
       "haiku": "claude-haiku-5-5"
+    },
+    "usageModelFilter": {
+      "exclude": [
+        {
+          "model": "claude-fable-5-1[1m]",
+          "provider": "opencode"
+        },
+        {
+          "model": "claude-fable-5-2",
+          "provider": "opencode"
+        },
+        {
+          "model": "claude-fable-5-2[1m]",
+          "provider": "opencode"
+        },
+        {
+          "model": "haiku",
+          "provider": "opencode"
+        },
+        {
+          "model": "opus",
+          "provider": "opencode"
+        },
+        {
+          "model": "sonnet",
+          "provider": "opencode"
+        }
+      ]
     },
     "usagePriceOverrides": {
       "deepseek-v4.1-flash": {
