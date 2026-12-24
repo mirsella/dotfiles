@@ -515,6 +515,10 @@
           "provider": "opencode"
         },
         {
+          "model": "fable",
+          "provider": "opencode"
+        },
+        {
           "model": "haiku",
           "provider": "opencode"
         },
