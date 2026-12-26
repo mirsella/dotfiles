@@ -1,16 +1,16 @@
 { lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper, openssl, zlib, libxcrypt, cacert }:
 let
-  version = "1.8.8";
+  version = "1.8.19";
   gateway = fetchurl {
     url = "https://storage.googleapis.com/sleeve-releases/gateway/${version}/sleeve-gateway-linux-x64.tar.gz";
-    sha256 = "5b76ac6884ede511e4e0cb7f5005443433e7ae8d0ca538b898345f7e3cc25ee9";
+    sha256 = "e5e2dba93240667f61940f730fbe58fc9b905401d6e584f16eb982ddce00579f";
   };
 in stdenv.mkDerivation {
   pname = "sleev";
   inherit version;
   src = fetchurl {
     url = "https://storage.googleapis.com/sleeve-releases/cli/${version}/sleev-linux-x64.tar.gz";
-    sha256 = "d4fcdd5f14a691c1aa5027370e2f2a1d113f3d7b927c7bb2bd9744f456d47dc9";
+    sha256 = "10e75f9eaa4b2db160a894778432aa2ef1e0e9e7359caecb7a8365bb936ab1d8";
   };
   sourceRoot = ".";
   nativeBuildInputs = [ autoPatchelfHook makeWrapper ];

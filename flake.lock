@@ -600,11 +600,11 @@
       },
       "locked": {
         "dir": "offline-proxy",
-        "lastModified": 1796776262,
-        "narHash": "sha256-zpnwJBpR1blPbqgzHnyiLWc2KvJwVq+sQZjEmM7dTeQ=",
+        "lastModified": 1798302886,
+        "narHash": "sha256-Bsn8VQGtntwoYrmsoq9Tw/Nzk8ww70fTjBRJ61NE1NU=",
         "ref": "refs/heads/main",
-        "rev": "7b299b1bc09e9079be3a1577656dcea4abd6e547",
-        "revCount": 12,
+        "rev": "1d9f55735458f61e075f989fb4a6ae913604143b",
+        "revCount": 14,
         "type": "git",
         "url": "ssh://git@github.com/mirsella/sleev-offline"
       },
