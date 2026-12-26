@@ -55,6 +55,18 @@ Hosts with no target are skipped. Say which ones and why.
   after activation. New relay code takes effect on the next start; if it must
   run immediately, drain active inference before restarting the relay on one
   workstation at a time.
+- **Sleev gateway (main, laptop):** `sleev upgrade` can stop the local gateway
+  for several minutes. Run it from a shell independent of that gateway.
+  Check `t3-idle-watchdog --once` and `ss -tn state established '( sport = :17321 )'`
+  on the target first. If T3 is busy or connections remain, defer the upgrade.
+  The updater stops the gateway for database migration (4 min 10 s on main
+  for 1.8.19). Check `~/.local/state/sleev/debug-logs/cli/lifecycle.log`
+  for migration and upgrade completion. Starting the service during migration
+  can put the old gateway back on the database while the updater is using it.
+  Afterward, verify `curl -fsS http://127.0.0.1:17321/__sleev_local/health`
+  reports the intended version. If the upgrade has exited and the unit is
+  inactive, run `systemctl --user start sleeve-gateway` and check again.
+  `host-tools cliproxy status` checks the relay and Predator separately.
 - **Local model server (main, laptop):** the switch leaves a running
   `llama-server` on its old binary and models so it cannot drop a model in
   the middle of a request. After a Home Manager switch, run
