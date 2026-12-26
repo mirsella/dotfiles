@@ -10,6 +10,11 @@
   changed; `~/.local/share/plasma-manager/run_all.sh` applies them now and
   restarts `plasmashell`. KWin rewrites `kglobalshortcutsrc` from memory;
   use the next login or `kglobalaccel`'s `setForeignShortcutKeys`.
+- [Font rendering](../modules/home/workstation/font-rendering.nix) uses grayscale
+  antialiasing and slight hinting on both workstations. At login, Plasma sets
+  `FREETYPE_PROPERTIES` for desktop apps, overriding `main`'s stronger setting
+  in `/etc/environment`. Log out and back in after changing the curve.
+  Chromium and Electron builds that use Fontations ignore FreeType darkening.
 - Home Manager installs compiled OpenCode plugins from
   [`pkgs/opencode-extensions`](../pkgs/opencode-extensions). Chezmoi owns the
   editable JSON. Add permitted OpenCode providers to `policies`; keep

@@ -15,6 +15,7 @@
     ./codexbar.nix
     ./desktop-mcp.nix
     ./electron-theme.nix
+    ./font-rendering.nix
     ./hardware-alerts.nix
     ./hex.nix
     ./kache.nix
