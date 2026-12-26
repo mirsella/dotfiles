@@ -180,37 +180,42 @@ unnecessary for WebDAV browsing.
 
 ## Voxride Google Drive
 
-On `main` and `laptop`, `voxride:` in the same rclone config holds the Voxride
-shared drives, one top-level folder each, read-only:
+On `main` and `laptop`, `voxride-account:` opens My Drive for `lucas@voxride.com`
+with full Drive access. The `refs` shortcut in Downloads opens the same folder
+as `voxride-account:refs`. For shared drives, use `voxride:`. It lists each drive
+as a top-level folder and uses a separate read-only token.
 
 ```sh
+rclone lsf voxride-account:refs
 rclone lsl voxride:cards --include '*.fla' --max-age 14d
 rclone copy voxride:cards/area_tower/area_tower.fla .scratch/
 ```
 
-It signs in as `lucas@voxride.com` through the Google app the Workspace MCPs use. A
-new shared drive needs an entry in `upstreams`; `rclone backend drives
-voxride-account:` lists their ids.
+To add a shared drive, get its ID with `rclone backend drives voxride-readonly:`
+and add `"NAME=voxride-readonly,team_drive=ID:"` to `upstreams` under `[voxride]`.
 
-If Google rejects the token (`invalid_grant`), an agent can sign in again by itself:
+If Google rejects a token (`invalid_grant`), reconnect only the affected remote:
 
 1. The live config is a read-only link, so work on a private copy. The stub
    `xdg-open` keeps rclone from opening the link in the user's own browser:
 
    ```sh
-   D=$XDG_RUNTIME_DIR/voxride-drive; mkdir -m 700 $D
+   D=$(mktemp -d "$XDG_RUNTIME_DIR/voxride-drive.XXXXXX")
    install -m 600 ~/.config/rclone/rclone.conf $D/rclone.conf
    printf '#!/bin/sh\n' > $D/xdg-open; chmod +x $D/xdg-open
    ```
 
-2. In the background, run `PATH=$D:$PATH rclone --config $D/rclone.conf config
-   reconnect voxride-account: --auto-confirm > $D/log 2>&1`.
+2. Set `remote=voxride-account:` for My Drive or `remote=voxride-readonly:` for
+   the shared drives. In the background, run `PATH=$D:$PATH rclone --config
+   $D/rclone.conf config reconnect "$remote" --auto-confirm > $D/log 2>&1`.
 3. Open the full `http://127.0.0.1:53682/auth?state=...` link from the log in the
    `browser` MCP. Opening that address without its `state` ends the attempt.
 4. Choose `lucas@voxride.com`. If Google asks for the password, let the Proton Pass
-   extension fill it, or use the `pass` skill. Allow only if the page asks for
-   nothing but "See and download all your Google Drive files".
-5. Once `rclone --config $D/rclone.conf lsf voxride:` lists the drives, save the
+   extension fill it, or use the `pass` skill. Check that Google asks only for
+   Drive access: "See and download" for `voxride-readonly:` or "See, edit,
+   create and delete" for `voxride-account:`.
+5. Test `rclone --config $D/rclone.conf lsf voxride-account:refs` for My Drive
+   or `rclone --config $D/rclone.conf lsf voxride:cards` for shared drives. Save the
    config, commit and push it, apply Home Manager as usual, and delete `$D`. An
    uncommitted token is lost at the next deploy from another session:
 
@@ -218,8 +223,8 @@ If Google rejects the token (`invalid_grant`), an agent can sign in again by its
    jq -Rs . < $D/rclone.conf | sops set --value-stdin secrets/webdav.yaml '["rclone_conf"]'
    ```
 
-Don't revoke the old token: that can remove the whole app's access and break the
-Workspace MCPs with it.
+Both tokens and the Workspace MCPs use the same Google app. Don't revoke the
+old token: Google can remove access for the whole app.
 
 ## SSH keys and recovery
 
