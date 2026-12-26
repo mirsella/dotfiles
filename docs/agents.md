@@ -756,6 +756,38 @@ requests into five-minute caching and periodic replays. We use `false` to
 preserve the one-hour markers. Claude Code ignores that toggle: its named
 Anthropic route warms shortened prompts, its explicit CLIProxy route does not.
 
+### Sleev database maintenance
+
+The two workstation gateways keep their own SQLite databases. The initial
+cleanup builds a compact copy while the gateway runs, then swaps files during
+an idle restart. The laptop waits for main to finish and pass a health check.
+The one-time `sleev-trim-20261226.timer` checks every 15 minutes. Its helper
+and source are installed under `~/.local/state/sleev/trim-20261226/` on both
+machines. Check `journalctl --user -u sleev-trim-20261226` for progress.
+Each machine keeps its original database as a verified, private archive under
+`~/.local/share/sleev/trim-20261226/original.sqlite.zst`.
+
+After conversion, both workstations check every five minutes. Each waits
+24 hours from its own verified conversion or last completed cleanup before
+checking for idle time. `sleev-maintenance.timer` waits for T3 to be idle,
+no gateway connections and five minutes without a request starting or
+finishing. A skipped or interrupted run stays due, even across restarts.
+After seven days the service logs a warning and accepts a quiet gateway
+even if T3 still has work, such as a long build. The connection and
+five-minute checks still apply. Cleanup keeps whole conversation families
+active within 30 days and all usage summaries.
+Older inactive families lose their Sleev message history and
+detailed requests. This leaves T3 and OpenCode transcripts alone. The initial
+archive does not cover subsequent daily deletions.
+
+The gateway stays running. Cleanup skips a family and logs a warning if
+any session has more than 16,384 messages. Each transaction removes at most one session or
+256 request records, or releases up to 128 free pages with SQLite incremental
+vacuum. A competing write ends the run. Review `journalctl --user -u
+sleev-maintenance` for counts and failures. A changed schema stops cleanup;
+review the new tables, relationships and triggers before updating the approved
+schema hashes in `pkgs/host-tools/src/bin/sleev-maintenance.rs`.
+
 ### Workstation-local Sleev control service
 
 The `offline-proxy` directory of the private `mirsella/sleev-offline` repo is

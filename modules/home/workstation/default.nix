@@ -26,6 +26,7 @@
     ./plasma
     ./reverse-engineering.nix
     ./secrets.nix
+    ./sleev-maintenance.nix
     ./ssh.nix
   ];
 

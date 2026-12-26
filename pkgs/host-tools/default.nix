@@ -37,7 +37,7 @@ rustPlatform.buildRustPackage {
     makeWrapper
     pkg-config
   ];
-  buildInputs = [ dbus zstd ];
+  buildInputs = [ dbus zstd sqlite ];
   nativeCheckInputs = [
     chezmoi
     openssl
