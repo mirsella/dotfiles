@@ -11,6 +11,7 @@
   imports = [
     inputs.sleev-offline.homeManagerModules.default
     ./adb-wireless.nix
+    ./background-jobs.nix
     ./cliproxy.nix
     ./codexbar.nix
     ./desktop-mcp.nix
