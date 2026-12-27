@@ -11,12 +11,12 @@
 }:
 rustPlatform.buildRustPackage rec {
   pname = "kache";
-  version = "2.5.1";
+  version = "2.6.0";
   src = fetchFromGitHub {
     owner = "kunobi-ninja";
     repo = "kache";
-    rev = "e3ea9d69554f50b679c3409ddc0f51c2d8a10a52";
-    hash = "sha256-OUihmDmiZMfPRw4jn69jSKHJYVvMry6BDeMumEm/4g0=";
+    rev = "3674ebcf2e62a638c198842ba2cc38015c7c38de";
+    hash = "sha256-fSsInmaE0LFAlbV8EcDtHN8nS9mPKTgeVY6IayoxH9o=";
   };
   cargoLock.lockFile = "${src}/Cargo.lock";
   patches = [
@@ -24,9 +24,9 @@ rustPlatform.buildRustPackage rec {
     ./host-memory-pressure.patch
     ./exec-lease.patch
     ./profile-weights.patch
-    ./nightly-capped-units.patch
+    ./uncached-permits.patch
     ./build-script-executables.patch
-    ./worktree-seed-backport.patch
+    ./git-revision-paths.patch
   ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \

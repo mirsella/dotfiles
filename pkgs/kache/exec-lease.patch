@@ -1,9 +1,9 @@
 diff --git a/src/exec.rs b/src/exec.rs
 new file mode 100644
-index 00000000..dd220600
+index 0000000000000000000000000000000000000000..12491ed616b8a69cc8621df0da2ff820349bb09c
 --- /dev/null
 +++ b/src/exec.rs
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,285 @@
 +//! `kache exec`: run a memory-heavy command that is not a compiler, such as
 +//! `wasm-opt` or Gradle, inside the machine-wide scheduler.
 +//!
@@ -172,8 +172,12 @@ index 00000000..dd220600
 +/// [`LEASE_WAIT`] runs the command without one.
 +fn run_scheduled(command: &[OsString], cache_dir: &Path, key: &str) -> i32 {
 +    let want = TestWant::Fixed(scheduler::test_floor(cache_dir, key));
-+    let lease =
-+        scheduler::acquire_test_lease(cache_dir, scheduler::default_pool_size(), want, LEASE_WAIT);
++    let lease = scheduler::acquire_test_lease(
++        cache_dir,
++        scheduler::default_pool_size(),
++        want,
++        Some(LEASE_WAIT),
++    );
 +    let mut child = match Command::new(&command[0]).args(&command[1..]).spawn() {
 +        Ok(child) => child,
 +        Err(error) => return run_failed(&command[0], &error),
@@ -286,7 +290,7 @@ index 00000000..dd220600
 +    }
 +}
 diff --git a/src/main.rs b/src/main.rs
-index dd68c9cf..e64431d3 100644
+index f452efb12feb7ffc3d3bf0e702c0e55bbd6c27ce..0f81e4a6270f167ed5010b1282f7ae6e3f6716f4 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -23,6 +23,7 @@ mod daemon_publish;
@@ -295,9 +299,9 @@ index dd68c9cf..e64431d3 100644
  mod events;
 +mod exec;
  mod explain;
+ mod extern_digest;
  mod extra_inputs;
- mod fallback;
-@@ -627,12 +628,22 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
+@@ -636,12 +637,22 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
  }
  
  /// The test binary and its arguments when kache runs as a Cargo target
@@ -323,7 +327,7 @@ index dd68c9cf..e64431d3 100644
                  && !raw_args.first().is_some_and(|arg0| {
                      compiler::shim::invoked_as_compiler(&arg0.to_string_lossy())
                  }) =>
-@@ -700,6 +711,10 @@ fn run_main() -> Result<()> {
+@@ -717,6 +728,10 @@ fn run_main() -> Result<()> {
          init_logging(LogMode::Wrapper);
          std::process::exit(test_runner::run(args));
      }
@@ -334,7 +338,7 @@ index dd68c9cf..e64431d3 100644
      if std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some() {
          // Prevent unbounded recursion when a probed wrapper calls back into kache.
          return Ok(());
-@@ -3930,6 +3945,9 @@ mod tests {
+@@ -4035,6 +4050,9 @@ mod tests {
              None
          );
          assert_eq!(test_runner_args(&os(&["kache"])), None);

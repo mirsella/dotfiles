@@ -1,0 +1,284 @@
+diff --git a/docs/how-it-works/limits.mdx b/docs/how-it-works/limits.mdx
+index 3aa8c7380f9cca0f09cc3ea982d6aa2ea1821e25..0cd958f2b80b263d4396fde976bc30c82e5bb2b9 100644
+--- a/docs/how-it-works/limits.mdx
++++ b/docs/how-it-works/limits.mdx
+@@ -9,7 +9,7 @@ Kache is a compiler wrapper, not a build frontend. Keep running `cargo`. Give ea
+ 
+ Worktrees that share one target directory can run `kache cargo -- build` or `kache cargo -- check` instead: on Cargo 1.91 or newer it keeps each worktree's intermediate build state in that worktree's own `target/`, and final artifacts still go to the shared directory. Other Cargo commands, commands with `--config`, `-C` or `-Z`, and projects that already set a build directory keep Cargo's own layout.
+ 
+-After a local and remote miss, the wrapper joins a machine-wide flight for its cache key, then takes a memory-weighted permit before the per-key build lock. A unit that [adaptive incremental mode](/docs/getting-started/quick-start#executables-and-incremental-builds) seeds after those misses takes a permit too, without the flight; subsequent active incremental compiles skip cache lookup but still take a permit. They use the crate's existing weight without replacing it with the memory usage of a small edit. Explicit force-list passthroughs remain outside the pool. Only compiles with the same cache key wait for the same result. Compiles with different keys can run in parallel when the pool has capacity. Warm predictions and passthroughs skip discovery coordination. An eligible Rust unit without a valid input prediction first waits for a peer discovering the same invocation, then validates the resulting prediction and computes its own key. A peer that seeds the unit ends that wait before it compiles, since a seed stores no entry and records no prediction. Sources and environment remain local; only dependency paths beneath Cargo target directories can share an identity.
++After a local and remote miss, the wrapper joins a machine-wide flight for its cache key, then takes a memory-weighted permit before the per-key build lock. A unit that [adaptive incremental mode](/docs/getting-started/quick-start#executables-and-incremental-builds) seeds after those misses takes a permit too, without the flight; subsequent active incremental compiles skip cache lookup but still take a permit. So do rustc compiles that settings keep out of the cache: binaries and tests with `cache.cache_executables = false`, bypassed crates, excluded sources and the incremental force-list. An incremental edit never lowers its unit's weight. Only compiles with the same cache key wait for the same result. Compiles with different keys can run in parallel when the pool has capacity. Warm predictions and passthroughs skip discovery coordination. An eligible Rust unit without a valid input prediction first waits for a peer discovering the same invocation, then validates the resulting prediction and computes its own key. A peer that seeds the unit ends that wait before it compiles, since a seed stores no entry and records no prediction. Sources and environment remain local; only dependency paths beneath Cargo target directories can share an identity.
+ 
+ The permit pool size is `std::thread::available_parallelism()`, with a floor of 1. Unmeasured compiles occupy one slot. Unmeasured rustc invocations that run the system linker (binaries, dylibs, cdylibs, and proc macros) occupy two. A library compile is not a link, even though Cargo asks it to emit `link`. On Unix and Windows, a real compile records the child's peak memory: peak RSS on Unix, peak committed memory on Windows. Rustc samples are kept per unit (crate name, crate types, test harness, `check` or build, Clippy or rustc, target and codegen profile). Later invocations of that unit occupy `ceil(memory / slot)` slots, clamped to the pool; a unit with no sample yet uses the largest peak its crate has recorded. A slot is the machine's memory divided by the pool size, and never less than 512 MiB. On Linux the memory is the smaller of physical memory and the cgroup's `memory.max`. Where the memory cannot be read, a slot is 512 MiB.
+ 
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index 492e87d09934d9abb356bcc386cea985fc477483..ed4536c88ed16f6ffb3f3374661ed6b8d248b555 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -506,6 +506,16 @@ impl MissGuard {
+         };
+         let _ = write_unit_weight(dir, weight_key, rss);
+     }
++
++    /// [`Self::record_compile_rss`], but keep a larger sample the unit has.
++    pub(crate) fn raise_compile_rss(&self, weight_key: &str) {
++        let (Some(dir), Some(rss)) = (self.weights_dir.as_ref(), peak_child_rss_bytes()) else {
++            return;
++        };
++        if read_weight(dir, weight_key).is_none_or(|peak| rss > peak) {
++            let _ = write_unit_weight(dir, weight_key, rss);
++        }
++    }
+ }
+ 
+ /// Ends the crate name in a [`weight_key`]. No crate or file name holds it.
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index b5dea8a46a42ff1c68a851a7296b25949f09be94..3a5661640bfe3b1d81cb242a89e816a8d2631544 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -250,13 +250,6 @@ fn reentered_after_deferred_compile(precompiled: bool, emitted_closure_waiting:
+     precompiled || emitted_closure_waiting
+ }
+ 
+-/// Active worktrees share compiler capacity even when they skip key lookup.
+-/// An explicit passthrough keeps its existing scheduling policy.
+-fn adaptive_lane_takes_permit(kind: crate::incremental_policy::LeaseKind) -> bool {
+-    use crate::incremental_policy::LeaseKind;
+-    matches!(kind, LeaseKind::Seed | LeaseKind::Active)
+-}
+-
+ /// Whether this unit is refused caching outright: the compiler's own refusal
+ /// list, or a codegen backend dylib kache will not replay. Either one also
+ /// keeps the unit off the managed-incremental fast path.
+@@ -4394,7 +4387,7 @@ fn run_parsed_rustc(
+     if let Some(source) = excluded_source {
+         tracing::debug!("rustc source excluded from cache: {}", source.display());
+         reset_adaptive_unit(adaptive_unit.as_ref());
+-        return passthrough_with_event(
++        return uncached_compile_with_event(
+             config,
+             args,
+             crate_name,
+@@ -4408,7 +4401,7 @@ fn run_parsed_rustc(
+     if let Some(reason) = user_bypass {
+         tracing::debug!("rustc invocation bypassed by user rule: {reason}");
+         reset_adaptive_unit(adaptive_unit.as_ref());
+-        return passthrough_with_event(
++        return uncached_compile_with_event(
+             config,
+             args,
+             crate_name,
+@@ -9054,7 +9047,7 @@ fn intentional_passthrough_with_event<R: Into<String>>(
+             key_record,
+         );
+     }
+-    passthrough_with_event(config, args, crate_name, root, start, reason, key_record)
++    uncached_compile_with_event(config, args, crate_name, root, start, reason, key_record)
+ }
+ 
+ /// Only a fresh dep-info file can identify observations in this attempt.
+@@ -9309,15 +9302,13 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+     let (mut compiler_args, seed_attempt) =
+         prepare_worktree_compiler_args(config, args, &mut lease);
+     let weight_key = scheduler::weight_key(crate_name, args);
+-    let permit = adaptive_lane_takes_permit(kind).then(|| {
+-        scheduler::begin_keyless_compile(
+-            &config.cache_dir,
+-            config.scheduler,
+-            &weight_key,
+-            args.invokes_linker(),
+-            config.test_lease.as_deref(),
+-        )
+-    });
++    let permit = scheduler::begin_keyless_compile(
++        &config.cache_dir,
++        config.scheduler,
++        &weight_key,
++        args.invokes_linker(),
++        config.test_lease.as_deref(),
++    );
+     let compile_start = std::time::Instant::now();
+     let mut compiler = RustcCompiler::new_for(args.invocation_env())
+         .with_base_dirs(config.base_dirs.clone())
+@@ -9379,11 +9370,15 @@ fn adaptive_incremental_with_event<R: Into<String>>(
+             native.execute_preserving_incremental(args, &compiler_args)
+         };
+     }
+-    // A small incremental edit must not lower the next full build's weight.
+-    if kind == crate::incremental_policy::LeaseKind::Seed
+-        && let (Some(permit), Ok(_)) = (&permit, &compile)
+-    {
+-        permit.record_compile_rss(&weight_key);
++    if compile.is_ok() {
++        use crate::incremental_policy::LeaseKind;
++        // A small incremental edit must not lower the next full build's
++        // weight. An uncached unit has no other sample, so it may raise its own.
++        match kind {
++            LeaseKind::Seed => permit.record_compile_rss(&weight_key),
++            LeaseKind::Immediate => permit.raise_compile_rss(&weight_key),
++            LeaseKind::Active => {}
++        }
+     }
+     drop(permit);
+     let result = match compile {
+@@ -9620,9 +9615,57 @@ fn passthrough_with_event<R: Into<String>>(
+     start: std::time::Instant,
+     reason: R,
+     key_record: KeyEventRecord,
++) -> Result<i32> {
++    let reason = reason.into();
++    let takes_permit = reason == "native runtime warmup";
++    run_passthrough(
++        config,
++        args,
++        crate_name,
++        root,
++        start,
++        reason,
++        takes_permit,
++        key_record,
++    )
++}
++
++/// Compile a unit the settings keep out of the cache, such as a test binary
++/// or a bypassed crate. It takes as much memory as a cached one, so it waits
++/// for a permit. The caller must not hold one.
++fn uncached_compile_with_event<R: Into<String>>(
++    config: &Config,
++    args: &RustcArgs,
++    crate_name: &str,
++    root: &str,
++    start: std::time::Instant,
++    reason: R,
++    key_record: KeyEventRecord,
++) -> Result<i32> {
++    run_passthrough(
++        config,
++        args,
++        crate_name,
++        root,
++        start,
++        reason.into(),
++        true,
++        key_record,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn run_passthrough(
++    config: &Config,
++    args: &RustcArgs,
++    crate_name: &str,
++    root: &str,
++    start: std::time::Instant,
++    reason: String,
++    takes_permit: bool,
++    key_record: KeyEventRecord,
+ ) -> Result<i32> {
+     if let Some(exit_code) = PRECOMPILED_EXIT.with(std::cell::Cell::get) {
+-        let reason = reason.into();
+         tracing::debug!("{crate_name}: compiled, not stored: {reason}");
+         let elapsed = start.elapsed().as_millis() as u64;
+         log_event(
+@@ -9635,8 +9678,7 @@ fn passthrough_with_event<R: Into<String>>(
+         print_progress(crate_name, EventResult::Skipped, elapsed, 0);
+         return Ok(exit_code);
+     }
+-    let reason = reason.into();
+-    let permit = (reason == "native runtime warmup").then(|| {
++    let permit = takes_permit.then(|| {
+         let weight_key = scheduler::weight_key(crate_name, args);
+         let permit = scheduler::begin_keyless_compile(
+             &config.cache_dir,
+@@ -9653,7 +9695,8 @@ fn passthrough_with_event<R: Into<String>>(
+         config.preserve_incremental,
+     )?;
+     if let Some((permit, weight_key)) = &permit {
+-        permit.record_compile_rss(weight_key);
++        // An early compile error must not lower the next build's weight.
++        permit.raise_compile_rss(weight_key);
+     }
+     drop(permit);
+     let elapsed = start.elapsed().as_millis() as u64;
+diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
+index 1449a1055b5445413313a43d7da2c1dee66e46a8..aa8b209fdf01e5cf954c19ad1b7e9e8b949c2034 100644
+--- a/src/wrapper/tests.rs
++++ b/src/wrapper/tests.rs
+@@ -7163,12 +7163,7 @@ printf 'state' > "$incremental/state.bin"
+ 
+ #[cfg(unix)]
+ #[test]
+-fn adaptive_compiles_take_slots_but_only_seeds_record_weight() {
+-    use crate::incremental_policy::LeaseKind;
+-    assert!(adaptive_lane_takes_permit(LeaseKind::Seed));
+-    assert!(adaptive_lane_takes_permit(LeaseKind::Active));
+-    assert!(!adaptive_lane_takes_permit(LeaseKind::Immediate));
+-
++fn adaptive_compiles_take_slots_and_edits_never_lower_a_weight() {
+     let dir = tempfile::tempdir().unwrap();
+     let deps = dir.path().join("target/debug/deps");
+     let incremental = dir.path().join("target/debug/incremental");
+@@ -7239,8 +7234,15 @@ done
+         )
+     };
+ 
++    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
+     assert_eq!(compile(unit.try_immediate().unwrap()), 0);
+-    assert_eq!(recorded_weights(), 0, "the immediate lane took a slot");
++    assert!(std::fs::read_dir(&permits).unwrap().next().is_some());
++    assert_eq!(
++        recorded_weights(),
++        2,
++        "an uncached unit has no other sample"
++    );
++    std::fs::remove_dir_all(&weights).unwrap();
+ 
+     assert!(unit.observe_build(&key("first"), &fields("source-a")));
+     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
+@@ -7257,9 +7259,9 @@ done
+         std::fs::write(entry.unwrap().path(), "1073741824").unwrap();
+     }
+     assert_eq!(compile(unit.try_active().unwrap()), 0);
++    assert_eq!(compile(unit.try_immediate().unwrap()), 0);
+     assert_eq!(samples(), ["1073741824", "1073741824"]);
+ 
+-    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
+     std::fs::remove_dir_all(&permits).unwrap();
+     std::fs::remove_dir_all(&weights).unwrap();
+     assert_eq!(compile(unit.try_active().unwrap()), 0);
+@@ -15503,3 +15505,35 @@ fn only_an_automatic_donor_search_reads_the_seed_store() {
+     assert!(!reads_seed_store(false, false));
+     assert!(!reads_seed_store(false, true));
+ }
++
++#[cfg(unix)]
++#[test]
++fn a_unit_kept_out_of_the_cache_still_waits_for_a_permit() {
++    let dir = tempfile::tempdir().unwrap();
++    let rustc = dir.path().join("rustc");
++    kache_fs::testutil::write_executable(&rustc, "#!/bin/sh\nexit 0\n");
++    let args = RustcArgs::parse(&[
++        rustc.display().to_string(),
++        "--crate-name".to_string(),
++        "game".to_string(),
++        "--crate-type".to_string(),
++        "staticlib".to_string(),
++        "lib.rs".to_string(),
++    ])
++    .unwrap();
++    let config = test_config(dir.path().join("cache"));
++    let scheduler = crate::scheduler::scheduler_root(&config.cache_dir);
++    let started = std::time::Instant::now();
++    let root = dir.path().display().to_string();
++
++    let key_record = KeyEventRecord::default();
++    passthrough_with_event(&config, &args, "game", &root, started, "query", key_record).unwrap();
++    assert!(!scheduler.exists(), "a plain passthrough took a slot");
++
++    let key_record = KeyEventRecord::default();
++    uncached_compile_with_event(&config, &args, "game", &root, started, "bypass", key_record)
++        .unwrap();
++    let entries = |name: &str| std::fs::read_dir(scheduler.join(name)).unwrap().count();
++    assert_ne!(entries("permits"), 0);
++    assert_eq!(entries("weights"), 2, "the unit and its crate");
++}

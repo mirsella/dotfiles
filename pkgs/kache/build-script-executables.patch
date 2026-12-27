@@ -1,8 +1,8 @@
 diff --git a/src/build_script.rs b/src/build_script.rs
-index 39388750..ba8ac3f0 100644
+index 145f0502bcbe555c29dfed674dfbdcf9dc67a81a..21805a5214c7eace8a788a4363ae7f3e9e670e3e 100644
 --- a/src/build_script.rs
 +++ b/src/build_script.rs
-@@ -141,15 +141,19 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
+@@ -144,15 +144,19 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
      build_script_output_for(args, std::env::var_os("CARGO_BIN_NAME").is_some())
  }
  
@@ -30,7 +30,7 @@ index 39388750..ba8ac3f0 100644
  
  /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index f88e4d86..b7c1c464 100644
+index 3a5661640bfe3b1d81cb242a89e816a8d2631544..56758fa2f6dee662b286db7615ddd55dceeafe41 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
 @@ -226,9 +226,14 @@ where
@@ -51,10 +51,10 @@ index f88e4d86..b7c1c464 100644
  
  /// Whether the pre-key incremental lanes may run. Never on a re-entry after a
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index 4390c703..52171d88 100644
+index aa8b209fdf01e5cf954c19ad1b7e9e8b949c2034..a5ec24687d7aeb5b2f30ed180a0d6d76cd278237 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -14841,6 +14841,50 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
+@@ -15369,6 +15369,50 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
      }
  }
  

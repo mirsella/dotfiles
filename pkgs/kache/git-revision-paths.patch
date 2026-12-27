@@ -1,0 +1,794 @@
+diff --git a/docs/how-it-works/build-scripts.mdx b/docs/how-it-works/build-scripts.mdx
+index 2c4de55b5e315a4094c1030d3ca5242694eb16d0..aa00fc9a958693c1b9d3ed75662fa118067efeb9 100644
+--- a/docs/how-it-works/build-scripts.mdx
++++ b/docs/how-it-works/build-scripts.mdx
+@@ -73,7 +73,7 @@ member timestamps change between identical builds, see
+ Kache reuses Cargo's own rule for when a build script must rerun. A recorded run
+ is restored only when all of these match:
+ 
+-- the script binary's content hash;
++- the script binary's content hash and, for a git dependency, its revision;
+ - the values of these variables: `CARGO_CFG_*`, `CARGO_FEATURE_*`,
+   `CARGO_PKG_*`, `DEP_*`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_MANIFEST_DIR`,
+   `CARGO_MANIFEST_LINKS`, `CARGO_MANIFEST_PATH`, `TARGET`, `HOST`, `PROFILE`,
+diff --git a/docs/how-it-works/cache-key.mdx b/docs/how-it-works/cache-key.mdx
+index 06e4875e0f9f85dfb96e213c74ce5d858712ef82..49af93fbdc428755a6401dc98d9f07f28ea9f677 100644
+--- a/docs/how-it-works/cache-key.mdx
++++ b/docs/how-it-works/cache-key.mdx
+@@ -278,6 +278,8 @@ Source files under Cargo's profile directory, such as the code a build script ge
+ 
+ The current directory, the workspace, the target and profile directories, and `KACHE_BASE_DIR` are matched in the spelling they were given as well as in their normal absolute form. On Windows, Cargo joins a `build.build-dir` written with `/` to its own `\` layout, so a generated source can spell its root with both separators, as in `D:/build\debug\build\<pkg>-<hash>\out/gen.rs`. Such a source maps to the profile directory in the key, in compiled output and in stored dep-info alike.
+ 
++Cargo unpacks each revision of a git dependency into its own directory. For a package below the root of such a checkout, Kache leaves the revision out of the paths and keys the content instead: every file in the package's directory and its `OUT_DIR`, and each `Cargo.toml` from the package up to the root of the checkout. A new revision of a repository with many packages then compiles only the packages that changed and the ones that depend on them. Compiled output names these files under `/kache/.cargo/git/checkouts/<repository>/any`. The revision stays in the key for a package at the root of its repository, for one Kache cannot read in full, and when the crate reads `CARGO_MANIFEST_DIR` through `env!`. A dependency named by `rev` or `tag` compiles again when that name changes, because Cargo gives it another crate identity. A proc macro that reads a file elsewhere in the repository without telling rustc is not noticed, as in a workspace crate (see [Inputs the compiler does not report](#inputs-the-compiler-does-not-report)).
++
+ Do not choose an overly broad base directory. Normalization merges path identities, so two different inputs must not map to the same sentinel.
+ 
+ Disable Rust path normalization for a local profiling or debugging session:
+@@ -315,8 +317,8 @@ library that a link or a metadata-only output reads is the exception, described
+ A `#[link(kind = "static")]` attribute can bundle an archive from another
+ `-L` directory without a `-l` flag, so the key does not cover its contents.
+ Kache checks each rlib before storing it and leaves one that carries such an
+-archive uncached. Archives inside a Cargo registry package or git checkout are
+-exempt, because the path in the key names their version.
++archive uncached. Archives inside a Cargo registry package or another crate's
++git checkout are exempt, because the path in the key names their version.
+ 
+ A unit that links a Microsoft COFF library it can read (both linker indexes,
+ recognized object machines), test binaries included, keys it by its content
+@@ -358,7 +360,7 @@ Linux workspace paths use `/proc/self/cwd` when possible, so running the debugge
+ 
+ Generated sources under Cargo's profile directory appear under `/kache/profile` on every platform. Map that prefix to the profile you debug, for example `set substitute-path /kache/profile /absolute/path/to/target/debug`.
+ 
+-Crates from the registry or Git appear under `/kache/.cargo` on every platform. Map that prefix to your Cargo home the same way, for example `set substitute-path /kache/.cargo /absolute/path/to/.cargo`, to step into them.
++Crates from the registry or Git appear under `/kache/.cargo` on every platform. Map that prefix to your Cargo home the same way, for example `set substitute-path /kache/.cargo /absolute/path/to/.cargo`, to step into them. A path that ends its checkout directory in `any` stands for the revision in your `Cargo.lock`.
+ 
+ ## Inputs the compiler does not report
+ 
+diff --git a/src/build_script.rs b/src/build_script.rs
+index 21805a5214c7eace8a788a4363ae7f3e9e670e3e..72d4923ba02aa84b7cbb73ec6ef0900ba8a674e2 100644
+--- a/src/build_script.rs
++++ b/src/build_script.rs
+@@ -663,7 +663,7 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
+     // Same directory as the local store, or unset: no second store, and the
+     // lookup below is the local one this function has always done.
+     let readonly = crate::wrapper::open_readonly_store(&config, options);
+-    let binary_hash = stored_binary_hash(real)?;
++    let binary_hash = environment.bind_git_revision(stored_binary_hash(real)?);
+     let run = Run {
+         config,
+         store,
+@@ -1193,6 +1193,32 @@ impl Environment {
+         String::from_utf8_lossy(&self.denormalize(text.as_bytes())).into_owned()
+     }
+ 
++    /// `binary_hash`, bound to the revision when the package is in one of
++    /// Cargo's git checkouts.
++    ///
++    /// A script can read files it does not declare, as `cc` does. Another
++    /// revision may change only those: compiled code leaves its revision out
++    /// of the paths, so the script itself would stay the same.
++    fn bind_git_revision(&self, binary_hash: String) -> String {
++        let revision = self.mappings.iter().find_map(|(root, placeholder)| {
++            let checkouts = (*placeholder == "${KACHE_CARGO_HOME}")
++                .then(|| root.join("git").join("checkouts"))?;
++            let package = self.manifest_dir.strip_prefix(checkouts).ok()?;
++            Some(package.components().take(2).collect::<PathBuf>())
++        });
++        let Some(revision) = revision else {
++            return binary_hash;
++        };
++        let mut hasher = blake3::Hasher::new();
++        fold(&mut hasher, "binary", binary_hash.as_bytes());
++        fold(
++            &mut hasher,
++            "git_revision",
++            revision.as_os_str().as_encoded_bytes(),
++        );
++        hasher.finalize().to_hex().to_string()
++    }
++
+     /// Whether `path` is inside this run's target directory, in any spelling.
+     fn within_target_dir(&self, path: &Path) -> bool {
+         self.mappings.iter().any(|(root, placeholder)| {
+@@ -5645,6 +5671,28 @@ mod tests {
+         assert_ne!(hermetic_a, hermetic_b, "the script reads each spelling");
+     }
+ 
++    /// A script's undeclared inputs change with the revision, not with the
++    /// worktree or Cargo home that builds it.
++    #[test]
++    fn a_git_package_runs_its_script_once_per_revision() {
++        let dir = tempfile::tempdir().unwrap();
++        let bound = |worktree: &str, home: &str, package: &str| {
++            let home = dir.path().join(home);
++            package_environment(&dir.path().join(worktree), &home, &home.join(package))
++                .bind_git_revision("script".to_string())
++        };
++        let first = bound("a", "cargo", "git/checkouts/engine-1/1111111/crates/x");
++        assert_eq!(
++            first,
++            bound("b", "home", "git/checkouts/engine-1/1111111/crates/x")
++        );
++        assert_ne!(
++            first,
++            bound("a", "cargo", "git/checkouts/engine-1/2222222/crates/x")
++        );
++        assert_eq!(bound("a", "cargo", "registry/src/x-1.0.0"), "script");
++    }
++
+     /// Only the registry sources and Git checkouts of the Cargo home count,
+     /// in either spelling of the home, and the same names below another root
+     /// do not.
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index c84eac8b60b0537117b755e3bb00e39b47f5a28c..c222c59689c71039317be160d6365890e627c6a9 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -1368,6 +1368,62 @@ fn crate_tree_digest_in(
+     tree_digest(roots, file_hasher, CRATE_TREE_MAX_ENTRIES)
+ }
+ 
++/// Key the content of a git package whose paths leave out the revision
++/// ([`PathNormalizer::with_git_checkout`]).
++///
++/// The revision in a path vouches for everything in the checkout. Without it
++/// the key holds what a proc macro of the unit can read and rustc does not
++/// report: the package, its `OUT_DIR`, and the manifests above the package
++/// that it may inherit from.
++/// Where that cannot be read, the checkout's path goes in instead, and the
++/// entry stays with its revision.
++fn fold_git_package<H: KeyFold>(
++    hasher: &mut H,
++    checkout: &crate::path_normalizer::GitCheckout,
++    file_hasher: &FileHasher<'_>,
++) {
++    fold_field(hasher, b"git_package.v1:", checkout.repository.as_bytes());
++    match git_package_digest(checkout, file_hasher) {
++        Some(digest) => fold_field(hasher, b"git_package_digest:", digest.as_bytes()),
++        None => fold_field(
++            hasher,
++            b"git_checkout:",
++            &env_os_key_bytes(checkout.root.as_os_str()),
++        ),
++    }
++}
++
++fn git_package_digest(
++    checkout: &crate::path_normalizer::GitCheckout,
++    file_hasher: &FileHasher<'_>,
++) -> Option<String> {
++    let mut roots = vec![TreeRoot::new(
++        checkout.package.clone(),
++        b"manifest_dir",
++        MANIFEST_DIR_SKIPPED,
++    )];
++    let env = &file_hasher.invocation_env;
++    if let Some(out_dir) = env.var_os("OUT_DIR") {
++        roots.push(TreeRoot::new(
++            env.resolve(Path::new(&out_dir))?,
++            b"out_dir",
++            &[],
++        ));
++    }
++    let mut digest = tree_digest(roots, file_hasher, CRATE_TREE_MAX_ENTRIES)?;
++    for directory in checkout.package.ancestors().skip(1) {
++        let manifest = directory.join("Cargo.toml");
++        digest.push('\n');
++        if manifest.try_exists().ok()? {
++            digest.push_str(&file_hasher.hash(&manifest).ok()?);
++        }
++        if directory == checkout.root {
++            return Some(digest);
++        }
++    }
++    None
++}
++
+ /// Names the tree guard skips directly under the crate directory. A build
+ /// directory or a git checkout there is not what a macro reads, and `target`
+ /// in particular is rewritten by the build this key belongs to. `OUT_DIR`
+@@ -4690,6 +4746,9 @@ fn compute_key_into(
+ 
+     // ── Group A: source files + env deps (from dep-info pre-pass) ──
+     hasher.set_group("sources");
++    if let Some(checkout) = path_normalizer.git_checkout() {
++        fold_git_package(&mut hasher, checkout, file_hasher);
++    }
+     if let Some(dep_info) = &dep_info {
+         // A source is identified by its stable normalized path and bytes.
+         // Hashing only a sorted content multiset lets swapping modules/assets
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index 5e463a421d6b436ae64a6d2358c56034e59b2bdd..3563b80026439f10f621adc2d9387284c02fba77 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -22091,6 +22091,155 @@ fn key_matrix_manifest_dir_runtime_env_path_changes_key_across_workspaces() {
+     );
+ }
+ 
++/// Two revisions of one git repository in Cargo's checkout directory, and the
++/// key and remap arguments of a package in them.
++#[cfg(unix)]
++struct GitRevisions {
++    _dir: tempfile::TempDir,
++    cargo_home: PathBuf,
++}
++
++#[cfg(unix)]
++impl GitRevisions {
++    const REVISIONS: [&str; 2] = ["1111111", "2222222"];
++
++    fn new() -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let cargo_home = dir.path().canonicalize().unwrap().join("cargo");
++        let revisions = Self {
++            _dir: dir,
++            cargo_home,
++        };
++        for revision in Self::REVISIONS {
++            revisions.write(revision, "Cargo.toml", "[workspace]\n");
++            revisions.write(revision, "src/lib.rs", "pub fn root() {}\n");
++            revisions.write(revision, "crates/ptr/Cargo.toml", "[package]\n");
++            revisions.write(revision, "crates/ptr/src/lib.rs", "pub fn value() {}\n");
++            revisions.write(revision, "crates/ptr/schema.txt", "one\n");
++        }
++        revisions
++    }
++
++    fn checkout(&self, revision: &str) -> PathBuf {
++        self.cargo_home
++            .join("git/checkouts/engine-0123456789abcdef")
++            .join(revision)
++    }
++
++    fn write(&self, revision: &str, file: &str, text: &str) {
++        let path = self.checkout(revision).join(file);
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        std::fs::write(path, text).unwrap();
++    }
++
++    fn compile(&self, revision: &str, package: &str) -> (String, Vec<String>) {
++        let package = self.checkout(revision).join(package);
++        let source = package.join("src/lib.rs");
++        let env = client_invocation(
++            &package,
++            &[
++                ("CARGO_HOME", Some(self.cargo_home.as_os_str())),
++                ("CARGO_MANIFEST_DIR", Some(package.as_os_str())),
++                ("OUT_DIR", None),
++            ],
++        );
++        let argv = [
++            "rustc".to_string(),
++            "--crate-name=ptr".to_string(),
++            "--crate-type=rlib".to_string(),
++            source.display().to_string(),
++        ];
++        let args = RustcArgs::parse_for(&argv, &env).unwrap();
++        provide_dep_info(
++            DepInfo {
++                source_files: vec![source],
++                env_deps: vec![],
++            },
++            None,
++        );
++        let hasher = FileHasher::new().with_invocation_env(&env);
++        let normalizer =
++            PathNormalizer::from_invocation(Some(&package), &env).with_git_checkout(&env);
++        let key_env = KeyEnv::from_invocation(&env);
++        let key = compute_cache_key(&args, &hasher, &normalizer, &key_env).unwrap();
++        (key, normalizer.remap_args())
++    }
++
++    fn keys(&self, package: &str) -> [String; 2] {
++        Self::REVISIONS.map(|revision| self.compile(revision, package).0)
++    }
++}
++
++#[cfg(unix)]
++#[test]
++fn an_unchanged_git_package_keeps_its_key_across_revisions() {
++    let _lock = key_test_lock();
++    if !rustc_available() {
++        return;
++    }
++    let revisions = GitRevisions::new();
++    let [first, second] = revisions.keys("crates/ptr");
++    assert_eq!(first, second);
++    for revision in GitRevisions::REVISIONS {
++        let checkout = revisions.checkout(revision).display().to_string();
++        let (_, remaps) = revisions.compile(revision, "crates/ptr");
++        assert_eq!(
++            remaps.iter().rfind(|remap| remap.contains(&checkout)),
++            Some(&format!(
++                "--remap-path-prefix={checkout}=/kache/.cargo/git/checkouts/engine-0123456789abcdef/any"
++            )),
++            "the last matching remap wins in rustc: {remaps:?}"
++        );
++    }
++}
++
++#[cfg(unix)]
++#[test]
++fn a_git_package_is_keyed_by_every_file_its_macros_can_read() {
++    let _lock = key_test_lock();
++    if !rustc_available() {
++        return;
++    }
++    for (file, text) in [
++        ("crates/ptr/src/lib.rs", "pub fn other() {}\n"),
++        ("crates/ptr/schema.txt", "two\n"),
++        ("crates/ptr/new.txt", "new\n"),
++        ("crates/ptr/Cargo.toml", "[package]\nedition = \"2021\"\n"),
++        ("crates/Cargo.toml", "[workspace]\n"),
++        ("Cargo.toml", "[workspace]\nresolver = \"2\"\n"),
++    ] {
++        let revisions = GitRevisions::new();
++        revisions.write("2222222", file, text);
++        let [first, second] = revisions.keys("crates/ptr");
++        assert_ne!(first, second, "{file} differs between the revisions");
++    }
++
++    let revisions = GitRevisions::new();
++    revisions.write("2222222", "crates/other/src/lib.rs", "pub fn other() {}\n");
++    let [first, second] = revisions.keys("crates/ptr");
++    assert_eq!(first, second, "another package of the repository changed");
++}
++
++#[cfg(unix)]
++#[test]
++fn a_git_package_that_cannot_be_read_in_full_keeps_its_revision() {
++    let _lock = key_test_lock();
++    if !rustc_available() {
++        return;
++    }
++    // The package at the root owns the whole repository.
++    let revisions = GitRevisions::new();
++    let [first, second] = revisions.keys("");
++    assert_ne!(first, second);
++
++    for revision in GitRevisions::REVISIONS {
++        // A directory where a manifest belongs cannot be hashed.
++        std::fs::create_dir(revisions.checkout(revision).join("crates/Cargo.toml")).unwrap();
++    }
++    let [first, second] = revisions.keys("crates/ptr");
++    assert_ne!(first, second);
++}
++
+ #[test]
+ fn key_matrix_out_dir_include_pattern_stays_stable_across_workspaces() {
+     let _lock = key_test_lock();
+diff --git a/src/compiler/rustc.rs b/src/compiler/rustc.rs
+index daad80074ddf3704e38915e6932b66d5b1d1f44b..4971362b00b7924ca5724dbd48580a1a7a1f743c 100644
+--- a/src/compiler/rustc.rs
++++ b/src/compiler/rustc.rs
+@@ -275,6 +275,7 @@ impl RustcCompiler {
+             parsed.path_normalization_root(),
+             &self.invocation_env,
+         )
++        .with_git_checkout(&self.invocation_env)
+         .with_target_dir(parsed.target_dir().as_deref())
+         .with_profile_dir(parsed.profile_dir().as_deref())
+         .with_base_dirs(&self.base_dirs)
+diff --git a/src/embedded_checkout.rs b/src/embedded_checkout.rs
+index 44b4d01592faab7bc2d487776c1f1889f7c32e38..c1523dc7191f3a192d201aaeb08d5a0b610bb028 100644
+--- a/src/embedded_checkout.rs
++++ b/src/embedded_checkout.rs
+@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
+ 
+ use crate::args::RustcArgs;
+ use crate::compiler::{ArtifactKind, ArtifactSet};
++use crate::path_normalizer::GitCheckout;
+ 
+ /// Bytes read from an artifact at a time.
+ const CHUNK: usize = 1 << 20;
+@@ -187,7 +188,13 @@ impl Checkout {
+             return None;
+         }
+         let manifest = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
+-        let root = args.path_normalization_root();
++        // The key leaves out the revision of a git package, so the whole
++        // checkout counts, not only the package.
++        let git = GitCheckout::of(args.invocation_env());
++        let root = match &git {
++            Some(checkout) => Some(checkout.root.as_path()),
++            None => args.path_normalization_root(),
++        };
+         let spellings = checkout_spellings(Path::new(&manifest), root);
+         // Keep the manifest and root distinct even when their normalized
+         // spellings overlap. A retargeted symlink changes the canonical form.
+@@ -711,6 +718,30 @@ mod tests {
+         assert_ne!(identity("/w/a", "/x/y"), identity("/w/a/x", "/y"));
+     }
+ 
++    /// A macro can embed a path beside its package. The next revision shares
++    /// the key, so such an output has to stay with its own.
++    #[test]
++    fn a_git_package_naming_its_checkout_outside_the_package_is_found() {
++        let dir = tempfile::tempdir().unwrap();
++        let home = dir.path().canonicalize().unwrap().join("cargo");
++        let checkout = home.join("git/checkouts/engine-1/1111111");
++        let package = checkout.join("crates/x");
++        let env = kache_config::invocation::InvocationEnv::from_parts(
++            [
++                ("CARGO_HOME", home.as_os_str()),
++                ("CARGO_MANIFEST_DIR", package.as_os_str()),
++            ],
++            Some(package.clone()),
++            None,
++            dir.path().to_path_buf(),
++        );
++        let args = RustcArgs::parse_for(&["rustc".into(), "src/lib.rs".into()], &env).unwrap();
++        let output = dir.path().join("libx.rlib");
++        std::fs::write(&output, checkout.join("assets").to_str().unwrap()).unwrap();
++        let set = ArtifactSet::new(vec![artifact(&output, ArtifactKind::Library)]);
++        assert!(embedded_checkout(&args, &set, false).unwrap().is_some());
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn retargeting_a_checkout_symlink_changes_the_bound_key() {
+diff --git a/src/key_inputs.rs b/src/key_inputs.rs
+index aaacdade532c7a8b81441cbc781793ac0aa05907..0dd2ae3b225bcf716768273a4488b229681c4d3b 100644
+--- a/src/key_inputs.rs
++++ b/src/key_inputs.rs
+@@ -102,6 +102,7 @@ pub(crate) fn invocation_inputs(
+     // Same rule set the cache key builds, except the rust-src rule: that one
+     // reads the compiler's sysroot and commit, which means running rustc.
+     let normalizer = PathNormalizer::from_invocation(args.path_normalization_root(), env)
++        .with_git_checkout(env)
+         .with_target_dir(args.target_dir().as_deref())
+         .with_profile_dir(args.profile_dir().as_deref())
+         .with_base_dirs(base_dirs);
+diff --git a/src/path_normalizer.rs b/src/path_normalizer.rs
+index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835b0a51811 100644
+--- a/src/path_normalizer.rs
++++ b/src/path_normalizer.rs
+@@ -192,6 +192,55 @@ pub struct PathNormalizer {
+     /// path-only cache-key normalization. See
+     /// [`crate::config::Config::path_only_env_vars`].
+     path_only_env_vars: Vec<String>,
++    /// The Cargo git checkout this unit is compiled from, when its revision is
++    /// left out of the paths ([`PathNormalizer::with_git_checkout`]).
++    git_checkout: Option<GitCheckout>,
++}
++
++/// Key sentinel of the unit's own Cargo git checkout.
++const GIT_CHECKOUT_SENTINEL: &str = "<GIT_CHECKOUT>";
++
++/// A Cargo git checkout, `<CARGO_HOME>/git/checkouts/<repository>/<revision>`,
++/// and the package in it that a unit compiles.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct GitCheckout {
++    pub(crate) root: PathBuf,
++    /// Cargo's directory for the repository: its name and a hash of its URL.
++    pub(crate) repository: String,
++    pub(crate) package: PathBuf,
++}
++
++impl GitCheckout {
++    /// The checkout holding this invocation's package, when the package is
++    /// below the checkout's root. A package at the root owns the whole
++    /// repository, which changes with nearly every revision.
++    pub(crate) fn of(env: &crate::invocation::InvocationEnv) -> Option<Self> {
++        let package = env.resolve(Path::new(&env.var_os("CARGO_MANIFEST_DIR")?))?;
++        let checkouts = cargo_home(env)?.join("git").join("checkouts");
++        let mut parts = package.strip_prefix(&checkouts).ok()?.components();
++        let (
++            Some(std::path::Component::Normal(repository)),
++            Some(std::path::Component::Normal(revision)),
++            Some(std::path::Component::Normal(_)),
++        ) = (parts.next(), parts.next(), parts.next())
++        else {
++            return None;
++        };
++        Some(Self {
++            root: checkouts.join(repository).join(revision),
++            repository: repository.to_str()?.to_string(),
++            package,
++        })
++    }
++}
++
++/// `CARGO_HOME`, or its default of `$HOME/.cargo`.
++fn cargo_home(env: &crate::invocation::InvocationEnv) -> Option<PathBuf> {
++    env.var_os("CARGO_HOME")
++        .map(PathBuf::from)
++        .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
++        .and_then(|path| env.resolve(&path))
++        .filter(|path| path.is_absolute())
+ }
+ 
+ impl PathNormalizer {
+@@ -290,12 +339,7 @@ impl PathNormalizer {
+ 
+         // CARGO_HOME defaults to $HOME/.cargo if not set; honor that
+         // so users with the default layout still get the substitution.
+-        let cargo_home = env
+-            .var_os("CARGO_HOME")
+-            .map(PathBuf::from)
+-            .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
+-            .and_then(|path| resolve(&path));
+-        push_rule_spellings(&mut rules, cargo_home, "<CARGO_HOME>");
++        push_rule_spellings(&mut rules, cargo_home(env), "<CARGO_HOME>");
+ 
+         // Same default-fallback story for RUSTUP_HOME. rustup paths
+         // appear in -L flags and toolchain refs — without this rule,
+@@ -352,6 +396,7 @@ impl PathNormalizer {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots,
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         }
+     }
+ 
+@@ -362,6 +407,45 @@ impl PathNormalizer {
+         self
+     }
+ 
++    /// Leave the revision out of the paths of the unit's own git checkout.
++    ///
++    /// Cargo unpacks every revision of a git dependency into a directory of
++    /// its own, so one commit in a repository of many packages moves all of
++    /// them, and each would compile again although its files are the same.
++    /// Mapping the checkout to one root, in the key and in the remap target
++    /// alike, lets an unchanged package keep its entry.
++    ///
++    /// The revision also vouched for files a proc macro reads without telling
++    /// rustc, so [`crate::cache_key`] keys the package's content for a unit
++    /// under this rule. `CARGO_MANIFEST_DIR` read through `env!` keeps its
++    /// value in the key. Other crates' checkouts keep their revision.
++    pub(crate) fn with_git_checkout(mut self, env: &crate::invocation::InvocationEnv) -> Self {
++        let Some(checkout) = GitCheckout::of(env) else {
++            return self;
++        };
++        let mut checkout_rules = Vec::new();
++        push_path_rule_aliases_to(
++            &mut checkout_rules,
++            &mut self.source_restore_roots,
++            &checkout.root,
++            GIT_CHECKOUT_SENTINEL,
++            GIT_CHECKOUT_SENTINEL,
++            &format!("/kache/.cargo/git/checkouts/{}/any", checkout.repository),
++        );
++        // Ahead of the cwd and `<CARGO_HOME>`, as in `flag_emit_rank`.
++        checkout_rules.append(&mut self.rules);
++        self.rules = checkout_rules;
++        let mut seen = std::collections::HashSet::new();
++        self.rules.retain(|rule| seen.insert(rule.prefix.clone()));
++        self.git_checkout = Some(checkout);
++        self
++    }
++
++    /// The checkout [`Self::with_git_checkout`] found for this unit.
++    pub(crate) fn git_checkout(&self) -> Option<&GitCheckout> {
++        self.git_checkout.as_ref()
++    }
++
+     /// Add Cargo's effective target directory derived from the rustc argv.
+     ///
+     /// `CARGO_TARGET_DIR` is often unset, especially for Cargo's default
+@@ -546,6 +630,7 @@ impl PathNormalizer {
+             "<CWD>",
+             "<WORKSPACE>",
+             "<TARGET>",
++            GIT_CHECKOUT_SENTINEL,
+             "<CARGO_HOME>",
+             "<BASE_DIR>",
+             "<RUSTUP_HOME>",
+@@ -738,6 +823,7 @@ impl PathNormalizer {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         }
+     }
+ 
+@@ -1142,7 +1228,9 @@ fn flag_emit_rank(key_sentinel: &str) -> u8 {
+         "<WORKSPACE>" => 4,
+         "<BASE_DIR>" => 5,
+         "<CARGO_HOME>" => 6,
+-        "<RUST_SRC>" => 7,
++        // Neither root lies inside the other. The checkout is inside
++        // CARGO_HOME, and the cwd of its units is inside the checkout.
++        GIT_CHECKOUT_SENTINEL | "<RUST_SRC>" => 7,
+         // Unknown sentinel: mid-rank so a future addition still emits, and its
+         // author is nudged to place it explicitly.
+         _ => 4,
+@@ -1302,6 +1390,7 @@ fn depinfo_sentinel_for_source(source_sentinel: &str) -> Option<String> {
+             "<WORKSPACE>" => "__kache_workspace__/",
+             "<TARGET>" => "__kache_target_rule__/",
+             "<CARGO_HOME>" => "__kache_cargo_home__/",
++            GIT_CHECKOUT_SENTINEL => "__kache_git_checkout__/",
+             "<BASE_DIR>" => "__kache_base_dir__/",
+             "<RUSTUP_HOME>" => "__kache_rustup_home__/",
+             "<HOME>" => "__kache_home__/",
+@@ -1573,34 +1662,38 @@ fn push_rule_spellings(rules: &mut Vec<Rule>, path: Option<PathBuf>, sentinel: &
+     }
+ }
+ 
+-fn push_rule_with_variants_source(
++/// Add lexical and canonical spellings for one automatic source root.
++///
++/// Cargo can pass a lexical root while proc macros canonicalize included
++/// files (`/var` versus `/private/var` on macOS, plain versus `\\?\` on
++/// Windows). Every spelling maps to the same source identity/remap target and
++/// is exposed through [`PathNormalizer::depinfo_source_roots`].
++fn push_path_rule_aliases(
+     rules: &mut Vec<Rule>,
+-    prefix: Option<String>,
++    source_restore_roots: &mut Vec<(String, PathBuf)>,
++    path: &Path,
+     sentinel: &str,
+     source_sentinel: &str,
+ ) {
+-    let flag_target = flag_target_for(sentinel);
+-    push_rule_with_variants_target_and_source(
++    push_path_rule_aliases_to(
+         rules,
+-        prefix,
++        source_restore_roots,
++        path,
+         sentinel,
+         source_sentinel,
+-        &flag_target,
++        &flag_target_for(sentinel),
+     );
+ }
+ 
+-/// Add lexical and canonical spellings for one automatic source root.
+-///
+-/// Cargo can pass a lexical root while proc macros canonicalize included
+-/// files (`/var` versus `/private/var` on macOS, plain versus `\\?\` on
+-/// Windows). Every spelling maps to the same source identity/remap target and
+-/// is exposed through [`PathNormalizer::depinfo_source_roots`].
+-fn push_path_rule_aliases(
++/// As [`push_path_rule_aliases`], for a root whose remap target the sentinel
++/// alone does not give.
++fn push_path_rule_aliases_to(
+     rules: &mut Vec<Rule>,
+     source_restore_roots: &mut Vec<(String, PathBuf)>,
+     path: &Path,
+     sentinel: &str,
+     source_sentinel: &str,
++    flag_target: &str,
+ ) {
+     let lexical = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+     source_restore_roots.push((source_sentinel.to_string(), lexical.clone()));
+@@ -1619,7 +1712,13 @@ fn push_path_rule_aliases(
+     spellings.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+     spellings.dedup();
+     for prefix in spellings {
+-        push_rule_with_variants_source(rules, Some(prefix), sentinel, source_sentinel);
++        push_rule_with_variants_target_and_source(
++            rules,
++            Some(prefix),
++            sentinel,
++            source_sentinel,
++            flag_target,
++        );
+     }
+ }
+ 
+@@ -2150,6 +2249,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         assert_eq!(n.normalize("hello world"), "hello world");
+     }
+@@ -2349,6 +2449,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         assert!(n.remap_args().is_empty());
+     }
+@@ -2473,6 +2574,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: vec![("<WORKSPACE>".to_string(), dir.path().join("elsewhere"))],
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         assert_eq!(
+             n.diagnostic_roots(),
+@@ -2495,6 +2597,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         }
+         .with_base_dirs(&[foreign.to_string()]);
+         assert!(n.raw_prefixes().any(|prefix| prefix == foreign));
+@@ -2619,6 +2722,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+ 
+         let input = format!("{short}\\src\\main.rs");
+@@ -2669,6 +2773,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+ 
+         // On unix only the canonical form is in the rule set, so
+@@ -2734,6 +2839,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         })
+         .into_iter()
+         .collect();
+@@ -2833,6 +2939,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         }
+     }
+ 
+@@ -3163,6 +3270,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         let args = n.remap_args();
+         // 4 variants, all mapping to the CARGO_HOME target (/kache/.cargo).
+@@ -3682,6 +3790,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots,
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         let relative = source.strip_prefix(&base).unwrap().to_string_lossy();
+         assert_eq!(
+@@ -3742,6 +3851,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots,
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+         let canonical_source = source.canonicalize().unwrap();
+         assert_eq!(
+@@ -3947,6 +4057,7 @@ mod tests {
+                 ("<TARGET>".to_string(), designated.clone()),
+             ],
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+ 
+         let target_root = normalizer
+@@ -4018,6 +4129,7 @@ mod tests {
+             configured_source_root_groups: Vec::new(),
+             source_restore_roots: Vec::new(),
+             path_only_env_vars: Vec::new(),
++            git_checkout: None,
+         };
+ 
+         assert_eq!(
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index 56758fa2f6dee662b286db7615ddd55dceeafe41..8c094c3b0161fa5dd7a641c592caca528930acc4 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -6025,6 +6025,7 @@ fn configured_rustc_depinfo_roots(
+     env: &crate::invocation::InvocationEnv,
+ ) -> Vec<(PathBuf, String, u8)> {
+     crate::path_normalizer::PathNormalizer::from_invocation(workspace_root, env)
++        .with_git_checkout(env)
+         .with_target_dir(target_dir)
+         .with_profile_dir(profile_dir)
+         .with_base_dirs(&config.base_dirs)
+@@ -7919,6 +7920,7 @@ fn compute_rustc_cache_key(
+         workspace_root,
+         args.invocation_env(),
+     )
++    .with_git_checkout(args.invocation_env())
+     .with_target_dir(args.target_dir().as_deref())
+     .with_profile_dir(args.profile_dir().as_deref())
+     .with_base_dirs(&config.base_dirs)

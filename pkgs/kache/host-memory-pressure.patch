@@ -1,8 +1,8 @@
 diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
-index d26f6fd6..c5e89cef 100644
+index cb0ed3eeed2671713885af83ef52ce2ffd76046a..4026d5558ef150c77da11ca4e0f34b1cccd72f8d 100644
 --- a/src/scheduler/pressure.rs
 +++ b/src/scheduler/pressure.rs
-@@ -17,9 +17,8 @@
+@@ -20,9 +20,8 @@
  //!   at warning or critical.
  //! - Linux: memory PSI. Some task stalled on memory for at least
  //!   [`PSI_AVG10`] percent of the last ten seconds is a warning; every task
@@ -11,25 +11,20 @@ index d26f6fd6..c5e89cef 100644
 -//!   host's.
 +//!   stalled that long is critical. Use the stronger of host memory pressure
 +//!   and the cgroup's own `memory.pressure` when available.
- //! - Elsewhere, and when nothing can be read: unknown, which leaves the
- //!   ceiling where it is.
- 
-@@ -361,8 +360,12 @@ fn read_level() -> Level {
+ //! - Windows: `GlobalMemoryStatusEx`. Less than [`WINDOWS_WARNING`] percent
+ //!   of physical memory available, or of the commit limit left, is a
+ //!   warning; less than [`WINDOWS_CRITICAL`] percent is critical. Available
+@@ -409,8 +408,7 @@ fn read_level() -> Level {
      level_from(cgroup.as_deref(), Path::new("/proc/pressure/memory"))
  }
  
 -/// The cgroup's own PSI reading when `cgroup` names a readable one, else the
 -/// host's; unknown when neither can be read.
-+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-+fn read_level() -> Level {
-+    Level::Unknown
-+}
-+
 +/// The strongest readable PSI level, or unknown when neither can be read.
  #[cfg(any(test, target_os = "linux"))]
  pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
      let read = |path: &Path| {
-@@ -370,15 +373,12 @@ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
+@@ -418,10 +416,12 @@ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
              .ok()
              .and_then(|text| psi_level(&text))
      };
@@ -37,11 +32,6 @@ index d26f6fd6..c5e89cef 100644
 -        .and_then(read)
 -        .or_else(|| read(host))
 -        .unwrap_or(Level::Unknown)
--}
--
--#[cfg(not(any(target_os = "macos", target_os = "linux")))]
--fn read_level() -> Level {
--    Level::Unknown
 +    match (cgroup.and_then(read), read(host)) {
 +        (Some(Level::Critical), _) | (_, Some(Level::Critical)) => Level::Critical,
 +        (Some(Level::Warning), _) | (_, Some(Level::Warning)) => Level::Warning,
@@ -50,8 +40,8 @@ index d26f6fd6..c5e89cef 100644
 +    }
  }
  
- #[cfg(test)]
-@@ -812,7 +812,7 @@ mod tests {
+ /// The level from Windows' available physical memory and commit headroom,
+@@ -935,7 +935,7 @@ mod tests {
      }
  
      #[test]
@@ -60,7 +50,7 @@ index d26f6fd6..c5e89cef 100644
          let dir = tempfile::tempdir().unwrap();
          let calm = dir.path().join("calm");
          let busy = dir.path().join("busy");
-@@ -830,14 +830,18 @@ mod tests {
+@@ -953,14 +953,18 @@ mod tests {
          assert_eq!(
              level_from(Some(&busy), &calm),
              Level::Warning,
