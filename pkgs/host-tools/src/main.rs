@@ -242,10 +242,10 @@ enum Commands {
     /// Hourly cleanup removes managed workspaces after 3 idle days:
     /// ~/dev/scratch task folders, T3 scratch and worktrees, OpenCode
     /// worktrees, and linked Git worktrees under ~/dev, including worktrees in
-    /// nested project directories. Their Cargo build directories go after 12
-    /// idle hours. On workstations it also removes Trash entries and Bun and
-    /// Paru leftovers after 7 days, and unused pnpm stores and the npm cache
-    /// after 30.
+    /// nested project directories. Their Cargo build directories go after 3
+    /// idle days too, even in a workspace that is busy or held. On
+    /// workstations it also removes Trash entries and Bun and Paru leftovers
+    /// after 7 days, and unused pnpm stores and the npm cache after 30.
     ///
     /// Outside the managed roots, sweep leaves primary checkouts and ordinary
     /// directories alone. A checkout's .scratch directory is not a separate
@@ -253,8 +253,8 @@ enum Commands {
     /// use, locks, holds, and whether it can save Git work before removal.
     ///
     /// Leave temporary artifacts in scratch unless the user asks to keep
-    /// them. `sweep keep PATH` holds the containing workspace in place.
-    /// It does not make a copy.
+    /// them. `sweep keep PATH` holds the containing workspace in place, except
+    /// its unused build directories. It does not make a copy.
     #[command(
         verbatim_doc_comment,
         args_conflicts_with_subcommands = true,

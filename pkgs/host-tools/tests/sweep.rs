@@ -1323,7 +1323,7 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
 }
 
 #[test]
-fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
+fn idle_build_directories_go_after_three_days() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let scratch = home.join("dev/scratch");
@@ -1339,7 +1339,7 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
     let package = build("idle", "web/node_modules/pkg/target")?;
     let edited = build("edited", "target")?;
     let building = build("building", "target")?;
-    let old = SystemTime::now() - Duration::from_secs(86_400);
+    let old = SystemTime::now() - Duration::from_secs(4 * 86_400);
     age(&scratch, old)?;
     fs::write(scratch.join("edited/main.rs"), "fn main() {}\n")?;
     let lock = fs::File::options()
@@ -1373,15 +1373,16 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
     let row = |path: &str| rows.iter().find(|row| row["path"] == path).unwrap();
     let recent = row("dev/scratch/edited/target");
     assert_eq!(recent["state"], "later");
-    // Eligibility is twelve hours after the edit. The hourly run can round up to 13h.
+    // Eligibility is three days after the edit; the hourly run can round up.
     let eligible = chrono::DateTime::parse_from_rfc3339(recent["eligible_at"].as_str().unwrap())?;
     let edit = fs::metadata(scratch.join("edited/main.rs"))?.modified()?;
-    let expected = chrono::DateTime::<chrono::Utc>::from(edit) + chrono::Duration::hours(12);
+    let expected = chrono::DateTime::<chrono::Utc>::from(edit) + chrono::Duration::days(3);
     assert_eq!(eligible.timestamp(), expected.timestamp());
     assert_eq!(row("dev/scratch/building/target")["state"], "waiting");
     assert!(idle.exists(), "a preview deletes nothing");
 
-    run(&["auto"])?;
+    // `auto` would take the whole idle workspace.
+    run(&["clean", "--only", "builds", "--yes"])?;
     assert!(!idle.exists(), "the idle workspace's build goes");
     assert!(package.exists(), "package caches stay");
     assert!(edited.exists(), "a recent edit keeps the build");
@@ -1391,6 +1392,63 @@ fn idle_build_directories_go_after_twelve_hours() -> Result<()> {
     // fresh fixture cannot show that, `tree_scan`'s removal test does.
     assert!(kept.exists(), "the workspace stays for its own retention");
     drop(lock);
+    Ok(())
+}
+
+#[test]
+fn unused_build_directories_leave_busy_and_held_workspaces() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let scratch = home.join("dev/scratch");
+    let old = SystemTime::now() - Duration::from_secs(4 * 86_400);
+    let build = |path: &str, read: SystemTime| -> Result<std::path::PathBuf> {
+        let target = scratch.join(path);
+        fs::create_dir_all(target.join("debug"))?;
+        fs::write(target.join("debug/app"), "x")?;
+        let marker = target.join(".rustc_info.json");
+        fs::write(&marker, "{}")?;
+        age(&target, old)?;
+        fs::File::open(marker)?.set_times(fs::FileTimes::new().set_accessed(read))?;
+        Ok(target)
+    };
+    let now = SystemTime::now();
+    let busy = build("busy/target", old)?;
+    let held = build("held/target", old)?;
+    let read = build("held/read-target", now)?;
+    let written = build("held/written-target", old)?;
+    fs::write(written.join("debug/app"), "new")?;
+    let named = build("held/named-target", old)?;
+    let outer = build("held/outer-target", old)?;
+    build("held/outer-target/lane", now)?;
+    fs::File::open(&outer)?.set_modified(old)?;
+    fs::write(scratch.join("busy/main.rs"), "fn main() {}\n")?;
+
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
+            .arg("sweep")
+            .args(args)
+            .current_dir(&home)
+            .isolated(&home)
+            .env("STATE_DIRECTORY", home.join("state"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    run(&["keep", "dev/scratch/held"])?;
+    run(&["keep", "dev/scratch/held/named-target/debug/app"])?;
+    run(&["auto"])?;
+    assert!(!busy.exists(), "an edit elsewhere does not keep it");
+    assert!(!held.exists(), "a hold on the workspace does not keep it");
+    assert!(read.exists(), "a recent Cargo run keeps it");
+    assert!(written.exists(), "a recent write keeps it");
+    assert!(named.exists(), "a hold inside keeps it");
+    assert!(outer.exists(), "a recent Cargo run in a nested one keeps it");
+    assert!(scratch.join("busy/main.rs").exists());
     Ok(())
 }
 

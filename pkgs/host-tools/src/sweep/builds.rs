@@ -1,11 +1,15 @@
-//! Cargo build directories go once their workspace sits idle for 12 hours,
-//! long before the workspace itself goes. A build recreates them, and across
-//! many agent worktrees they hold most of the disk.
+//! Cargo build directories go once their workspace sits idle for three days,
+//! even when an unsettled thread or unsaved work keeps the workspace itself. A
+//! build recreates them, and across many agent worktrees they hold most of the
+//! disk.
 //!
 //! A workspace qualifies once no file, Git HEAD, T3 thread or OpenCode session
 //! changed within the idle time and no T3 thread runs or waits there. A
 //! directory is a build directory when Cargo's `.rustc_info.json` is at its
 //! root. A build directory that Cargo locks or another process uses stays.
+//!
+//! A workspace that stays busy or held for weeks would never qualify, so there
+//! each build directory goes on its own once nothing used it for three days.
 
 use super::{Keeps, Row, Sources, What, When, human_size, relative};
 use crate::{salvage, tree_scan, worktree_prune};
@@ -18,15 +22,20 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// How long a workspace stays idle before its build directories go.
-pub(super) const IDLE: Duration = Duration::from_secs(12 * 3600);
-/// Cargo writes this at the root of every build directory.
+/// How long a workspace stays idle before its build directories go, or a build
+/// directory stays unused before it goes from a busy or held workspace.
+/// `relatime` can record a read up to a day late, so this leaves at least two
+/// days since the last Cargo run.
+pub(super) const IDLE: Duration = Duration::from_secs(3 * 86_400);
+/// Cargo writes this at the root of every build directory, and reads it on
+/// every run.
 const MARKER: &str = ".rustc_info.json";
 /// Folders that hold no build directory worth finding.
 const SKIP: &[&str] = &[".git", "node_modules"];
 
 /// Why a workspace keeps its build directories, and since when it has been
 /// busy when only its own activity keeps them.
+#[derive(Clone)]
 struct Busy {
     reason: String,
     since: Option<SystemTime>,
@@ -48,11 +57,10 @@ struct Build {
     size: u64,
 }
 
-/// A workspace's build directories, and whether they can go now.
+/// A workspace's build directories, and whether each can go now.
 struct Assessed {
-    builds: Vec<PathBuf>,
+    builds: Vec<(PathBuf, Result<(), Busy>)>,
     device: u64,
-    verdict: Result<(), Busy>,
 }
 
 /// The hourly run, under the cleanup lock, after workspace cleanup.
@@ -85,15 +93,11 @@ fn due(
     now: SystemTime,
     chosen: Option<&BTreeSet<PathBuf>>,
 ) -> Result<Vec<Build>> {
-    let held = keeps.holds(&sources.candidates, now);
     let processes = worktree_prune::process_paths()?;
     let mut builds = Vec::new();
-    for assessed in assess(sources, cutoff, &held, &processes, false) {
-        if assessed.verdict.is_err() {
-            continue;
-        }
-        for path in assessed.builds {
-            if chosen.is_some_and(|chosen| !chosen.contains(&path)) {
+    for assessed in assess(sources, keeps, cutoff, now, &processes, false) {
+        for (path, verdict) in assessed.builds {
+            if verdict.is_err() || chosen.is_some_and(|chosen| !chosen.contains(&path)) {
                 continue;
             }
             let size = tree_scan::scan(&path, assessed.device, None, None, true)
@@ -122,15 +126,14 @@ pub(super) fn rows(
 ) -> Result<Vec<Row>> {
     let idle = idle.unwrap_or(IDLE);
     let cutoff = now.checked_sub(idle).context("invalid idle time")?;
-    let held = keeps.holds(&sources.candidates, now);
     let processes = worktree_prune::process_paths()?;
     let mut rows = Vec::new();
-    for assessed in assess(sources, cutoff, &held, &processes, true) {
-        for path in assessed.builds {
+    for assessed in assess(sources, keeps, cutoff, now, &processes, true) {
+        for (path, verdict) in assessed.builds {
             if going.iter().any(|workspace| path.starts_with(workspace)) {
                 continue;
             }
-            let (when, eligible_at, size) = match &assessed.verdict {
+            let (when, eligible_at, size) = match &verdict {
                 Ok(()) => match in_use(&processes, &path) {
                     Some(reason) => (When::Waiting(reason), None, None),
                     None => {
@@ -165,14 +168,18 @@ pub(super) fn rows(
 
 /// Each workspace with build directories, checked in parallel. `exact`
 /// finds the newest activity for an estimate instead of stopping at the
-/// first change since `cutoff`.
+/// first change since `cutoff`. `--within` moves `cutoff` forward, but never
+/// shortens [`IDLE`] for a build directory judged on its own.
 fn assess(
     sources: &Sources,
+    keeps: &Keeps,
     cutoff: SystemTime,
-    held: &(dyn Fn(&Path) -> Option<String> + Sync),
+    now: SystemTime,
     processes: &[tree_scan::ProcessPath],
     exact: bool,
 ) -> Vec<Assessed> {
+    let held = keeps.holds(&sources.candidates, now);
+    let unused_cutoff = cutoff.min(now - IDLE);
     let workspaces: BTreeSet<_> = sources
         .candidates
         .iter()
@@ -198,10 +205,20 @@ fn assess(
                 }
             })
         };
+        let builds = builds
+            .into_iter()
+            .map(|path| {
+                let alone = verdict.is_err()
+                    && !keeps.holds_inside(&path, now)
+                    && !workspaces.iter().any(|nested| nested.starts_with(&path))
+                    && unused_since(&path, unused_cutoff);
+                let verdict = if alone { Ok(()) } else { verdict.clone() };
+                (path, verdict)
+            })
+            .collect();
         Assessed {
             builds,
             device: candidate.device,
-            verdict,
         }
     })
     .into_iter()
@@ -250,6 +267,34 @@ fn idle(
     }
 }
 
+/// Whether nothing wrote to `build` and no Cargo run read it since `cutoff`.
+/// Anything unreadable counts as used.
+fn unused_since(build: &Path, cutoff: SystemTime) -> bool {
+    let unused = || -> std::io::Result<bool> {
+        if build.symlink_metadata()?.modified()? >= cutoff {
+            return Ok(false);
+        }
+        let mut pending = vec![build.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let info = entry.metadata()?;
+                // Build directories nest, each with its own marker.
+                if info.modified()? >= cutoff
+                    || (entry.file_name() == MARKER && info.accessed()? >= cutoff)
+                {
+                    return Ok(false);
+                }
+                if info.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(true)
+    };
+    unused().unwrap_or(false)
+}
+
 /// Build directories under `root` on its filesystem, outside the nested
 /// `workspaces` that are checked on their own.
 fn directories(root: &Path, device: u64, workspaces: &BTreeSet<&Path>) -> Vec<PathBuf> {
@@ -287,7 +332,6 @@ fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
         Some(home) => format!("~/{}", relative(path, home)),
         None => path.display().to_string(),
     };
-    let processes = worktree_prune::process_paths()?;
     let mut failures = Vec::new();
     let mut freed = 0;
     for build in builds {
@@ -296,7 +340,8 @@ fn remove(builds: &[Build], home: Option<&Path>) -> Result<()> {
                 println!("Skipped {}: {CARGO_BUSY}.", show(&build.path));
                 return Ok(false);
             };
-            if let Some(user) = user(&processes, &build.path) {
+            // Deleting the previous ones can take minutes.
+            if let Some(user) = user(&worktree_prune::process_paths()?, &build.path) {
                 println!("Skipped {}: {user}.", show(&build.path));
                 return Ok(false);
             }

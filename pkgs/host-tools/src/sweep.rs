@@ -5,7 +5,7 @@
 //! T3's scratch folders and worktrees, OpenCode's worktrees and linked
 //! worktrees under ~/dev. T3's own worktree cleanup stays disabled so this is
 //! the only owner; T3 still prunes its logs and browser artifacts. Builds:
-//! Cargo build directories in idle workspaces (`builds`). Trash: desktop
+//! idle Cargo build directories in workspaces (`builds`). Trash: desktop
 //! Trash entries (`trash`). Caches: package manager leftovers (`caches`).
 //!
 //! Every command shares one engine. `Sources` lists the candidates and checks
@@ -294,6 +294,13 @@ impl Keeps {
         store_json(&dir.join("keep.json"), self)
     }
 
+    /// Whether a hold names `dir` itself or something in it.
+    fn holds_inside(&self, dir: &Path, now: SystemTime) -> bool {
+        self.0
+            .iter()
+            .any(|(path, until)| until.is_none_or(|at| at > unix(now)) && path.starts_with(dir))
+    }
+
     fn holds<'a>(
         &'a self,
         candidates: &[Candidate],
@@ -378,7 +385,8 @@ fn lock_file(dir: &Path) -> Result<fs::File> {
 pub enum Category {
     /// Scratch folders and worktrees idle for three days.
     Workspaces,
-    /// Cargo build directories in workspaces idle for 12 hours.
+    /// Cargo build directories in workspaces idle for three days, or unused
+    /// for three days in busy and held ones.
     Builds,
     /// Desktop Trash entries trashed seven days ago.
     Trash,
@@ -493,7 +501,8 @@ pub enum Command {
     ///   sweep clean --only builds,caches
     ///
     /// Retention: workspaces go after 3 idle days and their build
-    /// directories after 12 idle hours; Trash entries, Bun staging files and
+    /// directories after 3 idle days, or after 3 days unused in a busy or
+    /// held workspace; Trash entries, Bun staging files and
     /// superseded Paru archives after 7 days; pnpm stores the installed pnpm
     /// does not use and the npm download cache after 30 days unchanged.
     /// node_modules folders stay: they mostly share extents with the store.
@@ -515,8 +524,9 @@ pub enum Command {
     ///
     /// PATH must exist and be a managed workspace or a file or directory inside
     /// one. A symlink hold protects the link, not its target. Holding a file or
-    /// subdirectory protects the whole workspace and its build directories
-    /// from both `sweep clean` and hourly cleanup. Nothing is copied or moved.
+    /// subdirectory protects the whole workspace from both `sweep clean` and
+    /// hourly cleanup, except Cargo build directories unused for 3 days. To
+    /// protect one of those, hold it or a file in it. Nothing is copied or moved.
     ///
     /// Run `sweep keep` with no PATH to list the held paths and their expiry.
     /// A hold lasts until `sweep unkeep PATH` unless you pass --for. Running
@@ -748,11 +758,11 @@ fn status(home: &Path, list: &List) -> Result<()> {
     );
     println!(
         "Workspaces go after {RETENTION_DAYS} idle days and their build directories after {} \
-         idle hours; Trash entries and Bun and Paru leftovers after {} days; unused pnpm stores \
-         and the npm cache after {} days. Preview with `sweep clean --dry-run`, bring forecasts \
-         forward with `--within 3d`, narrow either with `--only`. Use `sweep keep PATH` to hold \
-         the workspace containing PATH.",
-        builds::IDLE.as_secs() / 3600,
+         idle days, or {0} days unused in a busy or held workspace; Trash entries and Bun and \
+         Paru leftovers after {} days; unused pnpm stores and the npm cache after {} days. \
+         Preview with `sweep clean --dry-run`, bring forecasts forward with `--within 3d`, \
+         narrow either with `--only`. Use `sweep keep PATH` to hold the workspace containing PATH, except its unused build directories.",
+        builds::IDLE.as_secs() / 86_400,
         trash::DAYS,
         caches::UNUSED_DAYS,
     );

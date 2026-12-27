@@ -28,7 +28,8 @@ leave T3's worktree cleanup rules unset.
   pending work still protect the checkout. Sweep counts idle side chats
   waiting on the same parent together, for example `is snoozed (3 side chats)`.
   It lists running chats, separate holds and ordinary forks individually.
-- `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`.
+- `sweep keep PATH [--for 2d]` holds the entire workspace containing `PATH`,
+  except its unused [build directories](#build-directories).
   `sweep keep` lists holds; `sweep unkeep PATH` releases the original path.
   Holds are in `keep.json` next to `reported.json`. `git worktree lock` also
   keeps a worktree indefinitely.
@@ -211,13 +212,21 @@ scratch. The mounted filesystem's Trash has its own retention policy.
 
 - After workspace cleanup, the hourly run deletes Cargo build directories
   (any folder with Cargo's `.rustc_info.json` at its root, outside `.git`
-  and `node_modules`) in managed workspaces idle for 12 hours. Idle here
+  and `node_modules`) in managed workspaces idle for three days. Idle here
   means no file, Git HEAD, T3 thread or OpenCode session changed within that
   time and no T3 thread runs or waits there; the thread need not be settled.
-  A `sweep keep` hold, a held Cargo build lock, or a process with its working
-  directory or an open file inside keeps the directory. Sweep restores the
-  holding folder's time after deleting, so the workspace's own three idle
-  days continue.
+  A held Cargo build lock, or a process with its program, working directory or
+  an open file inside, keeps the directory. Sweep restores the holding
+  folder's time after deleting, so the workspace's own three idle days
+  continue.
+- In a workspace that is busy or held, including by `sweep keep`, each build
+  directory goes on its own after three days unused: nothing in it was written
+  and Cargo did not read a `.rustc_info.json` in it, which every Cargo run does.
+  `relatime` can miss reads for up to a day; on a `noatime` filesystem only
+  writes count. `--older-than` can lengthen the three days but neither it nor
+  `--within` shortens them. Until then the listing shows the workspace's
+  reason or date, so the directory can go earlier than listed. To protect a
+  build directory, run `sweep keep` on it or on a file inside it.
 - `sweep --only builds` lists each build directory with when it goes or why
   it stays; `sweep clean --only builds --older-than 2h` uses a different idle
   time. A build directory inside a workspace that is going itself is not
