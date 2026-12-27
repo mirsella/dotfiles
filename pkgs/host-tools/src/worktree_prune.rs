@@ -3862,6 +3862,8 @@ mod tests {
         assert!(git(&checkout, &["rev-list", "HEAD"]).is_err());
         assert_eq!(check()?.saves, []);
 
+        run_git(&checkout, &["config", "user.name", "Test"])?;
+        run_git(&checkout, &["config", "user.email", "test@example.com"])?;
         // A branch on anything else is local work, whose history must hold up.
         run_git(&checkout, &["branch", "local"])?;
         assert_eq!(check()?.saves, []);
