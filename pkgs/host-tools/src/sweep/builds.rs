@@ -32,6 +32,9 @@ pub(super) const IDLE: Duration = Duration::from_secs(3 * 86_400);
 const MARKER: &str = ".rustc_info.json";
 /// Folders that hold no build directory worth finding.
 const SKIP: &[&str] = &[".git", "node_modules"];
+/// Cargo writes one of these at the root of each crate it unpacks or vendors.
+/// Some crates ship rustdoc output with [`MARKER`] in it, dated years ago.
+const CRATE_SOURCE: &[&str] = &[".cargo-ok", ".cargo-checksum.json"];
 
 /// Why a workspace keeps its build directories, and since when it has been
 /// busy when only its own activity keeps them.
@@ -307,6 +310,9 @@ fn directories(root: &Path, device: u64, workspaces: &BTreeSet<&Path>) -> Vec<Pa
         };
         if dir != root && dir.join(MARKER).is_file() {
             found.push(dir);
+            continue;
+        }
+        if CRATE_SOURCE.iter().any(|name| dir.join(name).is_file()) {
             continue;
         }
         for entry in entries.flatten() {

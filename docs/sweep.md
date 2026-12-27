@@ -211,8 +211,9 @@ scratch. The mounted filesystem's Trash has its own retention policy.
 ## Build directories
 
 - After workspace cleanup, the hourly run deletes Cargo build directories
-  (any folder with Cargo's `.rustc_info.json` at its root, outside `.git`
-  and `node_modules`) in managed workspaces idle for three days. Idle here
+  (any folder with Cargo's `.rustc_info.json` at its root, outside `.git`,
+  `node_modules` and crate sources that Cargo unpacked or vendored) in
+  managed workspaces idle for three days. Idle here
   means no file, Git HEAD, T3 thread or OpenCode session changed within that
   time and no T3 thread runs or waits there; the thread need not be settled.
   A held Cargo build lock, or a process with its program, working directory or

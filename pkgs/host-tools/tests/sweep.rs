@@ -1422,6 +1422,10 @@ fn unused_build_directories_leave_busy_and_held_workspaces() -> Result<()> {
     build("held/outer-target/lane", now)?;
     fs::File::open(&outer)?.set_modified(old)?;
     fs::write(scratch.join("busy/main.rs"), "fn main() {}\n")?;
+    let unpacked = build("busy/registry/unpacked-1.0.0/docs", old)?;
+    fs::write(unpacked.with_file_name(".cargo-ok"), "")?;
+    let vendored = build("busy/vendor/vendored/docs", old)?;
+    fs::write(vendored.with_file_name(".cargo-checksum.json"), "{}")?;
 
     let run = |args: &[&str]| -> Result<String> {
         let output = Command::new(env!("CARGO_BIN_EXE_host-tools"))
@@ -1448,6 +1452,8 @@ fn unused_build_directories_leave_busy_and_held_workspaces() -> Result<()> {
     assert!(written.exists(), "a recent write keeps it");
     assert!(named.exists(), "a hold inside keeps it");
     assert!(outer.exists(), "a recent Cargo run in a nested one keeps it");
+    assert!(unpacked.exists(), "crate sources stay");
+    assert!(vendored.exists(), "vendored crate sources stay");
     assert!(scratch.join("busy/main.rs").exists());
     Ok(())
 }
