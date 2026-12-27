@@ -1330,6 +1330,33 @@ fn check_orphan(
     Ok((nested, save))
 }
 
+/// Whether a cached checkout holds only the commit Cargo downloaded, as in
+/// `git/checkouts/<dependency>/<commit>` of a Cargo home. Cargo names the
+/// folder after that commit, so one still on it, with no other branch, tag or
+/// stash, has no local commits. Its history can be incomplete.
+fn is_cargo_download(checkout: &Path, head: &str) -> Result<bool> {
+    let in_checkouts = checkout
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|dir| dir.ends_with("git/checkouts"));
+    let named_after_head = checkout
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.len() >= 7 && head.starts_with(name));
+    if !in_checkouts || !named_after_head || !checkout.join(".cargo-ok").is_file() {
+        return Ok(false);
+    }
+    let refs = git(
+        checkout,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "--exclude=refs/remotes/",
+        ],
+    )?;
+    Ok(refs.lines().all(|commit| commit == head))
+}
+
 /// Inspect a nested checkout and save Git history; working-file changes
 /// are disposable in caches and a linked worktree's root scratch.
 fn check_nested(
@@ -1425,6 +1452,14 @@ fn check_nested(
     };
     let mut saves = Vec::new();
     if nested.swiftpm_cache.is_some() {
+        return Ok((nested, saves));
+    }
+    if local_repo
+        && !save_changes
+        && stale.is_empty()
+        && let Some(head) = &head
+        && is_cargo_download(checkout, head).map_err(unreadable)?
+    {
         return Ok((nested, saves));
     }
     if save_changes && !status.is_empty() {
@@ -3779,6 +3814,68 @@ mod tests {
         assert_eq!(saved_file(".scratch/tracked.txt")?, "committed");
         assert!(saved_file(".scratch/reference").is_err());
         assert_eq!(fs::read_dir(store.bundles)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_downloads_need_no_history_but_local_commits_do() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = fs::canonicalize(temp.path())?;
+        let (_, source) = repository(&base)?;
+        run_git(
+            &source,
+            &["commit", "--quiet", "--allow-empty", "-m", "dependency"],
+        )?;
+        let head = git(&source, &["rev-parse", "HEAD"])?;
+        let parent = git(&source, &["rev-parse", "HEAD^"])?;
+        let workspace = base.join("workspace");
+        let cache = workspace.join("cargo-home/git");
+        let checkout = cache
+            .join("checkouts/dep-0123456789abcdef")
+            .join(&head[..7]);
+        fs::create_dir_all(checkout.parent().unwrap())?;
+        fs::write(
+            cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )?;
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--quiet",
+                "--no-hardlinks",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        )?;
+        run_git(&checkout, &["remote", "remove", "origin"])?;
+        fs::write(checkout.join(".cargo-ok"), "")?;
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let device = workspace.metadata()?.dev();
+        let check = || -> Result<Fingerprint> {
+            age(&workspace, now - 2 * day)?;
+            inspect_tree(&workspace, device, now - day, false)
+        };
+        let (dir, file) = parent.split_at(2);
+        fs::remove_file(checkout.join(".git/objects").join(dir).join(file))?;
+        assert!(git(&checkout, &["rev-list", "HEAD"]).is_err());
+        assert_eq!(check()?.saves, []);
+
+        // A branch on anything else is local work, whose history must hold up.
+        run_git(&checkout, &["branch", "local"])?;
+        assert_eq!(check()?.saves, []);
+        let tree = git(&checkout, &["rev-parse", "HEAD^{tree}"])?;
+        let commit = git(
+            &checkout,
+            &["commit-tree", &tree, "-p", "HEAD", "-m", "local"],
+        )?;
+        run_git(&checkout, &["update-ref", "refs/heads/local", &commit])?;
+        let blocked = decide_once(check())?.expect_err("lost a local commit");
+        assert!(
+            blocked.reason.contains("cannot inspect nested"),
+            "{blocked:?}"
+        );
         Ok(())
     }
 

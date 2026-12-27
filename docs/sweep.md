@@ -157,6 +157,10 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   Unreadable directories block cleanup. Delete a removed
   worktree's branch once the default branch contains it; otherwise forget
   the cleanup record after 60 days (`branches.json`).
+- A Cargo Git checkout (`git/checkouts/<dependency>/<commit>` in a tagged
+  Cargo home) needs no recovery file, even with incomplete history, while it
+  is still on the commit it is named after and has no other branch, tag or
+  stash. The bare repositories beside it in `git/db` are saved as usual.
 - An empty `.git` file inside a package cache or a `CACHEDIR.TAG` directory is
   a marker, such as uv's `sdists-v9/.git`, and not a checkout. Anywhere else, or
   with contents Git cannot read, it blocks cleanup.
