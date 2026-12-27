@@ -48,9 +48,8 @@ rustflags = [
   # Nightly
   "-Zshare-generics=y",
   "-Zthreads=8",
-  "-Zembed-metadata=no",
 ]
-rustdocflags = ["-Zshare-generics=y", "-Zthreads=8", "-Zembed-metadata=no"]
+rustdocflags = ["-Zshare-generics=y", "-Zthreads=8"]
 
 
 [target.wasm32-unknown-unknown]
@@ -59,9 +58,8 @@ rustflags = [
   # Nightly
   "-Zshare-generics=y",
   "-Zthreads=8",
-  "-Zembed-metadata=no",
 ]
-rustdocflags = ["-Zshare-generics=y", "-Zthreads=8", "-Zembed-metadata=no"]
+rustdocflags = ["-Zshare-generics=y", "-Zthreads=8"]
 
 [package.metadata.bevy_cli.web]
 wasm-opt = [
