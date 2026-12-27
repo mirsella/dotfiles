@@ -6,8 +6,6 @@
 - Give each checkout its own Cargo build/target directories, including baselines; share the Kache cache.
 - Every check, lint, build and test run is a compile, and compiles are the main cost. By default, finish the edits, review the diff, then run at most one: the build if you need captures, otherwise the narrowest check. Add another only if I ask or for a specific risk you can name that the first can't catch. Never compile to verify deletions, text, constants or config.
 
-- Finish background jobs before replying. Before launch, secure a known worker PID or a dedicated lock held for the run; otherwise run in foreground. Block with `tail --pid=<pid> -f /dev/null` or `flock <lock> true`. Shell `wait` works only for that shell’s children. Don’t match commands to find PIDs or sleep/poll.
-
 ## Tools and services
 
 - Prefer pnpm or bun.
