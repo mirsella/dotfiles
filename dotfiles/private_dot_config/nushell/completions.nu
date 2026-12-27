@@ -4,8 +4,8 @@ $env.config.completions.external.completer = {|place token|
   use ./completion-strings.nu unquote
 
   ^fish --command 'complete --do-complete=$argv[1]' -- ($place.command | str join ' ')
-  | from tsv --flexible --noheaders --no-infer
-  | rename value description
+  | lines
+  | split column "\t" value description
   | append (
     $token.text | commandline complete --type path --detailed
     | update span $place.target
