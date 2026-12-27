@@ -431,7 +431,7 @@ fn check_usage(folder: &Path, paths: &[tree_scan::ProcessPath]) -> Result<()> {
         let usage = if process.open_file {
             "has an open file in it"
         } else {
-            "has its working directory in it"
+            "runs from it or has its working directory in it"
         };
         return Err(keep(format!(
             "{} (PID {}) {usage}",
@@ -2401,7 +2401,8 @@ pub(crate) fn check_sessions(
     Ok(())
 }
 
-/// Working directories and open files of every other process we can inspect.
+/// Programs, working directories and open files of every other process we can
+/// inspect. A running program is mapped, so no descriptor shows it.
 /// Our own descriptors, such as a scan's open directories, do not count.
 pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
     let own = std::process::id();
@@ -2450,6 +2451,9 @@ pub(crate) fn process_paths() -> Result<Vec<tree_scan::ProcessPath>> {
         };
         if let Ok(cwd) = fs::read_link(process.join("cwd")) {
             record(cwd, false);
+        }
+        if let Some(exe) = exe {
+            record(exe, false);
         }
         let Ok(descriptors) = fs::read_dir(process.join("fd")) else {
             continue;

@@ -723,7 +723,7 @@ pub(crate) fn complete(
     Ok(scan)
 }
 
-/// A process's current working directory or one of its open files.
+/// A process's program, its current working directory or one of its open files.
 pub(crate) struct ProcessPath {
     pub pid: u32,
     pub name: Arc<str>,
