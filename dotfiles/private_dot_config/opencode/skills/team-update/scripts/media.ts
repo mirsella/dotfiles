@@ -26,6 +26,9 @@ const VIDEO = [
   "slow",
   "-pix_fmt",
   "yuv420p",
+  // A keyframe every second, so dragging the progress bar is smooth.
+  "-force_key_frames",
+  "expr:gte(t,n_forced)",
   "-movflags",
   "+faststart",
 ];

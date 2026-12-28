@@ -1,7 +1,8 @@
 // Layout check of a built report. Usage: bun --install=force check.ts RUN_DIR
-// At 2560, 1600 and 390 px wide: card overlaps (closed and with every fold open), sideways scroll,
-// "Read more" state and page errors. Saves the top of the page and the first section per width
-// to RUN_DIR/shots/ for a visual look. Exits with 1 when anything is wrong.
+// At 2560, 1600, 948, 600 and 390 px wide: holes between cards, overlaps and content spilling out of
+// a card (closed and with every fold open), sideways scroll, a Before and its After on different
+// lines (allowed under 500 px), "Read more" state and page errors. Saves the top of the page and the
+// first section per width to RUN_DIR/shots/ for a visual look. Exits with 1 when anything is wrong.
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium } from "playwright-core";
@@ -12,25 +13,40 @@ const root = resolve(process.argv[2] ?? ".");
 const shots = `${root}/shots`;
 mkdirSync(shots, { recursive: true });
 
-const overlaps = (page: Page): Promise<Array<[number, number]>> =>
+// Cards whose content goes past their edge, and sections with space that no card covers, or that two cover.
+const layoutFaults = (page: Page): Promise<Array<string>> =>
   page.evaluate(() => {
-    const found: Array<[number, number]> = [];
-    for (const flow of document.querySelectorAll(".flow")) {
-      const boxes = Array.from(flow.querySelectorAll<HTMLElement>(":scope > .card"))
-        .filter((card) => card.offsetParent !== null)
-        .map((card) => card.getBoundingClientRect());
-      boxes.forEach((a, i) => {
-        boxes.slice(i + 1).forEach((b, k) => {
-          const hit =
-            a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
-          if (hit) {
-            found.push([i, i + 1 + k]);
-          }
-        });
-      });
+    const GAP = 16;
+    const found: Array<string> = [];
+    for (const flow of document.querySelectorAll<HTMLElement>(".flow")) {
+      const { width, height } = flow.getBoundingClientRect();
+      const total = (width + GAP) * height;
+      let free = total;
+      for (const card of flow.querySelectorAll<HTMLElement>(".card")) {
+        const box = card.getBoundingClientRect();
+        free -= (box.width + GAP) * (box.height + GAP);
+        if (card.scrollHeight > card.clientHeight + 1) {
+          found.push(`content spills out of "${card.querySelector("h3")?.firstChild?.textContent?.trim()}"`);
+        }
+      }
+      if (Math.abs(free) > total * 0.005) {
+        const section = flow.closest("section")?.querySelector("h2")?.textContent;
+        found.push(`${free > 0 ? "hole" : "overlap"} in "${section}"`);
+      }
     }
     return found;
   });
+
+// Titles of cards whose Before and After are not next to each other.
+const splitPairs = (page: Page): Promise<Array<string>> =>
+  page.evaluate(() =>
+    Array.from(document.querySelectorAll<HTMLElement>('figure[data-l="Before"]'))
+      .filter((before) => {
+        const after = before.nextElementSibling;
+        return after && Math.abs(after.getBoundingClientRect().top - before.getBoundingClientRect().top) > 2;
+      })
+      .map((before) => before.closest(".card")?.querySelector("h3")?.firstChild?.textContent?.trim() ?? ""),
+  );
 
 const browser = await chromium.launch({ executablePath: CHROMIUM });
 const errors: Array<string> = [];
@@ -38,6 +54,8 @@ let ok = true;
 for (const [width, height] of [
   [2560, 1440],
   [1600, 1000],
+  [948, 860],
+  [600, 860],
   [390, 844],
 ] as const) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: width < 500 ? 2 : 1 });
@@ -53,7 +71,8 @@ for (const [width, height] of [
   await page.evaluate(() => document.querySelector("section")?.scrollIntoView());
   await page.waitForTimeout(400);
   await page.screenshot({ path: `${shots}/${width}-first-section.png` });
-  const closed = await overlaps(page);
+  const closed = await layoutFaults(page);
+  const split = await splitPairs(page);
   const readMore = await page.evaluate(() => {
     const all = Array.from(document.querySelectorAll<HTMLDetailsElement>("details.more"));
     return {
@@ -68,11 +87,12 @@ for (const [width, height] of [
     }
   });
   await page.waitForTimeout(500);
-  const open = await overlaps(page);
+  const open = await layoutFaults(page);
   const sideways = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
-  ok &&= closed.length === 0 && open.length === 0 && !sideways;
+  // A phone may give very wide pictures a line each.
+  ok &&= closed.length === 0 && open.length === 0 && !sideways && (width < 500 || split.length === 0);
   console.log(
-    `${width}px: overlaps ${JSON.stringify(closed)}, with folds open ${JSON.stringify(open)}, sideways scroll ${sideways}, read-more ${JSON.stringify(readMore)}`,
+    `${width}px: layout faults ${JSON.stringify(closed)}, with folds open ${JSON.stringify(open)}, sideways scroll ${sideways}, split pairs ${JSON.stringify(split)}, read-more ${JSON.stringify(readMore)}`,
   );
   await page.close();
 }

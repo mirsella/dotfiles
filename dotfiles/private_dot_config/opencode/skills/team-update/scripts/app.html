@@ -1,3 +1,19 @@
+<style>
+.media{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px;align-items:start}
+.vid{position:relative}
+.vbar{position:absolute;left:1px;right:1px;bottom:1px;display:flex;align-items:center;gap:6px;padding:26px 10px 6px 6px;border-radius:0 0 9px 9px;background:linear-gradient(transparent,rgba(0,0,0,.72));opacity:0;pointer-events:none;transition:opacity .15s}
+.vid:hover .vbar,.vbar:has(:focus-visible),.vbar:has(.on){opacity:1}
+@media(hover:none){.vbar{opacity:1}}
+.vbar button{flex:none;display:grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:50%;background:none;color:#fff;cursor:pointer;pointer-events:auto;transition:background .15s,transform .15s}
+.vbar button:hover{background:rgba(255,255,255,.22)}
+.vbar button:active{transform:rotate(-40deg)}
+.trk{--p:0;position:relative;flex:1;min-width:0;height:32px;cursor:pointer;pointer-events:auto;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.trk::before,.trk i{content:"";position:absolute;left:0;top:14px;height:4px;border-radius:99px;pointer-events:none}
+.trk::before{right:0;background:rgba(255,255,255,.38)}
+.trk i{width:calc(7px + var(--p) * (100% - 14px));background:#fff}
+.trk b{position:absolute;top:9px;left:calc(var(--p) * (100% - 14px));width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);transition:scale .12s;pointer-events:none}
+.trk:hover b{scale:1.15}.trk.on{cursor:grabbing}.trk.on b{scale:1.35}
+</style>
 <div id="lb" hidden role="dialog" aria-modal="true" aria-label="Media viewer">
   <div class="lb-stage"><button class="lb-x" data-a="close" aria-label="Close">✕</button><div class="lb-hint">Scroll or pinch to zoom · drag to move · double-click to zoom in</div></div>
   <div class="lb-cap"></div>
@@ -10,52 +26,152 @@
 </div>
 <script>
 (()=>{
+/* ---------- restart button and progress bar inside each video, shown on hover ---------- */
+const vids=[...document.querySelectorAll('.media video')];
+for(const v of vids){
+  const box=document.createElement('div');box.className='vid';v.replaceWith(box);box.append(v);
+  v.insertAdjacentHTML('afterend','<div class="vbar"><button type="button" aria-label="Restart" title="Restart"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4v5.5h5.5"/><path d="M4.6 9.5A8.2 8.2 0 1 1 3.8 13"/></svg></button><div class="trk" role="slider" tabindex="0" aria-label="Position in the video" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i><b></b></div></div>');
+}
+
 /* ---------- tetris layout ---------- */
 const flows=[...document.querySelectorAll('.flow')];
 document.querySelectorAll('details.more>summary').forEach(x=>x.addEventListener('click',()=>x.parentElement.dataset.u='1'));
 flows.forEach(f=>f.classList.add('js'));
 const GAP=16,ROW=4,MINTXT=300,PAD=46,FIGGAP=12;
 const arOf=fig=>parseFloat(fig.style.getPropertyValue('--ar'))||1;
+const figsOf=c=>[...c.querySelectorAll(':scope>.media>figure')];
+const sum=ars=>ars.reduce((a,x)=>a+x,0);
+// Height at which these figures exactly fill one line of the given width.
+const lineHeight=(ars,width)=>(width-FIGGAP*(ars.length-1))/sum(ars);
 let busy=false;
+// Size the media of a card of the given width: at most `max` high. Figures share a line and shrink to fit; they never wrap by themselves.
+function fitCard(c,width,cols,h,max){
+  const m=c.querySelector(':scope>.media'),figs=figsOf(c);
+  let ars=figs.map(arOf);
+  const inner=width-PAD,beside=lineHeight(ars,inner-MINTXT-26),side=cols>1&&beside>=h*.6;
+  let hh=Math.min(max??h,beside);
+  for(const f of figs) f.style.gridColumn=f.style.maxWidth='';
+  if(!side){
+    // Under the text: all on one line, else two by two. On a phone, only wide or detailed pictures get a line each.
+    let lead=0;
+    if(ars.length>2&&lineHeight(ars,inner)<240){
+      // A Before starts a line, so that its After fits beside it: a lone picture ahead of it gets its own line, at most h high.
+      let odd=false;
+      figs.forEach((f,i)=>{
+        if(odd&&f.dataset.l==='Before'){figs[i-1].style.gridColumn='1/-1';figs[i-1].style.maxWidth=`min(100%,${h*ars[i-1]}px)`;odd=false}
+        odd=!odd;
+      });
+      lead=Math.max(0,figs.findIndex(f=>f.dataset.l==='Before'));
+      ars=ars.slice(lead,lead+2);
+    }
+    const readable=figs[lead].dataset.l||ars[0]<.6?90:240;
+    if(innerWidth<500&&ars.length>1&&lineHeight(ars,inner)<readable) ars=ars.slice(0,1);
+    hh=Math.min(max??h*1.25,lineHeight(ars,inner));
+  }
+  c.classList.toggle('side',side);
+  // Beside a picture the toggle is hidden (CSS) and the details show; stacked, they keep the reader's choice under "Read more".
+  const more=c.querySelector('.txt details.more'); if(more&&(side||!more.dataset.u)) more.open=side;
+  const mw=Math.floor(sum(ars)*hh+FIGGAP*(ars.length-1));
+  c.style.setProperty('--mw',mw+'px');
+  m.style.maxWidth=mw+'px';
+  m.style.gridTemplateColumns=ars.map(x=>`minmax(0,${x*100}fr)`).join(' ');
+  return hh;
+}
+// Boxes are in grid units: x and w in columns, y and h in rows of ROW px, gap included.
+const SNAPS=[16,32,48,64,96,144]; // rows to try: a box starting this close above the end of another one moves down to line up with it
+const hits=(a,x,y,w,h)=>a.x<x+w&&x<a.x+a.w&&a.y<y+h&&y<a.y+a.h;
+const free=(boxes,me,x,y,w,h)=>!boxes.some(b=>b!==me&&hits(b,x,y,w,h));
+const bottom=boxes=>Math.max(0,...boxes.map(b=>b.y+b.h));
+// The space used. A hole counts 20 times more, so a slightly taller section without one wins.
+const cost=(boxes,cols)=>21*bottom(boxes)*cols-20*sum(boxes.map(b=>b.w*b.h));
+const lineUp=(placed,x,y,w,h,snap)=>placed.map(p=>p.y+p.h).filter(e=>e>y&&e<=y+snap&&free(placed,null,x,e,w,h)).reduce((a,e)=>Math.max(a,e),y);
+// Put each box, in order, at the highest free place. A place further left wins when it is at most `slack` rows lower.
+function pack(sizes,cols,slack,snap){
+  const placed=[];
+  for(const {w,h} of sizes){
+    const spots=[],tops=[0,...placed.map(p=>p.y+p.h)].sort((a,b)=>a-b);
+    for(let x=0;x<=cols-w;x++) spots.push({x,y:tops.find(y=>free(placed,null,x,y,w,h))});
+    const top=Math.min(...spots.map(s=>s.y)),{x,y}=spots.find(s=>s.y<=top+slack);
+    placed.push({x,y:lineUp(placed,x,y,w,h,snap),w,h});
+  }
+  return placed;
+}
+// Move boxes up as far as the ones above them allow, after their heights changed.
+function settle(boxes,snap){
+  const placed=[];
+  for(const b of [...boxes].sort((a,b)=>a.y-b.y||a.x-b.x)){
+    const y=bottom(placed.filter(p=>p.x<b.x+b.w&&b.x<p.x+p.w));
+    b.y=lineUp(placed,b.x,y,b.w,b.h,snap);placed.push(b);
+  }
+}
+// Grow boxes sideways, then down, into space that no other box uses.
+function fill(boxes,cols){
+  const end=bottom(boxes);
+  for(let pass=0;pass<2;pass++){
+    for(const b of boxes){
+      while(b.x+b.w<cols&&free(boxes,b,b.x+b.w,b.y,1,b.h)) b.w++;
+      while(b.x>0&&free(boxes,b,b.x-1,b.y,1,b.h)){b.x--;b.w++}
+    }
+    for(const b of boxes) b.h=Math.min(end,...boxes.filter(o=>o!==b&&o.y>=b.y+b.h&&o.x<b.x+b.w&&b.x<o.x+o.w).map(o=>o.y))-b.y;
+  }
+}
 function layout(){
   busy=true;
   const h=Math.round(Math.max(280,Math.min(540,innerHeight*.58)));
   for(const f of flows){
+    // Keep the height while the cards are measured: a page that gets shorter for a moment loses its scroll position.
+    f.style.minHeight=f.offsetHeight+'px';
+    // Areas from the last layout would add columns of their own and hide the cards' own heights, so clear them first.
+    for(const c of f.querySelectorAll('.card')){c.style.gridArea='';c.style.alignSelf='start';c.style.marginBottom='0'}
     const tracks=getComputedStyle(f).gridTemplateColumns.split(' ').filter(Boolean);
-    const cols=tracks.length,colW=parseFloat(tracks[0]);
-    for(const c of f.querySelectorAll('.card')){
-      const m=c.querySelector(':scope>.media');
-      let span=+c.dataset.span||1, mw=0, figs=[];
-      if(m){
-        figs=[...m.querySelectorAll(':scope>figure')];
-        mw=figs.reduce((a,x)=>a+arOf(x),0)*h+FIGGAP*(figs.length-1);
-        span=Math.max(span,Math.ceil((MINTXT+26+mw+PAD+GAP)/(colW+GAP)));
-      }
-      span=Math.min(span,cols);
-      c.style.gridColumn='span '+span;
-      if(m){
-        const inner=span*colW+(span-1)*GAP-PAD;
-        const side=cols>1&&inner>=MINTXT+26+mw;
-        c.classList.toggle('side',side);
-        // Beside a picture the toggle is hidden (CSS) and the details show; stacked, they keep the reader's choice under "Read more".
-        const more=c.querySelector('.txt details.more'); if(more&&(side||!more.dataset.u)) more.open=side;
-        c.style.setProperty('--mw',mw+'px');
-        let hh=h;
-        if(!side){ // stacked: shrink so the row fits on one line when that keeps media big enough
-          const fit=(inner-FIGGAP*(figs.length-1))/figs.reduce((a,x)=>a+arOf(x),0);
-          if(fit<h&&fit>=h*.55) hh=fit;
-        }
-        m.style.setProperty('--h',Math.floor(hh)+'px');
+    const cols=tracks.length,colW=parseFloat(tracks[0]),widthOf=w=>w*colW+(w-1)*GAP;
+    const cards=[...f.querySelectorAll('.card')].filter(c=>!c.hidden);
+    const high=c=>Math.ceil((c.getBoundingClientRect().height+GAP)/ROW);
+    const show=(c,w)=>{c.style.gridColumn='span '+w;if(figsOf(c).length) fitCard(c,widthOf(w),cols,h)};
+    // Try a few media sizes and placements, and keep the cheapest one.
+    let boxes=null;
+    for(const least of [1,.75,.6]){
+      const spans=cards.map(c=>{
+        const ars=figsOf(c).map(arOf);let w=+c.dataset.span||1;
+        // The narrowest width that fits text beside the media at this share of its full size, else the full width.
+        if(ars.length) while(w<cols&&lineHeight(ars,widthOf(w)-PAD-MINTXT-26)<h*least) w++;
+        return Math.min(w,cols);
+      });
+      cards.forEach((c,i)=>show(c,spans[i]));
+      const sizes=cards.map((c,i)=>({w:spans[i],h:high(c)}));
+      for(const snap of SNAPS) for(const slack of [0,15,30]){
+        const next=pack(sizes,cols,slack,snap);fill(next,cols);
+        if(!boxes||cost(next,cols)<cost(boxes,cols)-10*cols) boxes=next;
       }
     }
+    // Cards that got wider are now shorter: measure again and close up.
+    for(let pass=0;pass<2;pass++){
+      cards.forEach((c,i)=>show(c,boxes[i].w));
+      cards.forEach((c,i)=>{boxes[i].h=high(c)});
+      boxes=SNAPS.map(snap=>{const next=boxes.map(b=>({...b}));settle(next,snap);fill(next,cols);return next})
+        .reduce((a,b)=>cost(b,cols)<cost(a,cols)?b:a);
+    }
+    cards.forEach((c,i)=>{
+      const b=boxes[i];
+      c.style.gridArea=`${b.y+1} / ${b.x+1} / span ${b.h} / span ${b.w}`;
+      if(!figsOf(c).length) return;
+      // Let the media use the space the card gained.
+      let max=h*1.35;
+      for(let tries=0;tries<5;tries++){
+        const used=fitCard(c,widthOf(b.w),cols,h,max),over=(high(c)-b.h)*ROW;
+        if(over<=0) break;
+        max=used-over;
+      }
+    });
+    for(const c of cards){c.style.alignSelf='stretch';c.style.marginBottom=GAP+'px'}
+    f.style.minHeight='';
   }
-  for(const f of flows) for(const c of f.querySelectorAll('.card'))
-    c.style.gridRowEnd='span '+Math.ceil((c.getBoundingClientRect().height+GAP)/ROW);
   requestAnimationFrame(()=>busy=false);
 }
 let raf=0;const schedule=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;layout()})};
 const ro=new ResizeObserver(()=>{if(!busy)schedule()});
-flows.forEach(f=>{ro.observe(f);f.querySelectorAll('.card').forEach(c=>ro.observe(c))});
+// Cards are stretched, so watch what is inside them.
+flows.forEach(f=>{ro.observe(f);f.querySelectorAll('.card>*').forEach(x=>ro.observe(x))});
 addEventListener('resize',schedule);layout();
 
 /* ---------- viewer ---------- */
@@ -129,11 +245,64 @@ const up=e=>{if(!pts.has(e.pointerId))return;pts.delete(e.pointerId);if(pts.size
 stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
 addEventListener('resize',()=>{if(!lb.hidden){size();apply()}});
 
-/* ---------- videos play only while on screen ---------- */
-const vids=[...document.querySelectorAll('.media video')];
-const io=new IntersectionObserver(es=>{for(const e of es){const v=e.target;if(e.isIntersecting&&lb.hidden)v.play().catch(()=>{});else if(!v.paused)v.pause()}},{threshold:.35});
-const watch=()=>vids.forEach(v=>{io.unobserve(v);io.observe(v)});watch();
-new MutationObserver(()=>{if(lb.hidden)watch();else vids.forEach(v=>v.pause())}).observe(lb,{attributes:true,attributeFilter:['hidden']});
+/* ---------- videos: play only while on screen, restart, drag ---------- */
+// A Before video and the After next to it form one group: they play, restart and move together.
+const groupOf=new Map();
+for(const v of vids){
+  const fig=v.closest('figure'),prev=fig.previousElementSibling;
+  const before=fig.dataset.l==='After'&&prev?.dataset.l==='Before'&&groupOf.get(prev.querySelector('video'));
+  const g=before||{vids:[],seen:new Set(),drag:null,fixed:0};
+  g.vids.push(v);groupOf.set(v,g);
+}
+const groups=new Set(groupOf.values());
+const paint=(v,p)=>{
+  const trk=v.nextElementSibling.querySelector('.trk'),n=String(Math.round(p*100));
+  trk.style.setProperty('--p',p);if(trk.getAttribute('aria-valuenow')!==n) trk.setAttribute('aria-valuenow',n);
+};
+const waiting=new Map(); // latest position asked for while the video was still seeking
+const seekTo=(v,t)=>{
+  if(!v.duration) return;
+  t=Math.max(0,Math.min(t,v.duration-.04));paint(v,t/v.duration);
+  if(v.seeking) waiting.set(v,t); else v.currentTime=t;
+};
+const run=g=>{
+  const on=g.seen.size>0&&lb.hidden&&g.drag===null;
+  for(const v of g.vids) if(on){if(!v.ended) v.play().catch(()=>{})} else if(!v.paused) v.pause();
+};
+const restart=g=>{g.vids.forEach(v=>seekTo(v,0));run(g)};
+const io=new IntersectionObserver(es=>{for(const e of es){
+  const g=groupOf.get(e.target);
+  if(e.isIntersecting) g.seen.add(e.target); else g.seen.delete(e.target);
+  run(g);
+}},{threshold:.35});
+for(const g of groups) for(const v of g.vids){
+  io.observe(v);
+  if(g.vids.length>1){v.loop=false;v.addEventListener('ended',()=>{if(g.vids.every(x=>x.ended)) restart(g)})}
+  v.addEventListener('seeked',()=>{if(waiting.has(v)){v.currentTime=waiting.get(v);waiting.delete(v)}else if(g.drag===null) run(g)});
+  const bar=v.nextElementSibling,trk=bar.querySelector('.trk');
+  bar.querySelector('button').addEventListener('click',()=>restart(g));
+  const to=e=>{const r=trk.getBoundingClientRect();const t=Math.max(0,Math.min(1,(e.clientX-r.left-7)/(r.width-14)))*v.duration;g.vids.forEach(x=>seekTo(x,t))};
+  trk.addEventListener('pointerdown',e=>{if(e.button||!v.duration) return;trk.setPointerCapture(e.pointerId);g.drag=e.pointerId;trk.classList.add('on');run(g);to(e)});
+  trk.addEventListener('pointermove',e=>{if(g.drag===e.pointerId) to(e)});
+  trk.addEventListener('lostpointercapture',()=>{g.drag=null;trk.classList.remove('on');run(g)});
+  trk.addEventListener('keydown',e=>{
+    const t={ArrowLeft:v.currentTime-.25,ArrowRight:v.currentTime+.25,Home:0,End:v.duration}[e.key];
+    if(t!==undefined){e.preventDefault();g.vids.forEach(x=>seekTo(x,t))}
+  });
+}
+(function tick(now){
+  requestAnimationFrame(tick);
+  for(const g of groups){
+    if(!g.seen.size||g.drag!==null) continue;
+    for(const v of g.vids) if(v.duration&&!v.seeking) paint(v,v.currentTime/v.duration);
+    // One video of a pair may load later than the other: bring the early one back.
+    const [a,b]=g.vids;
+    if(b&&now-g.fixed>1000&&[a,b].every(v=>v.readyState>2&&!v.paused&&!v.seeking)&&Math.abs(a.currentTime-b.currentTime)>.12){
+      g.fixed=now;const t=Math.min(a.currentTime,b.currentTime);(a.currentTime>b.currentTime?a:b).currentTime=t;
+    }
+  }
+})(0);
+new MutationObserver(()=>groups.forEach(run)).observe(lb,{attributes:true,attributeFilter:['hidden']});
 
 /* ---------- filter by label ---------- */
 const names={new:'New',red:'Redesign',imp:'Improvement',fix:'Fix',wip:'In progress'};
