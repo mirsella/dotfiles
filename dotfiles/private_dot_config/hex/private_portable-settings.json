@@ -190,7 +190,6 @@
     "live_typing": true,
     "meeting_api_status": true,
     "meeting_audio_source": true,
-    "meeting_audio_source_choice": "all",
     "meeting_finished_event": true,
     "meeting_lifecycle_events": true,
     "meeting_notes_vocabulary": true,
