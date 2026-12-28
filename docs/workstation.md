@@ -313,7 +313,7 @@ in logical capacity, with priority 100, swappiness 150 and watermark scale 125.
 Zram allocates physical RAM as needed; the logical limit does not reserve that
 amount. Predator keeps its existing server defaults.
 
-The same sysctl file keeps 512 MiB of RAM free and turns on background
+The same sysctl file reserves 256 MiB of free RAM and turns on background
 compaction. Without them, a USB transfer to a phone could find no free 16 KiB
 block and make the kernel kill a build while plenty of memory was reclaimable.
 
