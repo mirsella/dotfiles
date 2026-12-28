@@ -313,9 +313,15 @@ in logical capacity, with priority 100, swappiness 150 and watermark scale 125.
 Zram allocates physical RAM as needed; the logical limit does not reserve that
 amount. Predator keeps its existing server defaults.
 
-`sudo "$(command -v host-tools)" arch-maintenance` installs both into `/etc`. Sysctl
-changes apply immediately. Reboot to apply a changed zram capacity;
-resetting an active device would require moving its swapped pages elsewhere.
+`arch/maintenance/thp-defrag.conf` sets transparent huge-page `defrag` to
+`madvise`. The kernel default let failed huge-page requests from Rust builds wake
+`kswapd`, which evicted cached files that then had to be read from the SSD again.
+The file holds the measurements and how to undo it.
+
+`sudo "$(command -v host-tools)" arch-maintenance` installs all three into `/etc`.
+Sysctl and huge-page changes apply immediately. Reboot to apply a changed zram
+capacity; resetting an active device would require moving its swapped pages
+elsewhere.
 Files under `dotfiles/system/main/` are captured system backups, not the policy
 source.
 

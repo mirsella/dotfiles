@@ -238,6 +238,10 @@ pub fn apply(source: &Path, oom_only: bool) -> Result<()> {
     if install(source, "99-swappiness.conf", sysctl)? {
         run("sysctl", &[&format!("--load={sysctl}")])?;
     }
+    let thp = "/etc/tmpfiles.d/thp-defrag.conf";
+    if install(source, "thp-defrag.conf", thp)? {
+        run("systemd-tmpfiles", &["--create", thp])?;
+    }
     if install(
         source,
         "zram-generator.conf",
