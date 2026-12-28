@@ -123,7 +123,8 @@ laptop: `evicted_pages_are_read_back` (needs a `/tmp` on disk),
 `a_second_invocation_does_not_run_rustdoc_again` (passes alone),
 `trusted_linux_frontend_keeps_native_children_and_reports_execution_separately`,
 `killing_a_client_stops_its_native_compiler` and
-`native_clang_cl_restores_objects_and_runs_through_a_warm_daemon`. A sixth
+`native_clang_cl_restores_objects_and_runs_through_a_warm_daemon`. The patched
+v2.6.1 fails the same ones, except that the rustdoc test passed. Any other
 failure is new.
 
 The November qualification includes an interleaved vanilla/deployed/candidate
