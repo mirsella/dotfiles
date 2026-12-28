@@ -136,7 +136,7 @@
       "options": [
         {
           "id": "variant",
-          "value": "medium"
+          "value": "xhigh"
         }
       ]
     },
@@ -476,7 +476,7 @@
         "time": "18:00"
       }
     ],
-    "speechModelId": "handy-computer/parakeet-tdt-0.6b-v3-gguf",
+    "speechModelId": "handy-computer/cohere-transcribe-2.0-gguf",
     "speechPostProcessingModelSelection": {
       "instanceId": "opencode",
       "model": "opencode/deepseek-v4.1-flash-free",
