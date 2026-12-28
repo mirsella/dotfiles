@@ -23,6 +23,16 @@ In T3, resolve targets with `orchestrator_capabilities`, start members with
 For the default roster, set `target.providerInstanceId` to `opencode`
 and `target.options.variant` to each reviewer's effort.
 
+In T3, `starting` means the provider hasn't started the turn yet. Follow
+`next` and keep the reviewer pending across timeouts. If startup stalls,
+check T3's `DelegateLaunches.acquire` trace and provider limits before
+diagnosing a model failure. A timeout alone is no reason to cancel or retry.
+For local T3 v2, run `sqlite3 -readonly ~/.t3/userdata/statev2.sqlite < ~/.config/opencode/skills/council/launches.sql`.
+Compare the reported quota deadline with delegate starts, successful foreground
+turns and the last service start. Record the UTC times in the incident report.
+An old deadline can outlive a service restart in the records. It isn't proof
+of a current hold. Don't restart a shared service during active work.
+
 Give each member the request and relevant context. Keep feedback read-only,
 and tell members to start no subagents.
 Summarize useful findings, disagreements and next steps.
