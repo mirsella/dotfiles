@@ -291,10 +291,10 @@ index b8117cd6a265f26b41280b7895b0a9708425cc55..c468e6b843a494f0ff12eda7c479b947
          store_duplicate_blobs: 0,
          store_new_blobs: 0,
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index 7ceba33882509a258681e72d99eeeab61850a4fb..b5dea8a46a42ff1c68a851a7296b25949f09be94 100644
+index e368e873767d14541cf7e100c6376a97eda25368..e09236db4071b65eb7aacd2e49677a053b34d867 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
-@@ -9457,11 +9457,16 @@ thread_local! {
+@@ -9471,11 +9471,16 @@ thread_local! {
  
  struct InvocationWrapperSettings {
      cargo_command: Option<kache_protocol::CargoCommand>,
@@ -311,7 +311,7 @@ index 7ceba33882509a258681e72d99eeeab61850a4fb..b5dea8a46a42ff1c68a851a7296b2594
  /// Work left by a compile-before-key path belongs only to that invocation.
  /// Discard unfinished work on error or panic before reusing the worker thread.
  pub(crate) struct InvocationWrapperScope {
-@@ -9487,6 +9492,10 @@ impl InvocationWrapperScope {
+@@ -9501,6 +9506,10 @@ impl InvocationWrapperScope {
      ) -> Self {
          Self::enter_with_settings(Some(InvocationWrapperSettings {
              cargo_command: crate::cargo_proxy::recorded_command(env),
@@ -322,7 +322,7 @@ index 7ceba33882509a258681e72d99eeeab61850a4fb..b5dea8a46a42ff1c68a851a7296b2594
              progress_level: parse_progress_level(env.var("KACHE_PROGRESS").ok().as_deref()),
              temp_dir: env.resolve(env.temp_dir()),
              daemon,
-@@ -10445,6 +10454,8 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
+@@ -10459,6 +10468,8 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
          rebuilt_path: rebuilt.primary,
          rebuilt_paths: rebuilt.paths,
          schema: 31,

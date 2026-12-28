@@ -2,12 +2,15 @@
 
 ## Current package
 
-`default.nix` selects upstream v2.6.0 (`3674ebcf`), packaged as
-`2.6.0+local-build-id`. Home Manager installs matching frontend, engine, and
+`default.nix` selects upstream v2.6.1 (`ffef3f17`), packaged as
+`2.6.1+local-build-id`. Home Manager installs matching frontend, engine, and
 Cargo-bin aliases. Earlier packages and patches remain in Git history for
-rollback; v2.5.1 reopens a v2.6.0 store, because index generation 18 only adds
-an index and a column. The first builds after the upgrade compile every
-workspace and path package once more and run every build script once more.
+rollback; v2.6.0 and v2.5.1 reopen a v2.6.1 store, because index generations 18
+and 19 only add an index and two columns. After the upgrade from v2.6.0, these
+compile once more: integration tests and benchmarks, libraries linked for
+another target (`game_shared` for Android and iOS), and C and C++ units with an
+absolute path in a define or prefix map. Incremental seeds that v2.6.0 stored
+are not imported; the next compile of each unit replaces them.
 
 `build-id-telemetry.patch` records an
 optional caller-supplied `KACHE_BUILD_ID` in schema 31 event rows.
@@ -15,7 +18,7 @@ optional caller-supplied `KACHE_BUILD_ID` in schema 31 event rows.
 this store's retained events without exposing compiler arguments, cache keys,
 environment values or raw diagnostics. Missing tags and separate stores are
 coverage gaps, not misses. The patch does not change keys, lookup, scheduling
-or retention. v2.6.0 still uses key schema 35; individual upstream key recipes
+or retention. v2.6.1 still uses key schema 35; individual upstream key recipes
 can change even when the schema stays the same.
 
 `host-memory-pressure.patch` makes Linux compiler admission use the stronger of
@@ -39,9 +42,9 @@ sample yet starts from the largest peak its crate has recorded, where upstream
 takes the latest. It can't protect a host's first heavy build of a crate
 measured only in quick builds.
 
-`uncached-permits.patch` makes every rustc compile that skips the cache wait for
-a memory-weighted permit: tests and executables with `cache_executables =
-false`, `bypass_crates`, excluded sources and the incremental force-list.
+`uncached-permits.patch` makes rustc compiles kept out of the cache on purpose
+wait for a memory-weighted permit: tests and executables with `cache_executables
+= false`, `bypass_crates`, excluded sources and the incremental force-list.
 Upstream already does so for incremental seeds and edits since v2.6.0. These
 compiles hold as much memory as cached ones, yet none of the 387
 `libgame_client` test compiles on both workstations from Dec 16 to 27 had a

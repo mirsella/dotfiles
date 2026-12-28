@@ -12,10 +12,10 @@ index 2c4de55b5e315a4094c1030d3ca5242694eb16d0..aa00fc9a958693c1b9d3ed75662fa118
    `CARGO_PKG_*`, `DEP_*`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_MANIFEST_DIR`,
    `CARGO_MANIFEST_LINKS`, `CARGO_MANIFEST_PATH`, `TARGET`, `HOST`, `PROFILE`,
 diff --git a/docs/how-it-works/cache-key.mdx b/docs/how-it-works/cache-key.mdx
-index 06e4875e0f9f85dfb96e213c74ce5d858712ef82..49af93fbdc428755a6401dc98d9f07f28ea9f677 100644
+index 7259a673a111088bdb09a27af7d05ca58d4b0363..8384a2455115477a44cf179dcba6e775a537e1ce 100644
 --- a/docs/how-it-works/cache-key.mdx
 +++ b/docs/how-it-works/cache-key.mdx
-@@ -278,6 +278,8 @@ Source files under Cargo's profile directory, such as the code a build script ge
+@@ -285,6 +285,8 @@ Source files under Cargo's profile directory, such as the code a build script ge
  
  The current directory, the workspace, the target and profile directories, and `KACHE_BASE_DIR` are matched in the spelling they were given as well as in their normal absolute form. On Windows, Cargo joins a `build.build-dir` written with `/` to its own `\` layout, so a generated source can spell its root with both separators, as in `D:/build\debug\build\<pkg>-<hash>\out/gen.rs`. Such a source maps to the profile directory in the key, in compiled output and in stored dep-info alike.
  
@@ -24,7 +24,7 @@ index 06e4875e0f9f85dfb96e213c74ce5d858712ef82..49af93fbdc428755a6401dc98d9f07f2
  Do not choose an overly broad base directory. Normalization merges path identities, so two different inputs must not map to the same sentinel.
  
  Disable Rust path normalization for a local profiling or debugging session:
-@@ -315,8 +317,8 @@ library that a link or a metadata-only output reads is the exception, described
+@@ -322,8 +324,8 @@ library that a link or a metadata-only output reads is the exception, described
  A `#[link(kind = "static")]` attribute can bundle an archive from another
  `-L` directory without a `-l` flag, so the key does not cover its contents.
  Kache checks each rlib before storing it and leaves one that carries such an
@@ -35,7 +35,7 @@ index 06e4875e0f9f85dfb96e213c74ce5d858712ef82..49af93fbdc428755a6401dc98d9f07f2
  
  A unit that links a Microsoft COFF library it can read (both linker indexes,
  recognized object machines), test binaries included, keys it by its content
-@@ -358,7 +360,7 @@ Linux workspace paths use `/proc/self/cwd` when possible, so running the debugge
+@@ -365,7 +367,7 @@ Linux workspace paths use `/proc/self/cwd` when possible, so running the debugge
  
  Generated sources under Cargo's profile directory appear under `/kache/profile` on every platform. Map that prefix to the profile you debug, for example `set substitute-path /kache/profile /absolute/path/to/target/debug`.
  
@@ -120,10 +120,10 @@ index 21805a5214c7eace8a788a4363ae7f3e9e670e3e..72d4923ba02aa84b7cbb73ec6ef0900b
      /// in either spelling of the home, and the same names below another root
      /// do not.
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index c84eac8b60b0537117b755e3bb00e39b47f5a28c..c222c59689c71039317be160d6365890e627c6a9 100644
+index 2d6841b84a39d5b103f7a39a05224e0f461581e9..c6ef2a789cc7a8e8b58e8d020ff562a0045bc186 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -1368,6 +1368,62 @@ fn crate_tree_digest_in(
+@@ -1413,6 +1413,62 @@ fn crate_tree_digest_in(
      tree_digest(roots, file_hasher, CRATE_TREE_MAX_ENTRIES)
  }
  
@@ -186,10 +186,10 @@ index c84eac8b60b0537117b755e3bb00e39b47f5a28c..c222c59689c71039317be160d6365890
  /// Names the tree guard skips directly under the crate directory. A build
  /// directory or a git checkout there is not what a macro reads, and `target`
  /// in particular is rewritten by the build this key belongs to. `OUT_DIR`
-@@ -4690,6 +4746,9 @@ fn compute_key_into(
- 
-     // ── Group A: source files + env deps (from dep-info pre-pass) ──
+@@ -4739,6 +4795,9 @@ fn compute_key_into(
      hasher.set_group("sources");
+     // The reported variables whose value the key holds as rustc saw it.
+     let mut keyed_env = HashMap::new();
 +    if let Some(checkout) = path_normalizer.git_checkout() {
 +        fold_git_package(&mut hasher, checkout, file_hasher);
 +    }
@@ -197,10 +197,10 @@ index c84eac8b60b0537117b755e3bb00e39b47f5a28c..c222c59689c71039317be160d6365890
          // A source is identified by its stable normalized path and bytes.
          // Hashing only a sorted content multiset lets swapping modules/assets
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index 5e463a421d6b436ae64a6d2358c56034e59b2bdd..3563b80026439f10f621adc2d9387284c02fba77 100644
+index ee047e6ebff4775ece467b19d2dfa377d8bae9d4..fa8ea6b1ad74013012b6ca095891fbfc37c169d1 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -22091,6 +22091,155 @@ fn key_matrix_manifest_dir_runtime_env_path_changes_key_across_workspaces() {
+@@ -22560,6 +22560,155 @@ fn key_matrix_manifest_dir_runtime_env_path_changes_key_across_workspaces() {
      );
  }
  
@@ -369,7 +369,7 @@ index daad80074ddf3704e38915e6932b66d5b1d1f44b..4971362b00b7924ca5724dbd48580a1a
          .with_profile_dir(parsed.profile_dir().as_deref())
          .with_base_dirs(&self.base_dirs)
 diff --git a/src/embedded_checkout.rs b/src/embedded_checkout.rs
-index 44b4d01592faab7bc2d487776c1f1889f7c32e38..c1523dc7191f3a192d201aaeb08d5a0b610bb028 100644
+index 0cd17b007beee0edec9c472eb40914eb02ff3426..006806ab9d7506e26c7cc7ae3bdb0016a7a0a592 100644
 --- a/src/embedded_checkout.rs
 +++ b/src/embedded_checkout.rs
 @@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
@@ -380,7 +380,7 @@ index 44b4d01592faab7bc2d487776c1f1889f7c32e38..c1523dc7191f3a192d201aaeb08d5a0b
  
  /// Bytes read from an artifact at a time.
  const CHUNK: usize = 1 << 20;
-@@ -187,7 +188,13 @@ impl Checkout {
+@@ -208,7 +209,13 @@ impl Checkout {
              return None;
          }
          let manifest = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
@@ -395,7 +395,7 @@ index 44b4d01592faab7bc2d487776c1f1889f7c32e38..c1523dc7191f3a192d201aaeb08d5a0b
          let spellings = checkout_spellings(Path::new(&manifest), root);
          // Keep the manifest and root distinct even when their normalized
          // spellings overlap. A retargeted symlink changes the canonical form.
-@@ -711,6 +718,30 @@ mod tests {
+@@ -786,6 +793,30 @@ mod tests {
          assert_ne!(identity("/w/a", "/x/y"), identity("/w/a/x", "/y"));
      }
  
@@ -439,7 +439,7 @@ index aaacdade532c7a8b81441cbc781793ac0aa05907..0dd2ae3b225bcf716768273a4488b229
          .with_profile_dir(args.profile_dir().as_deref())
          .with_base_dirs(base_dirs);
 diff --git a/src/path_normalizer.rs b/src/path_normalizer.rs
-index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835b0a51811 100644
+index 6de99fbfce9e40c5ca42cb105d40aaa496ec92a1..b7ccb37fc2972d32246bb479e2fcf24923085b71 100644
 --- a/src/path_normalizer.rs
 +++ b/src/path_normalizer.rs
 @@ -192,6 +192,55 @@ pub struct PathNormalizer {
@@ -668,7 +668,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
      }
  }
  
-@@ -2150,6 +2249,7 @@ mod tests {
+@@ -2194,6 +2293,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -676,7 +676,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          assert_eq!(n.normalize("hello world"), "hello world");
      }
-@@ -2349,6 +2449,7 @@ mod tests {
+@@ -2393,6 +2493,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -684,7 +684,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          assert!(n.remap_args().is_empty());
      }
-@@ -2473,6 +2574,7 @@ mod tests {
+@@ -2517,6 +2618,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: vec![("<WORKSPACE>".to_string(), dir.path().join("elsewhere"))],
              path_only_env_vars: Vec::new(),
@@ -692,7 +692,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          assert_eq!(
              n.diagnostic_roots(),
-@@ -2495,6 +2597,7 @@ mod tests {
+@@ -2539,6 +2641,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -700,7 +700,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          }
          .with_base_dirs(&[foreign.to_string()]);
          assert!(n.raw_prefixes().any(|prefix| prefix == foreign));
-@@ -2619,6 +2722,7 @@ mod tests {
+@@ -2709,6 +2812,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -708,7 +708,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
  
          let input = format!("{short}\\src\\main.rs");
-@@ -2669,6 +2773,7 @@ mod tests {
+@@ -2759,6 +2863,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -716,7 +716,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
  
          // On unix only the canonical form is in the rule set, so
-@@ -2734,6 +2839,7 @@ mod tests {
+@@ -2824,6 +2929,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -724,7 +724,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          })
          .into_iter()
          .collect();
-@@ -2833,6 +2939,7 @@ mod tests {
+@@ -2923,6 +3029,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -732,7 +732,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          }
      }
  
-@@ -3163,6 +3270,7 @@ mod tests {
+@@ -3253,6 +3360,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -740,7 +740,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          let args = n.remap_args();
          // 4 variants, all mapping to the CARGO_HOME target (/kache/.cargo).
-@@ -3682,6 +3790,7 @@ mod tests {
+@@ -3772,6 +3880,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots,
              path_only_env_vars: Vec::new(),
@@ -748,7 +748,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          let relative = source.strip_prefix(&base).unwrap().to_string_lossy();
          assert_eq!(
-@@ -3742,6 +3851,7 @@ mod tests {
+@@ -3832,6 +3941,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots,
              path_only_env_vars: Vec::new(),
@@ -756,7 +756,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
          let canonical_source = source.canonicalize().unwrap();
          assert_eq!(
-@@ -3947,6 +4057,7 @@ mod tests {
+@@ -4037,6 +4147,7 @@ mod tests {
                  ("<TARGET>".to_string(), designated.clone()),
              ],
              path_only_env_vars: Vec::new(),
@@ -764,7 +764,7 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
          };
  
          let target_root = normalizer
-@@ -4018,6 +4129,7 @@ mod tests {
+@@ -4108,6 +4219,7 @@ mod tests {
              configured_source_root_groups: Vec::new(),
              source_restore_roots: Vec::new(),
              path_only_env_vars: Vec::new(),
@@ -773,10 +773,10 @@ index e48ddc1d4472127e35e92df7426c4f8c4ec237b0..de78a0a334f7a482fa85ea63cd5b9835
  
          assert_eq!(
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index 56758fa2f6dee662b286db7615ddd55dceeafe41..8c094c3b0161fa5dd7a641c592caca528930acc4 100644
+index 7c93d178298382e6c5ed0e28ebef24ed9fce1219..cc14637690619f442d97004b81acc5dbaa1ee210 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
-@@ -6025,6 +6025,7 @@ fn configured_rustc_depinfo_roots(
+@@ -6039,6 +6039,7 @@ fn configured_rustc_depinfo_roots(
      env: &crate::invocation::InvocationEnv,
  ) -> Vec<(PathBuf, String, u8)> {
      crate::path_normalizer::PathNormalizer::from_invocation(workspace_root, env)
@@ -784,7 +784,7 @@ index 56758fa2f6dee662b286db7615ddd55dceeafe41..8c094c3b0161fa5dd7a641c592caca52
          .with_target_dir(target_dir)
          .with_profile_dir(profile_dir)
          .with_base_dirs(&config.base_dirs)
-@@ -7919,6 +7920,7 @@ fn compute_rustc_cache_key(
+@@ -7933,6 +7934,7 @@ fn compute_rustc_cache_key(
          workspace_root,
          args.invocation_env(),
      )

@@ -12,10 +12,10 @@ index 6db8c8fad874d845a43da1d471dbed856689e69c..3aa8c7380f9cca0f09cc3ea982d6aa2e
  The memory estimate cannot see what else is running: builds outside Kache, an editor, a browser. So the scheduler also checks whether the machine is short of memory, and keeps a ceiling on the slots compiles hold. Builds that share the cache directory share the ceiling. Ordinary admission takes a compile only while the slots held, its own included, stay within the ceiling. Compiles already running keep their slots when the ceiling falls below what they hold; new compiles wait until enough of them finish. A compile heavier than the ceiling waits for the whole pool to be free and runs alone. Recovery admission is bounded separately below.
  
 diff --git a/src/args.rs b/src/args.rs
-index 5107bfa7c62c01710ac29f1a0956dd77b42e5696..f5c5fb5b79ba292fa78fea6a0179f895486f96b4 100644
+index 1e0bac26abbcaa1177addf3ad7083d71847ef763..82d599ea164c1a6b5644b5a8e84e64351455a49e 100644
 --- a/src/args.rs
 +++ b/src/args.rs
-@@ -1374,6 +1374,25 @@ impl RustcArgs {
+@@ -1383,6 +1383,25 @@ impl RustcArgs {
          }
      }
  
@@ -42,10 +42,10 @@ index 5107bfa7c62c01710ac29f1a0956dd77b42e5696..f5c5fb5b79ba292fa78fea6a0179f895
      pub fn emits_link(&self) -> bool {
          self.emit.is_empty() || self.emit.iter().any(|kind| kind == "link")
 diff --git a/src/scheduler.rs b/src/scheduler.rs
-index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985fc477483 100644
+index e26466c2912433dadfa24d5198994157d27e78d0..b3c106f83892972eafdd9ac5068adf52c0b915ca 100644
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
-@@ -493,7 +493,7 @@ impl MissGuard {
+@@ -496,7 +496,7 @@ impl MissGuard {
      }
  
      /// Record the waited-for compiler child's peak memory under `weight_key`,
@@ -54,7 +54,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
      ///
      /// No-op when the scheduler did not admit this compile, on platforms
      /// without a memory sample, or when the child never ran.
-@@ -504,10 +504,7 @@ impl MissGuard {
+@@ -507,10 +507,7 @@ impl MissGuard {
          let Some(rss) = peak_child_rss_bytes() else {
              return;
          };
@@ -66,7 +66,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
      }
  }
  
-@@ -516,15 +513,17 @@ const UNIT_SEPARATOR: char = '\n';
+@@ -519,15 +516,17 @@ const UNIT_SEPARATOR: char = '\n';
  
  /// The key a rustc unit's peak memory is recorded under: its crate name, then
  /// what about the unit changes how much it takes. One crate's library, test
@@ -87,7 +87,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
      )
  }
  
-@@ -725,7 +724,7 @@ impl Scheduler {
+@@ -732,7 +731,7 @@ impl Scheduler {
      }
  
      /// Slots for the unit `weight_key` names: from its own sample, else from
@@ -96,7 +96,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
      fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
          let dir = self.weights_dir();
          let measured = read_weight(&dir, weight_key).or_else(|| {
-@@ -2093,6 +2092,18 @@ fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool>
+@@ -2100,6 +2099,18 @@ fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool>
      )
  }
  
@@ -115,7 +115,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
  /// Interpret `getrusage` output as peak child RSS in bytes.
  #[cfg(unix)]
  pub(crate) fn rss_from_getrusage(rc: i32, ru_maxrss: i64) -> Option<u64> {
-@@ -3878,6 +3889,23 @@ mod tests {
+@@ -3885,6 +3896,23 @@ mod tests {
                  "--emit=metadata",
                  "src/lib.rs",
              ]),
@@ -139,7 +139,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
          ];
          assert_eq!(
              keys.iter().collect::<std::collections::HashSet<_>>().len(),
-@@ -3891,7 +3919,7 @@ mod tests {
+@@ -3898,7 +3926,7 @@ mod tests {
      }
  
      #[test]
@@ -148,7 +148,7 @@ index 1ee9ba78ffdb8a25f574dd31f495151606cee92c..492e87d09934d9abb356bcc386cea985
          const MIB: u64 = 1024 * 1024;
          let dir = temp_cache();
          let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
-@@ -3908,9 +3936,11 @@ mod tests {
+@@ -3915,9 +3943,11 @@ mod tests {
          assert_eq!(scheduler.weight_for("app", false), 3);
          assert_eq!(scheduler.weight_for("other\nbuild", false), 1);
  

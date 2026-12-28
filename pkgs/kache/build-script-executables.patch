@@ -30,7 +30,7 @@ index 145f0502bcbe555c29dfed674dfbdcf9dc67a81a..21805a5214c7eace8a788a4363ae7f3e
  
  /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index 3a5661640bfe3b1d81cb242a89e816a8d2631544..56758fa2f6dee662b286db7615ddd55dceeafe41 100644
+index 861317f50efbcdc0fda67a9188e17dd92d922353..7c93d178298382e6c5ed0e28ebef24ed9fce1219 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
 @@ -226,9 +226,14 @@ where
@@ -51,10 +51,10 @@ index 3a5661640bfe3b1d81cb242a89e816a8d2631544..56758fa2f6dee662b286db7615ddd55d
  
  /// Whether the pre-key incremental lanes may run. Never on a re-entry after a
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index aa8b209fdf01e5cf954c19ad1b7e9e8b949c2034..a5ec24687d7aeb5b2f30ed180a0d6d76cd278237 100644
+index f7a417e5da4460627886b69f20718dc369231f16..8b40515067fc7d954d2f7797d569a9a241aa6156 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -15369,6 +15369,50 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
+@@ -15492,6 +15492,50 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
      }
  }
  
