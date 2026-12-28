@@ -325,6 +325,24 @@ elsewhere.
 Files under `dotfiles/system/main/` are captured system backups, not the policy
 source.
 
+## Agent database storage
+
+On main and laptop, `~/.t3/userdata`, `~/.local/share/opencode` and
+`~/.local/share/sleev` carry the Btrfs No_COW flag (`chattr +C`). Their SQLite
+databases rewrite small pages constantly; with copy-on-write they had split into
+up to 2.7 million extents, and a T3-like test load wrote 481 MB instead of
+195 MB. The cost is that Btrfs neither checksums nor compresses these files.
+
+`modules/home/workstation/database-nocow.nix` creates the folders and sets the
+flag before Home Manager installs or starts the apps, so databases on a new
+install get it from the start. Other filesystems are left alone. The flag only
+affects files created afterwards: for a database that already existed, each
+switch prints a warning until it is converted. Stop every app that has it open
+and check that no `-wal` file is left. That file can hold committed data: never
+delete it, run `pragma wal_checkpoint(truncate)` on the database instead. Copy
+the database to a new file in the same folder with `cp --reflink=never`, compare
+the two with `cmp` and swap them. Check the result with `lsattr`.
+
 ## Workstation build memory
 
 `workstation-oom-protect.service` runs the root-owned `host-tools oom-protect`

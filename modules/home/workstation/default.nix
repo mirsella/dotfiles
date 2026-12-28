@@ -14,6 +14,7 @@
     ./background-jobs.nix
     ./cliproxy.nix
     ./codexbar.nix
+    ./database-nocow.nix
     ./desktop-mcp.nix
     ./electron-theme.nix
     ./font-rendering.nix
