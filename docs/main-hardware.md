@@ -24,16 +24,25 @@ The minimum spinning duty is 20%, with a nonblocking 30% start kick for one seco
 
 Power Saver caps every channel at 70%, including the emergency response. In
 that profile power-profiles-daemon already disables CPU boost (3.4 GHz base
-clock, about 96 W package at full load), which keeps the die near 62°C with the
-CPU fans stopped. Lower clock caps were measured and rejected: 2.8 GHz still
+clock). On 2026-12-28 a sustained all-core AES load drew 105 W and settled near
+79°C with the CPU fans at about 660 RPM, whether the case floor was 20% or 30%.
+An earlier full-load measurement was 96 W and 62°C with those fans stopped.
+Lower clock caps were measured and rejected: 2.8 GHz still
 draws 88 W and 2.2 GHz 82 W, because the I/O die's share is fixed. At 90°C the
 CPU throttles itself, so the lower cap costs speed, not safety.
 
-`case_fans.channels` retains a 30% minimum. These channels follow whichever
-requests more airflow: the CPU curve or GPU edge temperature, rising from 30%
-at 50°C to the profile's maximum at 80°C. GPU demand is mapped onto the CPU
-curve's scale before taking the maximum and averaging. The CPU group follows
-only CPU temperature; the GPU keeps control of its own fans.
+`case_fans.channels` never stop. Their floor is `case_fans.minimum_duty` (30%,
+about 640 RPM) unless a profile sets `case_minimum_duty`; Power Saver uses 20%,
+about 430 RPM. A stopped fan still starts at `start_duty`. The chipset idles at
+58–60°C, right at the steps of its own fan, which Linux cannot control: about
+1960, 2470 and 2880 RPM. A lower floor can tip it to the next step, but does not
+always: at 20% it has idled at both 2470 and 2880 RPM.
+
+These channels follow whichever requests more airflow: the CPU curve or GPU edge
+temperature, rising from the floor at 50°C to the profile's maximum at 80°C. GPU
+demand is mapped onto the CPU curve's scale before taking the maximum and
+averaging. The CPU group follows only CPU temperature; the GPU keeps control of
+its own fans.
 
 The explicit role assignment uses channel 2 for the usual ASUS/Nuvoton CPU_FAN
 mapping and channels 1, 3 and 4 for case airflow. Individual PWM/RPM control was

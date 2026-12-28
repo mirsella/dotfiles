@@ -94,6 +94,14 @@ struct Ramp {
     minimum_temperature: u8,
     maximum_temperature: u8,
     maximum_duty: u8,
+    /// Replaces `case_fans.minimum_duty` in this profile. It may be below
+    /// `start_duty`, because a stopped fan still gets the start kick.
+    case_minimum_duty: Option<u8>,
+}
+impl Ramp {
+    fn case_floor(&self, case_fans: &CaseFans) -> u8 {
+        self.case_minimum_duty.unwrap_or(case_fans.minimum_duty)
+    }
 }
 
 impl Hardware {
@@ -169,9 +177,10 @@ impl Config {
             ensure!(
                 config.minimum_duty < ramp.maximum_duty
                     && config.start_duty <= ramp.maximum_duty
-                    && config.case_fans.minimum_duty <= ramp.maximum_duty
+                    && (config.minimum_duty..=ramp.maximum_duty)
+                        .contains(&ramp.case_floor(&config.case_fans))
                     && ramp.maximum_duty <= 100,
-                "Invalid {name} fan maximum/start duty"
+                "Invalid {name} fan maximum/start/case duty"
             );
         }
         if let Ok(value) = std::env::var("WATCHDOG_USEC") {
@@ -494,7 +503,7 @@ impl Control {
                     if raw >= maximum {
                         pwm(ramp.maximum_duty)
                     } else {
-                        interpolate(average, ramp, pwm(self.config.case_fans.minimum_duty))
+                        interpolate(average, ramp, pwm(ramp.case_floor(&self.config.case_fans)))
                     }
                 } else if sample.cpu >= maximum || cpu_average >= maximum {
                     pwm(ramp.maximum_duty)
@@ -858,16 +867,25 @@ mod tests {
     }
     #[test]
     fn profile_changes_reset_averaging_without_reinitializing_channels() {
-        let (_root, hardware, config) = fixture();
-        let readings = feedback(0, 600);
+        let (_root, hardware, mut config) = fixture();
+        let saver = config.profiles.get_mut("power-saver").unwrap();
+        saver.case_minimum_duty = Some(25);
+        let readings = feedback(64, 600);
         let mut control = Control::new(config, "power-saver".into(), &hardware, &readings).unwrap();
         let now = Instant::now();
         for _ in 0..3 {
             assert_eq!(
                 control.targets(sample(55, 50), &readings, now).unwrap(),
-                vec![77, 0, 77, 77]
+                vec![64, 0, 64, 64]
             );
         }
+        // A stopped case fan starts at the start duty, above its profile floor.
+        assert_eq!(
+            control
+                .targets(sample(55, 50), &feedback(64, 0), now)
+                .unwrap(),
+            vec![77, 0, 77, 77]
+        );
         control.change_profile("performance".into()).unwrap();
         assert_eq!(
             control.targets(sample(66, 45), &readings, now).unwrap(),
