@@ -13,7 +13,7 @@ pub mod insights;
 mod learning;
 mod weekly;
 mod workload;
-use learning::{Feedback, SessionCost, Traffic};
+use learning::{Decimal, Feedback, SessionCost, Traffic};
 use workload::Workload;
 
 const DAY: i64 = 86400;
@@ -24,6 +24,19 @@ const BIN: i64 = 600;
 // How far from a bin's edge a reading still counts for it.
 const BIN_EDGE: i64 = 210;
 const HISTORY: i64 = 28 * DAY;
+// Provider tier, plan name and relative weekly quota.
+const CLAUDE_PLANS: [(&str, &str, u64); 3] = [
+    ("default_claude_max_20x", "Ultra", 200),
+    ("default_claude_max_5x", "Max", 100),
+    ("default_claude_pro", "Pro", 20),
+];
+
+// The policy has two roles, set by each account's limits and not its plan name.
+// The first has no five-hour limit, or is the larger plan if both are alike.
+// Below, "Ultra" means the first role and "Max" the second.
+fn comes_first(a: (bool, u64), b: (bool, u64)) -> bool {
+    (a.0, std::cmp::Reverse(a.1)) < (b.0, std::cmp::Reverse(b.1))
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Window {
@@ -36,6 +49,10 @@ struct History {
     profile: Option<(i64, String)>,
     #[serde(default)]
     plan: Option<String>,
+    #[serde(default)]
+    windowed: bool, // Has a five-hour limit.
+    #[serde(default)]
+    decimal: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity: Option<Activity>,
     #[serde(default)]
@@ -281,6 +298,11 @@ struct Banked {
 }
 
 impl Limits {
+    // A five-hour limit, whether or not its window has started.
+    fn windowed(&self) -> bool {
+        self.session.is_some() || self.idle
+    }
+
     fn current_week(&self, now: i64) -> Result<Window> {
         let week = self.weekly.context("missing weekly limit")?;
         ensure!(
@@ -335,12 +357,17 @@ impl Limits {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .is_some_and(|at| at.timestamp() < read - 300);
         let current = |w: Option<Window>| w.is_some_and(|w| w.reset > now);
+        // Headers carry whole percents. Within a point of the precise reading
+        // they only repeat it with less detail.
+        let ahead =
+            |header: f64, read: f64| header > read && (header >= 100. || header >= read + 1.);
         if !(stale && current(self.weekly))
             && let Some(week) = quota_signal(file, "7d", now)
             && week.reset <= now + 7 * DAY + 60
             && (0.0..=100.0).contains(&week.used)
             && self.weekly.is_none_or(|old| {
-                old.reset <= now || ((week.reset - old.reset).abs() <= 60 && week.used > old.used)
+                old.reset <= now
+                    || ((week.reset - old.reset).abs() <= 60 && ahead(week.used, old.used))
             })
         {
             self.weekly = Some(week);
@@ -352,7 +379,7 @@ impl Limits {
             && self.session.is_none_or(|old| {
                 old.reset <= now
                     || s.used >= 100.
-                    || ((s.reset - old.reset).abs() <= 60 && s.used > old.used)
+                    || ((s.reset - old.reset).abs() <= 60 && ahead(s.used, old.used))
             })
         {
             self.session = Some(s);
@@ -360,8 +387,8 @@ impl Limits {
     }
 }
 
-// A cutover needs both Claude roles (including the linked Max used
-// by the stop rule) and Codex. A depleted but current meter is still valid.
+// A cutover needs the linked Claude account, whose priority Pace sets, a
+// second one and Codex. A depleted but current meter is still valid.
 pub(super) fn check_remote_accounts(report: &Value, now: i64) -> Result<()> {
     let rows = report["accounts"]
         .as_array()
@@ -370,24 +397,23 @@ pub(super) fn check_remote_accounts(report: &Value, now: i64) -> Result<()> {
         rows.iter().filter(|r| r["provider"] == "Claude").count() == 2,
         "Claude priority policy expects two active subscriptions"
     );
-    for (provider, plan, native) in [
-        ("Claude", Some("Max"), true),
-        ("Claude", Some("Ultra"), false),
-        ("OpenAI", None, false),
+    for (label, provider, native) in [
+        ("linked Claude", "Claude", true),
+        ("second Claude", "Claude", false),
+        ("OpenAI", "OpenAI", false),
     ] {
-        let label = plan.unwrap_or(provider);
         let row = rows
             .iter()
             .find(|r| {
                 r["provider"] == provider
-                    && plan.is_none_or(|p| r["plan"] == p && r["native"] == native)
+                    && (provider != "Claude" || r["native"] == native)
                     && r["unavailable"] != true
             })
             .with_context(|| format!("missing {label} quota on gateway"))?;
-        if plan == Some("Ultra") {
+        if provider == "Claude" && !native {
             ensure!(
                 row["priority"] == 0,
-                "expected default Ultra priority on gateway"
+                "expected default priority on the second Claude subscription"
             );
         }
         Limits::deserialize(&row["limits"])?
@@ -519,7 +545,15 @@ fn decide(
     now: i64,
     pattern: Option<&Pattern>,
 ) -> Result<Decision> {
-    let (choice, reason) = match (max.available(now)?, other.available(now)?) {
+    let (mut personal, shared) = (max.available(now)?, other.available(now)?);
+    // CLIProxy already skips an account that used up its five-hour limit, but its
+    // chats only leave before the reset if the other one is preferred. So keep
+    // comparing the plans instead of calling the limited one unwanted.
+    let waiting = personal.is_none() && shared.is_some() && max.current_week(now)?.used < 100.;
+    if waiting {
+        personal = max.weekly;
+    }
+    let (choice, reason) = match (personal, shared) {
         (None, None) => (0, "both-limited"),
         (None, Some(_)) => (-1, "max-limited"),
         (Some(_), None) => (1, "ultra-limited"),
@@ -529,7 +563,11 @@ fn decide(
             // A banked refill shortens the week that this balance must cover.
             let spans = [ultra.reset - u.reset, personal.reset - m.reset]
                 .map(|moved| (PACED_WEEK + moved).max(1));
-            return Ok(paced_reset(now, ultra, personal, &plans[1], pattern, spans));
+            let mut decision = paced_reset(now, ultra, personal, &plans[1], pattern, spans);
+            if waiting {
+                decision.move_by = None;
+            }
+            return Ok(decision);
         }
         _ if mode == Routing::UltraFirst => (-1, "manual"),
         _ if mode == Routing::MaxFirst => (1, "manual"),
@@ -727,12 +765,11 @@ impl Gateway {
                     .context("missing Claude tier")?;
                 history.profile = Some((now, tier.to_owned()));
             }
-            let (plan, price) = match history.profile.as_ref().map(|(_, s)| s.as_str()) {
-                Some("default_claude_max_20x") => ("Ultra", 200),
-                Some("default_claude_max_5x") => ("Max", 100),
-                Some("default_claude_pro") => ("Pro", 20),
-                _ => bail!("unknown Claude plan; check the weekly weight"),
-            };
+            let tier = history.profile.as_ref().map(|(_, s)| s.as_str());
+            let (_, plan, price) = CLAUDE_PLANS
+                .into_iter()
+                .find(|(name, ..)| tier == Some(*name))
+                .context("unknown Claude plan; check the weekly weight")?;
             // A confirmed weekly cap cannot be spent down further. Recheck
             // periodically for provider corrections, and immediately at reset.
             let limits =
@@ -782,11 +819,12 @@ impl Gateway {
         if file["provider"] == "claude" && measured == now {
             limits.merge_signals(file, measured, now);
         }
+        history.windowed = limits.windowed();
         let week = limits.current_week(now)?;
         let rate = history.observe(now, week);
         history.traffic.record(now, file);
         let session_cost = history.session_cost.observe(now, week, limits.session);
-        let hermes = if plan == "Ultra" {
+        let hermes = if file["provider"] == "claude" {
             insights::hermes_bins(file, now).unwrap_or_else(|e| {
                 eprintln!("Pace: Hermes counts unavailable; included in rest: {e:#}");
                 None
@@ -825,6 +863,8 @@ fn capped_limits(row: &Value, plan: &str, checked: i64, now: i64) -> Option<(Lim
     if limits.banked.iter().any(|b| b.weekly && b.ends > now) {
         return None;
     }
+    // An expired window leaves the next one unstarted.
+    limits.idle |= limits.session.is_some_and(|w| w.reset <= now);
     limits.session = limits.session.filter(|w| w.reset > now);
     limits.scoped.retain(|_, w| w.reset > now);
     Some((limits, at))
@@ -892,32 +932,45 @@ fn exhausted_reset(window: Option<Window>, now: i64) -> Option<i64> {
     (w.used >= 100.0 && w.reset > now && w.reset <= now + 5 * 3600 + 60).then_some(w.reset)
 }
 
-// Only the linked Max subscription has a five-hour stop rule. A running
-// but unexhausted window is not evidence that it caused the failure.
+// A running but unexhausted window is not evidence that it caused the failure.
 pub fn claude_reset() -> Result<()> {
     let dir = home()?.join(".cliproxy-rs");
     let reset = api::Client::configured(&dir)?
         .context("local mode uses the native Claude login")?
         .claude_reset()?
-        .context("no exhausted five-hour window on the linked Claude account")?;
+        .context("no exhausted five-hour window on a Claude account")?;
     println!("{reset}");
     Ok(())
 }
 
-fn linked_reset(dir: &std::path::Path) -> Result<Option<i64>> {
-    let (gateway, files) = credentials(dir)?;
-    let file = files
-        .iter()
-        .find(|f| {
-            f["name"] == "claude-native.json" && f["provider"] == "claude" && f["disabled"] != true
-        })
-        .context("no linked Claude account")?;
+fn session_reset(dir: &std::path::Path) -> Result<Option<i64>> {
+    let (gateway, mut files) = credentials(dir)?;
+    files.retain(|f| f["provider"] == "claude" && f["disabled"] != true);
+    ensure!(!files.is_empty(), "no active Claude account");
     let now = Utc::now().timestamp();
-    if let Some(at) = exhausted_reset(quota_signal(file, "5h", now), now) {
-        return Ok(Some(at));
+    let rejected = files
+        .iter()
+        .filter_map(|f| exhausted_reset(quota_signal(f, "5h", now), now))
+        .min();
+    if rejected.is_some() {
+        return Ok(rejected);
     }
-    eprintln!("CLIProxy has no confirmed five-hour rejection; checking the linked Claude quota");
-    Ok(exhausted_reset(gateway.claude_usage(file)?.session, now))
+    eprintln!("CLIProxy has no confirmed five-hour rejection; checking Claude usage");
+    let mut reset = None;
+    let mut failure = None;
+    for file in &files {
+        match gateway.claude_usage(file) {
+            Ok(limits) => {
+                let at = exhausted_reset(limits.session, now);
+                reset = reset.into_iter().chain(at).min();
+            }
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) if reset.is_none() => Err(e),
+        _ => Ok(reset),
+    }
 }
 
 type Counts = BTreeMap<i64, u32>;
@@ -1006,37 +1059,58 @@ impl Gateway {
         let priority = match mode {
             Routing::SoonestReset => 0,
             _ => {
-                let row = cached_row(snapshot, other, now);
-                let personal = limits(max)?;
-                let shared = limits(other)?;
+                let rows = [other, max].map(|file| cached_row(snapshot, file, now));
+                let linked = limits(max)?;
+                let second = limits(other)?;
+                let price = |row: Option<&Value>| row.and_then(|r| r["price"].as_u64());
+                // Either login can take either role. Manual modes name a plan, so
+                // for them only the size counts.
+                let limited = |l: &Limits| mode == Routing::PacedReset && l.windowed();
+                let prices = price(rows[0]).zip(price(rows[1]));
+                ensure!(
+                    prices.is_some() || limited(&linked) != limited(&second),
+                    "cannot tell the Claude plans apart until both have a usage reading"
+                );
+                let prices = prices.unwrap_or_default();
+                let swap = comes_first((limited(&linked), prices.1), (limited(&second), prices.0));
+                let (first, windowed, row) = if swap {
+                    (&linked, &second, rows[1])
+                } else {
+                    (&second, &linked, rows[0])
+                };
                 let pattern = row
                     .filter(|row| mode == Routing::PacedReset && row["hourly"].is_array())
                     .map(Pattern::deserialize)
                     .transpose()?;
-                let decision = decide(mode, &personal, &shared, now, pattern.as_ref())?;
-                let priority = decision.choice;
+                let decision = decide(mode, windowed, first, now, pattern.as_ref())?;
+                let priority = if swap {
+                    -decision.choice
+                } else {
+                    decision.choice
+                };
                 reason = decision.reason;
                 if priority == -1 && mode == Routing::PacedReset {
-                    expiry = Some((now + 300).min(shared.current_week(now)?.reset));
+                    expiry = Some((now + 300).min(second.current_week(now)?.reset));
                 }
                 if let Some(reset) = decision.move_by
                     && max["unavailable"] != true
                     && other["unavailable"] != true
-                    && cached_row(snapshot, max, now).is_some_and(|r| r["plan"] == "Max")
-                    && row.is_some_and(|r| r["plan"] == "Ultra")
+                    && rows.iter().all(Option::is_some)
                 {
                     let checked = snapshot["report"]["checked"]
                         .as_i64()
                         .context("missing meter timestamp")?;
-                    let ultra_id = other["id"]
+                    let second_id = other["id"]
                         .as_str()
-                        .context("missing Ultra credential ID")?;
+                        .context("missing second Claude credential ID")?;
                     if (0..360).contains(&(now - checked)) {
-                        let max_id = max["id"].as_str().context("missing Max credential ID")?;
+                        let linked_id = max["id"]
+                            .as_str()
+                            .context("missing linked Claude credential ID")?;
                         let (source, target) = if priority == 1 {
-                            (ultra_id, max_id)
+                            (second_id, linked_id)
                         } else {
-                            (max_id, ultra_id)
+                            (linked_id, second_id)
                         };
                         permit = Some(json!({"source":source, "target":target,
                             "reset":reset, "checked":checked, "expires":reset.min(now+90).min(checked+360),
@@ -1066,7 +1140,7 @@ impl Gateway {
                 "pace_until":expiry}),
                 )?;
             eprintln!(
-                "CLIProxy: Max priority {priority}, transfer permitted: {}",
+                "CLIProxy: linked account priority {priority}, transfer permitted: {}",
                 !permit.is_null()
             );
         }
@@ -1253,10 +1327,10 @@ fn read_meters(dir: &std::path::Path, mode: Routing) -> Result<(Gateway, Vec<Val
         row["name"] = json!(name);
         rows.push(row);
     }
-    if let Err(e) = insights::enrich(dir, &mut rows, &keys, &history, now) {
+    if let Err(e) = insights::enrich(dir, &mut rows, &keys, &mut history, now) {
         eprintln!("Pace: optional usage diagnostics unavailable: {e:#}");
     }
-    workload::attach(&mut rows, &history, now);
+    workload::attach(&mut rows, &keys, &history, now);
     weekly::record(&mut rows, &keys, &mut history, now, mode);
     util::atomic_write(&path, &serde_json::to_vec(&history)?)?;
     let mut snapshot = json!({"keys":keys,"report":{"checked":now}});
@@ -1296,6 +1370,33 @@ mod tests {
     }
 
     #[test]
+    fn roles_follow_the_five_hour_limit_then_the_plan_size() {
+        assert!(comes_first((false, 100), (true, 200)));
+        assert!(!comes_first((true, 200), (false, 100)));
+        assert!(comes_first((true, 200), (true, 100)));
+        assert!(!comes_first((false, 100), (false, 200)));
+        let history = |tier: usize, windowed| {
+            let (_, plan, _) = CLAUDE_PLANS[tier];
+            History {
+                profile: Some((0, String::new())),
+                plan: Some(plan.into()),
+                windowed,
+                ..Default::default()
+            }
+        };
+        let mut all = BTreeMap::from([
+            ("a".to_owned(), history(0, true)),
+            ("b".to_owned(), history(1, false)),
+            ("codex".to_owned(), History::default()),
+        ]);
+        let ((first, u), (_, m)) = workload::plans(&all).unwrap();
+        assert_eq!((first.as_str(), workload::share(u, m)), ("b", 2.));
+        all.get_mut("b").unwrap().windowed = true;
+        let ((first, u), (_, m)) = workload::plans(&all).unwrap();
+        assert_eq!((first.as_str(), workload::share(u, m)), ("a", 0.5));
+    }
+
+    #[test]
     fn capped_reuse_expires_from_measurement_and_never_crosses_resets() {
         let mut row = json!({"plan":"Max", "measured":100, "capped":true, "limits":{
             "weekly":{"used":100., "reset":3000}, "session":{"used":100., "reset":500},
@@ -1304,6 +1405,7 @@ mod tests {
         let (limits, at) = capped_limits(&row, "Max", 1700, 1899).unwrap();
         assert_eq!(at, 100);
         assert!(limits.scoped.is_empty() && limits.session.is_none());
+        assert!(limits.windowed());
         assert!(capped_limits(&row, "Ultra", 1700, 1899).is_none());
         assert!(capped_limits(&row, "Max", 1700, 1900).is_none());
         row["limits"]["banked"] = json!([{"label":"Reset", "left":1, "ends":1850, "weekly":true}]);
@@ -1338,6 +1440,13 @@ mod tests {
         limits.merge_signals(&file, 200, 200);
         assert_eq!(limits.weekly.unwrap().used, 50.);
         assert_eq!(limits.session.unwrap().used, 40.);
+        // A rounded header must not replace a more precise reading.
+        limits.weekly.as_mut().unwrap().used = 49.3;
+        limits.merge_signals(&file, 200, 200);
+        assert_eq!(limits.weekly.unwrap().used, 49.3);
+        limits.weekly.as_mut().unwrap().used = 49.;
+        limits.merge_signals(&file, 200, 200);
+        assert_eq!(limits.weekly.unwrap().used, 50.);
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Reset"] = json!("9000");
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-7d-Status"] = json!("rejected");
         file["quota"]["signals"]["Anthropic-Ratelimit-Unified-5h-Status"] = json!("rejected");
@@ -1497,10 +1606,19 @@ mod tests {
         );
         max.session = Some(Window {
             used: 100.0,
-            reset: 1000,
+            reset: 2 * HOUR,
         });
-        assert_eq!(paced(&max, &week(4 * DAY), 999)?, -1);
-        assert_eq!(paced(&max, &week(4 * DAY), 1000)?, 1);
+        // Out of its five-hour limit, Max's chats move only if Ultra can carry
+        // the work until the reset. With one point left there, they can wait.
+        assert_eq!(paced(&max, &week(4 * DAY), 0)?, -1);
+        let mut spent = week(4 * DAY);
+        spent.weekly.as_mut().unwrap().used = 99.;
+        assert_eq!(paced(&max, &spent, 0)?, 1);
+        assert_eq!(
+            decide(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?.choice,
+            1
+        );
+        assert_eq!(paced(&max, &week(4 * DAY), 2 * HOUR)?, 1);
         max.weekly.as_mut().unwrap().used = 100.0;
         assert_eq!(paced(&max, &week(4 * DAY), 1000)?, -1);
         assert_eq!(paced(&week(4 * DAY), &max, 2 * DAY)?, 1);
@@ -1508,6 +1626,35 @@ mod tests {
             decide(Routing::MaxFirst, &max, &week(4 * DAY), 0, None)?.choice,
             -1
         );
+        Ok(())
+    }
+
+    // pace.test.js runs the same cases on the applet's copy of this policy.
+    #[test]
+    fn picks_the_same_plan_as_the_applet() -> Result<()> {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            mode: Routing,
+            first: Limits,
+            second: Limits,
+            daily: f64,
+            workload: Option<Value>,
+            expect: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!("pace/policy-cases.json"))?;
+        for mut case in cases {
+            if let Some(load) = &mut case.workload {
+                for profile in ["mine", "external", "fixed_max"] {
+                    load[profile] = json!(vec![load[profile].clone(); 24]);
+                }
+            }
+            let pattern = Pattern::deserialize(json!({"workload":case.workload,
+                "daily":case.daily, "sampleSeconds":DAY, "hourly":vec![case.daily / 24.; 24]}))?;
+            let choice = decide(case.mode, &case.second, &case.first, 0, Some(&pattern))?.choice;
+            let expected = if case.expect == "first" { -1 } else { 1 };
+            assert_eq!(choice, expected, "{}", case.name);
+        }
         Ok(())
     }
 

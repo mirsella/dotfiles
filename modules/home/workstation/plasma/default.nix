@@ -255,7 +255,8 @@ in
       "plasma/plasmoids/org.mirsella.pace".source = pkgs.runCommand "plasma-pace" {
         nativeBuildInputs = [ pkgs.nodejs ];
       } ''
-        node ${./plasmoids/pace.test.js} ${./plasmoids/pace/Pace.js}
+        node ${./plasmoids/pace.test.js} ${./plasmoids/pace/Pace.js} \
+          ${../../../../pkgs/host-tools/src/cliproxy/pace/policy-cases.json}
         mkdir -p "$out/contents/ui"
         cp ${./plasmoids/pace}/metadata.json "$out/"
         cp ${./plasmoids/pace}/*.{qml,js} "$out/contents/ui"

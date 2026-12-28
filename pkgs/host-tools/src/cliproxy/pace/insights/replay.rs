@@ -30,6 +30,7 @@ fn trace(plans: [&History; 2], calls: &[Call]) -> Vec<Bin> {
 struct Scenario {
     start: [Window; 2],
     cost: [f64; 2],
+    share: f64,
 }
 
 fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Result<Value> {
@@ -52,7 +53,7 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
     let mut quiet = (0., 0_u32);
     let mut peak_buffer = 0_f64;
     let mut routed = [0.; 2];
-    let weights = [1., workload::MAX_SHARE];
+    let weights = [1., s.share];
     let mut last_move = None;
     for b in trace {
         let t = b.at;
@@ -63,8 +64,13 @@ fn simulate(trace: &[Bin], s: &Scenario, mode: Routing, allow_move: bool) -> Res
         if let Some(p) = pattern.as_mut() {
             let calls = previous.iter().chain(&recent).sum::<u32>();
             let pinned = (calls > 0).then(|| (previous[0] + recent[0]) as f64 / calls as f64);
-            p.workload =
-                Workload::learn(&observed, t, (s.cost[1] > 0.).then_some(s.cost[1]), pinned);
+            p.workload = Workload::learn(
+                &observed,
+                s.share,
+                t,
+                (s.cost[1] > 0.).then_some(s.cost[1]),
+                pinned,
+            );
             if let Some(load) = &p.workload {
                 peak_buffer = peak_buffer.max(load.extra(t));
             }
@@ -236,6 +242,7 @@ pub(super) fn run(
     path: Option<&Path>,
 ) -> Result<Value> {
     let (u, m) = plans(history)?;
+    let share = workload::share(u.1, m.1);
     let mut calls: Vec<Call> = if let Some(path) = path {
         serde_json::from_reader(fs::File::open(path)?)?
     } else {
@@ -264,6 +271,7 @@ pub(super) fn run(
         Scenario {
             start: trace[0].start,
             cost: [0.; 2],
+            share,
         },
     )?;
     let tail = &trace[trace.len().saturating_sub(144)..];
@@ -289,11 +297,12 @@ pub(super) fn run(
             Scenario {
                 start,
                 cost: [0., max_cost],
+                share,
             },
         )?);
     }
     Ok(
-        json!({"order":["Ultra","Max"],"maxPerUltra":workload::MAX_SHARE,"recordedLoad":recorded,"lastDayScenarios":stress}),
+        json!({"order":[u.1.plan, m.1.plan],"maxPerUltra":share,"recordedLoad":recorded,"lastDayScenarios":stress}),
     )
 }
 
@@ -315,6 +324,7 @@ mod tests {
                 },
             ],
             cost: [0.; 2],
+            share: 0.5,
         };
         let bin = |at, bytes| Bin {
             at,
@@ -346,6 +356,7 @@ mod tests {
                 reset: DAY,
             }; 2],
             cost: [0.; 2],
+            share: 0.5,
         };
         let trace = [Bin {
             at: 0,

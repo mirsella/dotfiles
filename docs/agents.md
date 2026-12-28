@@ -691,6 +691,11 @@ with `paced-reset` (default), `max-first` or `ultra-first`. The choice
 takes effect on Predator immediately for both workstations. Predator saves
 it in `/var/lib/cliproxy/.cliproxy-rs/claude-routing.json`.
 
+Paced reset gives each Claude account a role based on its limits, not its
+plan name. The one without a five-hour limit comes first. If both or neither
+have one, the larger plan does. Today that's Ultra, with Max second, and the
+rules below use those names.
+
 `paced-reset` favors the earlier reset when both plans can last until
 15 minutes before their own weekly resets. It budgets the next hour of
 personal work. In the hour before Ultra's target it accounts for the time it takes
@@ -710,7 +715,8 @@ Max's five-hour window comes before both rules. While its usage is more than
 five points ahead of the clock, new chats go to Ultra, even if Ultra is behind
 for the week. The exception is when Ultra can't cover all expected work until
 that window resets, or Ultra refills if sooner, with two points to spare. Then
-the weekly rules decide.
+the weekly rules decide. The same comparison continues after Max hits its
+five-hour limit, and decides whether its chats switch before the reset.
 
 With recent calls on the source plan, Paced reset can move a chat either
 way. In the twelve hours before reset, it checks whether ongoing
@@ -727,38 +733,52 @@ new reading for the next move. It skips retries, forks, subagents and
 requests larger than 256 KiB.
 
 The CLI also accepts `soonest-reset`. This gives both accounts equal priority
-so CLIProxy picks the earliest reset. Other modes adjust only Max's priority
-(+1 or −1 relative to Ultra's 0) based on available quota. They use Pace's
+so CLIProxy picks the earliest reset. Other modes adjust only the linked
+account's priority (+1 or −1 relative to the other's 0) based on available quota. They use Pace's
 snapshot and CLIProxy's rate-limit headers, querying Claude if the weekly window
 is missing. OpenAI keeps its own routing.
 
-The Max account uses a `request_scoped_errors` rule with
-`action: stop-and-cooldown`. For 429s the gateway checks Claude's quota
-headers first, then looks for five-hour or session-limit wording in the body
-if the headers are inconclusive. A weekly rejection takes precedence and
-allows immediate failover, as does a 429 with no identifiable window.
-On a five-hour rejection the current request stops. Each other chat still
-bound to Max gets its own stop on its next generation during cooldown.
-The stop releases that binding and sends `x-should-retry: false`. A new
-chat or a resend can use Ultra. Clients that ignore the header can still
-resend automatically. CLIProxy trusts advertised cooldowns up to five hours.
-Removing the rule from
-`claude-native.json` restores normal failover; token refreshes preserve edits.
+When Claude returns a 429, CLIProxy checks the quota headers first, then
+the error text. A weekly rejection takes precedence if both limits apply.
+The cutoff is the session affinity TTL (one hour), measured before retry jitter.
+
+The rules are the same for every Claude account:
+
+- A weekly limit that resets in less than an hour stops a bound chat once.
+  A later or unknown weekly reset allows immediate failover, as does a 429
+  with no identifiable window.
+- A five-hour limit stops a bound chat once unless the reset is at least an
+  hour away **and** another Claude account is ready and preferred. In that
+  case the same request continues there. An unknown reset keeps the stop.
+- An account is preferred if a new chat would go there: it has the higher
+  priority, or at equal priority the earlier weekly reset.
+- A new chat has no cache to keep, so it never stops. That includes new
+  subagents and forks of a bound chat.
+
+These rules need session affinity, but no `request_scoped_errors` entry.
+
+Each other bound chat gets the same decision on its next generation, using
+the remaining wait and current priorities. A stop sends `x-should-retry: false`
+and keeps the binding until it expires. Its text names the reset when known,
+and the `opencode-limit-retry` plugin resumes T3 threads then. A chat that waits can reuse its
+account after reset. A resend during cooldown can switch immediately, as
+can a new chat. Clients that ignore the header can still resend automatically.
+CLIProxy trusts advertised cooldowns up to five hours.
 
 The Nix package pins upstream's [merged #305](https://github.com/vayungodara/cliproxy-rs/pull/305).
 Final Claude 429 responses carry `Retry-After` when the error has a reset
 hint, including jitter, independent of scheduler backoff and probe windows.
 Without a provider hint the internal probe delay is not a reset time.
-Outside the explicit Max stop, Claude Code and OpenCode's `claude-agent`
+Outside these stops, Claude Code and OpenCode's `claude-agent`
 use normal SDK retries. A short
 cooldown can be retried after it expires. For longer waits, the T3
 limit-retry plugin continues an untouched failed
 top-level thread one minute after reset. For an explicit five-hour error
 without a reset time, `host-tools cliproxy claude-reset` requires an exhausted
-five-hour window on the linked Max account, confirmed by CLIProxy or Claude's
-usage endpoint. Ultra has no five-hour window. A later turn
-supersedes the scheduled run. The resume uses normal routing at that time;
-it does not reserve a particular credential. Standalone clients need a resend.
+five-hour window on a Claude account, confirmed by CLIProxy or Claude's
+usage endpoint. It returns the earliest one. A later turn
+supersedes the scheduled run. The resume follows normal routing, including
+any binding still live at that time. Standalone clients need a resend.
 
 The shipped gateway exposes `GET` and `PUT` on
 `/__sleev_local/settings/experimental/cache-warming` with the local management

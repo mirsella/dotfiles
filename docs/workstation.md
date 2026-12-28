@@ -124,7 +124,17 @@ If a check fails, such as at login before the network is up, both show
 The gateway can reuse a meter snapshot for four minutes. Predator also checks priority every
 minute against the latest gateway signals. A confirmed, fully spent Claude
 week can be reused for 30 minutes at most, never across its reset or while
-a banked reset could clear it. A manual
+a banked reset could clear it.
+
+Balances show one decimal. Claude reports its own, so Pace only lets a
+rounded gateway header replace that reading once it's at least a point higher.
+OpenAI reports whole percents, rounded up. Pace estimates its decimal from
+the gateway work since the last change and the work recent points took. The
+estimate stays within the reported point and only affects the balance and
+forecast. After a gap of over two hours, Pace shows the reported value until
+the next change. Use outside the gateway makes the estimate less exact.
+
+A manual
 refresh fetches the latest report from Predator. Countdown ticks don't rerun
 the forecast. Only the open popup needs the cut estimate.
 
@@ -160,8 +170,12 @@ first and Ultra can cover the work until then, it uses Max up instead. If ongoin
 would still empty it before its target, Pace can move a small chat on
 its next turn. For example, Max can help Ultra make it through the next
 six hours even if Max is behind its own weekly pace. Moves work both ways,
-but Pace keeps a reserve for other Ultra users. A confirmed Max five-hour
-rejection stops each affected chat once. A resend can use Ultra.
+but Pace keeps a reserve for other Ultra users. When a weekly or five-hour
+limit resets in less than an hour, each affected chat stops once so it can
+reuse its account after reset. Resending switches to the available plan.
+For a longer five-hour wait, the chat continues automatically if the other
+plan is ready and preferred. Pace judges that from the five-hour limit, both
+resets, the balances and expected use. It doesn't depend on the plan names.
 New chats also avoid Max while its five-hour limit is behind pace, if Ultra
 can cover the work until that limit resets.
 See [CLIProxy](agents.md#cliproxy) for the thresholds and exceptions.

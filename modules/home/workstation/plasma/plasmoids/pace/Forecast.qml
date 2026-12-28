@@ -43,7 +43,7 @@ Item {
         anchors.fill: parent
         visible: graph.rows.length > 0
         // The same work costs the same combined capacity in either plan.
-        // Draw Ultra below the split and Max between Ultra and the total.
+        // Draw the first plan below the split and the second up to the total.
         function allocation(c, row) {
             const ultra = row.plans[0].points
             const checked = graph.summary.checked

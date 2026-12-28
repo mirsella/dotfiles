@@ -6,6 +6,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), pace)
 
 assert.equal(pace.usageSplit({mine: 3.4, other: 1.1}), "≈76% / 24%")
 assert.equal(pace.usageSplit({mine: 0, other: 0}), "—")
+assert.deepEqual([null, 0, 0.04, 3, 53.44, 100].map(pace.percent), ["—", "0%", "<0.1%", "3.0%", "53.4%", "100%"])
 
 const now = 1797285600
 const day = 86400
@@ -38,15 +39,25 @@ const longTrace = pace.summary({checked: now, accounts: [
 ]}, now)
 assert.equal(longTrace.rows[0].points[0][0], longTrace.start)
 assert.equal(longTrace.rows[0].points[0][1], 80)
+const at = (row, days, before) => pace.valueAt(row.points, now + days * day, before)
+const close = (a,b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} vs ${b}`)
 assert.equal(claude.left, 160 / 3)
+// The estimated decimal replaces a whole-percent meter everywhere.
+const decimal = pace.summary({checked: now, accounts: [{...openai, estimated: 29.4}]}, now).rows[0]
+assert.equal(pace.percent(decimal.left), "70.6%")
+close(at(decimal, 0), 70.6)
+// Roles follow the five-hour limit, then the plan size, not the name.
+const order = (...plans) => pace.summary({checked: now, accounts: plans}, now).rows[0].plans.map(p => p.plan).join()
+const windowed = a => ({...a, limits: {...a.limits, idle: true}})
+assert.equal(order(max, ultra), "Ultra,Max")
+assert.equal(order(windowed(ultra), max), "Max,Ultra")
+assert.equal(order(windowed(max), windowed(ultra)), "Ultra,Max")
 assert.equal(pace.signed(claude.delta), "−13.3%")
 assert.equal(shared.left, 80)
 assert.equal(pace.signed(shared.delta), "−5.7%")
 assert.equal(shared.risk, false)
 assert.equal(personal.empty, now)
 assert.equal(pace.signed(personal.delta), "−28.5%")
-const at = (row, days, before) => pace.valueAt(row.points, now + days * day, before)
-const close = (a,b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} vs ${b}`)
 close(at(claude, 0), 80)
 close(at(ai, 0), 70)
 close(at(claude, 2, true), 60)
@@ -271,7 +282,7 @@ assert.equal(pace.routeAt(pacedRow(room, shortMax), now), "Ultra")
 for (const plan of ["Ultra", "Max"]) {
     const other = account(plan === "Ultra" ? "Max" : "Ultra", 0, 6/24, 0)
     other.limits.session = {used: 100, reset: now + 5 * 3600}
-    const only = left => pacedRow(account(plan, 100 - left, 6/24, 24), other)
+    const only = left => pacedRow(windowed(account(plan, 100 - left, 6/24, 24)), other)
     const i = plan === "Ultra" ? 0 : 1
     assert.equal(only(6).plans[i].risk, false)
     assert.equal(only(4).plans[i].risk, plan === "Ultra")
@@ -342,6 +353,18 @@ const routeNow = a => pace.summary({checked: now, accounts: [account("Ultra", 20
 assert.equal(routeNow(behind), 0)
 assert.equal(routeNow(bank(behind, now + day)), 1)
 assert.equal(pace.route([refill, project(account("Max", 1, 2, 1))], [40, 99], "soonest-reset", {}, now, {}), 1)
+// The controller's tests run the same cases, so the forecast matches its routing.
+function sharedChoice({mode, first, second, daily, workload}) {
+    const flat = n => Array(24).fill(n)
+    const load = workload && {...workload, mine: flat(workload.mine), external: flat(workload.external), fixed_max: flat(workload.fixed_max)}
+    const row = pace.summary({checked: 0, routing: mode, accounts: [
+        {plan: "Ultra", provider: "Claude", price: 200, daily, hourly: flat(daily / 24), limits: first, workload: load},
+        {plan: "Max", provider: "Claude", price: 100, limits: second}
+    ]}, 0).rows[0]
+    return ["first", "second"][row.routes[0][1]]
+}
+for (const c of JSON.parse(fs.readFileSync(process.argv[3], "utf8")))
+    assert.equal(sharedChoice(c), c.expect, c.name)
 const credit = "$1,000.00 of $2,000.00 left · Expires Jan 3, 2027 (UTC)"
 const tranche = {description: credit, checkedAt: now * 1000}
 assert.equal(pace.grant(tranche, now * 1000), credit)

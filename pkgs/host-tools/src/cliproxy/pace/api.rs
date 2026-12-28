@@ -312,7 +312,7 @@ fn router(dir: PathBuf, keys: Keys, feeds: Keys) -> Router {
         )
         .route(
             "/pace/v1/claude-reset",
-            get(|State(dir): State<PathBuf>| run(move || Ok(json!(super::linked_reset(&dir)?)))),
+            get(|State(dir): State<PathBuf>| run(move || Ok(json!(super::session_reset(&dir)?)))),
         )
         .route(
             "/pace/v1/routing",

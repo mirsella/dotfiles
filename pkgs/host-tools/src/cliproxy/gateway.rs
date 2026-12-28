@@ -299,7 +299,7 @@ fn show_predator(models: Result<usize>, pace: Result<(i64, Value)>) -> bool {
                         .unwrap_or_else(|| "learning rate".into());
                     println!("    Active sessions: {n} · {rate}");
                 }
-                if name == "Max" {
+                if row["limits"]["session"].is_object() || row["limits"]["idle"] == true {
                     let cost = row["sessionCost"]
                         .as_f64()
                         .map(|v| format!("{v:.1}× measured"))

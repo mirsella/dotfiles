@@ -20,7 +20,8 @@ function account(a, checked, now, start) {
     const plan = a.plan || a.name
     if (!week || a.unavailable || week.reset <= now)
         return { plan, missing: true }
-    const left = 100 - week.used
+    // OpenAI's meter only has whole percents. Pace estimates the decimal.
+    const left = 100 - (a.estimated ?? week.used)
     const banked = (a.limits.banked || []).filter(b => b.ends > now)
     // Match Limits::refill. A banked reset gets used just before it expires,
     // and the week still resets on its own day afterwards.
@@ -48,7 +49,7 @@ function account(a, checked, now, start) {
     for (const model in a.limits.scoped) {
         const w = a.limits.scoped[model]
         if (left && w.reset > now && w.used > 0)
-            details.push(model + ": " + (100 - w.used).toFixed(0) + "% left")
+            details.push(model + ": " + percent(100 - w.used) + " left")
     }
     return { plan, price: a.price, left, delta, reset: week.reset, refills, target, span, points, source: a,
              empty: left === 0 ? checked : null, risk: false, session, banked, details: details.join("   ·   ") }
@@ -302,8 +303,8 @@ function schedule(plans, checked, end) {
 // Both plans are available. Apply the gateway's new-chat policy to the
 // projected balances and Max window, not today's credential priorities.
 function route(plans, left, mode, step, t, max, share) {
-    if (mode === "max-first") return 1
-    if (mode === "ultra-first") return 0
+    const first = {"max-first": "Max", "ultra-first": "Ultra"}[mode]
+    if (first) return Math.max(0, plans.findIndex(p => p.plan === first))
     if (mode === "soonest-reset") {
         // CLIProxy decides this mode itself and only sees the real resets.
         const [u, m] = plans.map(p => p.reset > t ? p.reset : p.reset + 7 * day)
@@ -454,11 +455,11 @@ function forecast(row, mode, checked, end) {
     if (result.routes.length) row.routes = result.routes
     row.downtime = result.downtime
     row.wait = result.wait
-    // Running out of Max early is fine while Ultra covers it. Nothing replaces
-    // Ultra for its other users.
+    // The second plan can run out early while the first covers it. Nothing
+    // replaces the first for its other users.
     for (const p of plans)
         p.risk = p.empty !== null && p.empty < p.target - 1 &&
-            (plans.length === 1 || p.plan !== "Max" || result.short)
+            (p === plans[0] || result.short)
     if (!result.short) return
     if (!steps.some(s => s.mine > 0 || s.native.some(n => n > 0))) {
         row.cut = null
@@ -519,9 +520,10 @@ function provider(label, plans, mode, checked, end) {
     const reset = Math.min(...plans.map(p => p.reset))
     const row = {label, plans, reset}
     forecast(row, mode, checked, end)
-    // Chart units: full Ultra and OpenAI are 100, Max is 50.
+    // Chart units: a full Claude plan is half its price (Ultra 100, Max 50),
+    // and OpenAI is 100.
     // Keep individual meters and the balance cards in their own percentages.
-    const capacity = p => p.plan === "Max" ? 0.5 : 1
+    const capacity = p => label === "Claude" && p.price > 0 ? p.price / 200 : 1
     if (plans.length === 1) {
         const { left, delta, points } = plans[0]
         const scale = capacity(plans[0])
@@ -562,6 +564,13 @@ function asOf(report, now) {
     return t
 }
 
+// Match comes_first in the controller: the plan without a five-hour limit, then
+// the larger one. Its forecast and colours follow this order, not the names.
+function byRole(a, b) {
+    const windowed = p => Number(!!(p.limits?.session || p.limits?.idle))
+    return windowed(a) - windowed(b) || b.price - a.price
+}
+
 function summary(report, now) {
     if (!report) return { error: "Loading usage…", loading: true }
     if (report.gateway === "Local") return { local: true, rows: [] }
@@ -572,9 +581,8 @@ function summary(report, now) {
     const start = end - 7 * day
     const rows = []
     for (const label of ["Claude", "OpenAI"]) {
-        const plans = report.accounts.filter(a => a.provider === label)
+        const plans = report.accounts.filter(a => a.provider === label).sort(byRole)
             .map(a => account(a, report.checked, now, start))
-            .sort((a,b) => Number(b.plan === "Ultra") - Number(a.plan === "Ultra"))
         if (plans.length) rows.push(provider(label, plans, report.routing ?? "paced-reset", report.checked, end))
     }
     return { rows, checked: report.checked, start, end }
@@ -597,7 +605,8 @@ function preference(report, now) {
 
 function percent(value) {
     if (value == null) return "—"
-    return value > 0 && value < 0.1 ? "<0.1%" : Number(value.toFixed(1)) + "%"
+    if (value > 0 && value < 0.1) return "<0.1%"
+    return (value === 0 || value === 100 ? value : value.toFixed(1)) + "%"
 }
 
 function signed(delta) {

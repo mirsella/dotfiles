@@ -1,17 +1,35 @@
 //! Learn personal demand in Ultra points, independent of which login
 //! happened to serve it. Never treat missing counters as quiet time.
+//! "Ultra" and "Max" are the two roles assigned by `plans`.
 use super::*;
 
 type Plan<'a> = (&'a String, &'a History);
 
 pub(super) fn plans(history: &BTreeMap<String, History>) -> Result<(Plan<'_>, Plan<'_>)> {
-    let plan = |name: &str| {
-        history
-            .iter()
-            .find(|(_, h)| h.plan.as_deref() == Some(name))
-            .with_context(|| format!("no {name} history"))
+    let mut claude = history.iter().filter(|(_, h)| h.profile.is_some());
+    let (Some(a), Some(b), None) = (claude.next(), claude.next(), claude.next()) else {
+        bail!("the Claude policy needs the history of two subscriptions");
     };
-    Ok((plan("Ultra")?, plan("Max")?))
+    ensure!(price(a.1) > 0 && price(b.1) > 0, "unknown Claude plan");
+    let role = |h: &History| (h.windowed, price(h));
+    Ok(if comes_first(role(a.1), role(b.1)) {
+        (a, b)
+    } else {
+        (b, a)
+    })
+}
+
+fn price(history: &History) -> u64 {
+    CLAUDE_PLANS
+        .iter()
+        .find(|(_, plan, _)| history.plan.as_deref() == Some(*plan))
+        .map_or(0, |p| p.2)
+}
+
+// One Max point in Ultra points, from the plans' relative quotas. Don't measure
+// it from gateway traffic: other people and machines also spend these accounts.
+pub(super) fn share(ultra: &History, max: &History) -> f64 {
+    price(max) as f64 / price(ultra) as f64
 }
 
 pub(super) struct Bin {
@@ -77,6 +95,7 @@ pub(super) struct Workload {
 impl Workload {
     pub(super) fn learn(
         bins: &[Bin],
+        ratio: f64,
         now: i64,
         cost: Option<f64>,
         pinned: Option<f64>,
@@ -121,7 +140,7 @@ impl Workload {
             // this login, even when Sleev identifies it as personal.
             let fixed = if b.active[1] { 0. } else { b.spend[1] };
             fixed_max[h] += weight * fixed;
-            personal[h] += weight * (b.spend[0] - other + (b.spend[1] - fixed) * MAX_SHARE);
+            personal[h] += weight * (b.spend[0] - other + (b.spend[1] - fixed) * ratio);
             exposure[h] += weight / 6.;
             covered += 1;
             last = b.at + BIN;
@@ -145,7 +164,7 @@ impl Workload {
             mine: profile(personal),
             external: profile(outside),
             fixed_max: profile(fixed_max),
-            ratio: MAX_SHARE,
+            ratio,
             pinned,
             cost,
             burst,
@@ -283,26 +302,32 @@ impl Workload {
     }
 }
 
-// Max costs half of Ultra and gets half its weekly quota. Don't measure this
-// from gateway traffic: other people and machines also spend these accounts.
-pub(super) const MAX_SHARE: f64 = 0.5;
-
-pub(super) fn attach(rows: &mut [Value], history: &BTreeMap<String, History>, now: i64) {
-    let Ok(((_, u), (_, m))) = plans(history) else {
+pub(super) fn attach(
+    rows: &mut [Value],
+    keys: &[Option<String>],
+    history: &BTreeMap<String, History>,
+    now: i64,
+) {
+    let Ok(((ultra_key, u), (max_key, m))) = plans(history) else {
         return;
     };
-    let Some(max) = rows.iter().find(|r| r["plan"] == "Max") else {
+    let ratio = share(u, m);
+    let find = |key: &String| keys.iter().position(|k| k.as_ref() == Some(key));
+    let (Some(ultra_row), Some(max_row)) = (find(ultra_key), find(max_key)) else {
         return;
     };
+    let max = &rows[max_row];
+    if max["unavailable"] == true {
+        return;
+    }
     let cost = max["sessionCost"].as_f64();
-    let max_rate = max["activeSessions"]["hourly"].as_f64().unwrap_or_default() * MAX_SHARE;
+    let max_rate = max["activeSessions"]["hourly"].as_f64().unwrap_or_default() * ratio;
     let ultra = u.traffic.recent(now);
     let active = ultra + m.traffic.recent(now);
     let pinned = (active > 0).then(|| ultra as f64 / active as f64);
-    if let Some(ultra) = rows
-        .iter_mut()
-        .find(|r| r["plan"] == "Ultra" && r["hourly"].is_array())
-        && let Some(mut load) = Workload::learn(&observations([u, m]), now, cost, pinned)
+    let ultra = &mut rows[ultra_row];
+    if ultra["hourly"].is_array()
+        && let Some(mut load) = Workload::learn(&observations([u, m]), ratio, now, cost, pinned)
     {
         let hour = slot(now).1;
         let ultra_rate = ultra["activeSessions"]["hourly"]
@@ -343,7 +368,7 @@ mod tests {
         for b in &mut data {
             b.active[1] = false;
         }
-        let load = Workload::learn(&data, now, None, None).unwrap();
+        let load = Workload::learn(&data, 0.5, now, None, None).unwrap();
         assert_eq!(load.demand(now, now + HOUR).0, 0.);
         assert!((load.max_demand(now, now + HOUR) - 1.2).abs() < 1e-8);
     }
@@ -352,7 +377,7 @@ mod tests {
     fn moving_personal_calls_does_not_inflate_external_demand() {
         let now = 8 * HOUR;
         let mut data = bins();
-        let learn = |b: &[Bin]| Workload::learn(b, now, None, None).unwrap();
+        let learn = |b: &[Bin]| Workload::learn(b, 0.5, now, None, None).unwrap();
         let max = learn(&data);
         for b in &mut data[18..] {
             b.spend = [0.2, 0.];
@@ -397,7 +422,7 @@ mod tests {
     fn unexplained_burst_is_temporary_and_needs_recent_paired_coverage() {
         let now = 8 * HOUR;
         let mut data = bins();
-        let learn = |b: &[Bin], t| Workload::learn(b, t, None, None);
+        let learn = |b: &[Bin], t| Workload::learn(b, 0.5, t, None, None);
         assert!(learn(&data[..30], now).is_none());
         assert!(learn(&data, now + 1801).is_none());
         for b in &mut data[46..] {
@@ -416,7 +441,7 @@ mod tests {
     #[test]
     fn rescue_uses_time_to_first_refill_not_a_week_of_headroom() {
         let now = 8 * HOUR;
-        let mut load = Workload::learn(&bins(), now, None, Some(1.)).unwrap();
+        let mut load = Workload::learn(&bins(), 0.5, now, None, Some(1.)).unwrap();
         // 0.6 points each of personal and outside demand per hour. Ultra
         // would last four hours, two hours short of its reset.
         let u = Window {
@@ -484,7 +509,7 @@ mod tests {
     fn paced_moves_only_for_a_safe_rescue_or_expiring_surplus() {
         let now = 8 * HOUR;
         let mut pattern = Pattern {
-            workload: Workload::learn(&bins(), now, None, Some(1.)),
+            workload: Workload::learn(&bins(), 0.5, now, None, Some(1.)),
             daily: 10.,
             hourly: [10. / 24.; 24],
             weekend: None,

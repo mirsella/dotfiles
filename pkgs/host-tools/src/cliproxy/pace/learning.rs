@@ -178,6 +178,64 @@ impl SessionCost {
     }
 }
 
+// OpenAI reports its weekly meter in whole percents, rounded up. Estimate the
+// decimal from gateway work since the last tick and the work recent points took.
+// The estimate always stays within the reported point.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Decimal {
+    last: Option<(i64, Window)>,
+    // Work past the current point's start. Unknown after a gap, until the next tick.
+    into: Option<f64>,
+    since: f64, // Work since the reading that showed the last tick.
+    work: f64,
+    points: f64,
+}
+
+impl Decimal {
+    pub(super) fn observe(
+        &mut self,
+        now: i64,
+        week: Window,
+        work: impl Fn(i64, i64) -> f64,
+    ) -> Option<f64> {
+        let (at, old) = self.last.replace((now, week))?;
+        if week.used == 0. {
+            (self.into, self.since) = (Some(0.), 0.);
+            return None;
+        }
+        // The reset time only settles once a new week has some use.
+        let same_week = old.used == 0. || (week.reset - old.reset).abs() <= 60;
+        if !same_week || week.used < old.used || now - at > 2 * HOUR {
+            self.into = None;
+            return None;
+        }
+        let added = work(at, now);
+        self.since += added;
+        if week.used == old.used {
+            self.into = self.into.map(|w| w + added);
+        } else {
+            // The first point shows up with the first use, not after a full point.
+            let passed = week.used - old.used.max(1.);
+            if self.into.is_some() && old.used > 0. {
+                self.work = self.work * 0.95 + self.since;
+                self.points = self.points * 0.95 + passed;
+            }
+            // The tick happened somewhere in this interval.
+            self.into = Some(match (self.into, self.per_point()) {
+                (Some(w), Some(size)) => (w + added - size * passed).clamp(0., added),
+                _ => added / 2.,
+            });
+            self.since = 0.;
+        }
+        let part = (self.into? / self.per_point()?).min(1.);
+        (week.used < 100. && week.used.fract() == 0.).then_some(week.used - 1. + part)
+    }
+
+    fn per_point(&self) -> Option<f64> {
+        (self.points > 1.9 && self.work > 0.).then(|| self.work / self.points)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Traffic {
     last: Option<(i64, u64)>,
@@ -351,6 +409,36 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn estimates_the_decimal_within_the_reported_point() {
+        let mut meter = Decimal::default();
+        // 100 units of work per point, ten a minute. The meter rounds up.
+        let mut read = |minute: i64, used: f64, reset| {
+            let week = Window { used, reset };
+            meter.observe(minute * 60, week, |a, b| (b - a) as f64 / 6.)
+        };
+        assert_eq!(read(0, 0., DAY), None);
+        let mut shown = 0.;
+        for minute in 1..=45 {
+            let real = minute as f64 / 10.;
+            let value = read(minute, real.ceil(), 2 * DAY);
+            // Two full points have to pass before their size is known.
+            assert_eq!(value.is_some(), minute > 20, "{minute}");
+            if let Some(v) = value {
+                assert!((v - real).abs() < 0.11 && v >= shown, "{v} vs {real}");
+                shown = v;
+            }
+        }
+        // Heavier use than expected stops at the reported point.
+        assert_eq!(read(75, 5., 2 * DAY), Some(5.));
+        // After a gap, only the next tick tells where the point started.
+        assert_eq!(read(300, 9., 2 * DAY), None);
+        assert_eq!(read(301, 9., 2 * DAY), None);
+        assert!(read(302, 10., 2 * DAY).is_some());
+        assert_eq!(read(303, 100., 2 * DAY), None);
+        assert_eq!(read(304, 0., 9 * DAY), None);
     }
 
     #[test]

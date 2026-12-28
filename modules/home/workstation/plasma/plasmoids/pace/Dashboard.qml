@@ -49,8 +49,12 @@ Rectangle {
     component Balance: Row {
         required property var entry
         property bool large: false
+        property bool estimated: false
         anchors.horizontalCenter: parent.horizontalCenter
         spacing: 5
+        HoverHandler { id: balanceInfo }
+        QQC.ToolTip.visible: balanceInfo.hovered && estimated
+        QQC.ToolTip.text: "OpenAI only reports whole percents.\nThe decimal is estimated from your use since the last change."
         Label {
             id: amount
             text: Pace.percent(parent.entry.left)
@@ -150,7 +154,7 @@ Rectangle {
                             HoverHandler { id: explanation }
                             QQC.ToolTip.visible: explanation.hovered && !!QQC.ToolTip.text
                             QQC.ToolTip.text: ({
-                                "Runs out": "Red means the plan may run out more than 15 minutes before its next reset.\nMax only turns red if a wait would also exceed an hour.",
+                                "Runs out": "Red means the plan may run out more than 15 minutes before its next reset.\nThe second Claude plan only turns red if a wait would also exceed an hour.",
                                 "Banked": "Time left to use a banked limit reset.",
                                 "Downtime": "Longest time with no usable plan at your predicted pace, and when it starts."
                             })[text] ?? ""
@@ -187,7 +191,12 @@ Rectangle {
                             font.weight: Font.DemiBold
                             height: 17
                         }
-                        Balance { entry: card.row; large: true; height: 31 }
+                        Balance {
+                            entry: card.row
+                            large: true
+                            height: 31
+                            estimated: card.row.plans.some(p => p.source?.estimated != null)
+                        }
                         Row {
                             id: subscriptions
                             width: parent.width
@@ -196,6 +205,7 @@ Rectangle {
                                 Column {
                                     id: sub
                                     required property var modelData
+                                    required property int index
                                     width: metrics.width / card.row.plans.length
                                     Item {
                                         width: parent.width
@@ -204,8 +214,8 @@ Rectangle {
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             y: card.row.plans.length > 1 ? 0 : 7
                                             text: sub.modelData.plan
-                                            color: card.row.routes && text === "Max" ? view.colors.mint :
-                                                card.row.routes && text === "Ultra" ? view.colors.peach : view.colors.soft
+                                            color: !card.row.routes ? view.colors.soft :
+                                                sub.index ? view.colors.mint : view.colors.peach
                                         }
                                         Balance {
                                             visible: card.row.plans.length > 1

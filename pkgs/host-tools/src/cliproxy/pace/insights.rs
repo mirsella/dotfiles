@@ -42,7 +42,7 @@ pub fn hermes() -> Result<()> {
 
 pub(super) fn hermes_bins(file: &Value, now: i64) -> Result<Option<Counts>> {
     let data: Value = util::load_json(Path::new(BOT))?;
-    let id = account_digest(&file["email"]).context("missing Ultra email")?;
+    let id = account_digest(&file["email"]).context("missing Claude email")?;
     ensure!(
         (0..600).contains(&(now - data["checked"].as_i64().unwrap_or_default())),
         "missing or stale export"
@@ -70,7 +70,7 @@ pub(super) fn decision(
 ) -> Result<()> {
     let path = dir.join("pace-decisions.json");
     let mut rows: Vec<Value> = util::load_json(&path)?;
-    let state = json!({"mode":mode,"maxPriority":priority,"reason":reason,"transfer":transfer});
+    let state = json!({"mode":mode,"linkedPriority":priority,"reason":reason,"transfer":transfer});
     if rows.last().is_some_and(|row| {
         row["state"] == state && row["at"].as_i64().is_some_and(|at| at > now - DAY)
     }) {
@@ -108,6 +108,14 @@ impl Event {
             + self.output as f64 * 5.
             + self.read as f64 * 0.1
             + self.write as f64 * 1.25
+    }
+
+    // OpenAI counts cached tokens inside the input. With these weights, points on
+    // its weekly meter took the most even amounts of work.
+    fn openai_work(&self) -> f64 {
+        self.input.saturating_sub(self.read) as f64
+            + self.output as f64 * 6.
+            + self.read as f64 * 0.05
     }
 }
 
@@ -195,11 +203,25 @@ pub(super) fn enrich(
     dir: &Path,
     rows: &mut [Value],
     keys: &[Option<String>],
-    history: &BTreeMap<String, History>,
+    history: &mut BTreeMap<String, History>,
     now: i64,
 ) -> Result<()> {
     let log = events(dir, now, 2 * HOUR)?;
     for (row, key) in rows.iter_mut().zip(keys) {
+        if row["provider"] == "OpenAI"
+            && let Some(key) = key
+            && let Some(h) = history.get_mut(key)
+            && let Ok(week) = Window::deserialize(&row["limits"]["weekly"])
+        {
+            row["estimated"] = json!(h.decimal.observe(now, week, |from, to| {
+                log.iter()
+                    .filter(|e| {
+                        !e.failed && e.account == account_id(key) && from < e.at && e.at <= to
+                    })
+                    .map(Event::openai_work)
+                    .sum()
+            }));
+        }
         if let Some(key) = key
             && let Some(h) = history.get(key)
             && let Some(active) = sessions(&log, key, h, now)
