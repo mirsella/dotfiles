@@ -357,6 +357,15 @@ sudo "$(command -v host-tools)" arch-maintenance --oom-only
 
 Apply the Home Manager profile for the user-service drop-ins.
 
+Cargo starts every program it built through `~/.local/bin/cargo-runner`, set as
+`runner` in Cargo's `config.toml` on main and laptop. It lets each test and
+benchmark program map as much private memory as the machine has RAM. One that
+asks for more fails with `memory allocation of N bytes failed`; with
+`--no-fail-fast`, Cargo still runs the other test programs. On Dec 26, one test
+asked for 64 GiB and filled main's RAM and swap. `cargo run` and doctests have
+no limit. To run a test without it, such as one built with a sanitizer, set
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=env`.
+
 Main's `/etc` also sets oomd's `SwapUsedLimit=95%`, backed up under
 `dotfiles/system/main/` by `dotfiles/update-system-backup.sh`. The threshold is
 dormant because no cgroups are opted into oomd monitoring.

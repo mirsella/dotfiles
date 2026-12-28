@@ -41,6 +41,9 @@ codegen-backend = "llvm"
 
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
+{{- if or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop") }}
+runner = "{{ .chezmoi.homeDir }}/.local/bin/cargo-runner"
+{{- end }}
 rustflags = [
   # "-Clink-arg=-fuse-ld=lld",
   # "-Clink-arg=-fuse-ld=mold",

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Cargo starts every program it built through this script (`runner` in Cargo's
+# config.toml). Each test program may map as much private memory as the machine
+# has RAM: one that asks for more fails there, instead of filling RAM and swap
+# until the kernel kills other work. Its children get the same limit each.
+# Everything else, such as `cargo run`, starts unchanged.
+h='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+case ${1##*/} in
+  *-$h$h$h$h) ulimit -d "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" ;;
+esac
+exec "$@"
