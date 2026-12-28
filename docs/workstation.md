@@ -313,6 +313,10 @@ in logical capacity, with priority 100, swappiness 150 and watermark scale 125.
 Zram allocates physical RAM as needed; the logical limit does not reserve that
 amount. Predator keeps its existing server defaults.
 
+The same sysctl file keeps 512 MiB of RAM free and turns on background
+compaction. Without them, a USB transfer to a phone could find no free 16 KiB
+block and make the kernel kill a build while plenty of memory was reclaimable.
+
 `arch/maintenance/thp-defrag.conf` sets transparent huge-page `defrag` to
 `madvise`. The kernel default let failed huge-page requests from Rust builds wake
 `kswapd`, which evicted cached files that then had to be read from the SSD again.
