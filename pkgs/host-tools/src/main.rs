@@ -32,6 +32,7 @@ mod retire_images;
 mod salvage;
 mod setup;
 mod sweep;
+mod t3_always_on;
 mod t3_cleanup;
 mod t3_settings;
 #[cfg(test)]
@@ -126,6 +127,19 @@ enum Commands {
         base_dir: Option<PathBuf>,
         #[command(subcommand)]
         action: t3_settings::Operation,
+    },
+    /// Show whether T3 counts main and laptop as always on, or reset both.
+    ///
+    /// T3 decides from recorded uptime: always on is 22 hours up on two of the
+    /// last three days. Clients expect other machines to be offline at times
+    /// and load balancing picks them last.
+    T3AlwaysOn {
+        /// Forget the recorded uptime, so T3 decides again in two to three days.
+        /// Until then clients treat both machines as always on, but neither
+        /// downloads T3 updates in the background. Clients that are already
+        /// connected keep the old verdict until they reconnect.
+        #[arg(long)]
+        reset: bool,
     },
     /// Capture or merge Hex's portable preferences without copying private state.
     HexSettings {
@@ -361,6 +375,7 @@ fn run() -> Result<()> {
         Commands::ClaudeBrowserHook { browser_mcp } => claude_hook::run(&browser_mcp),
         Commands::CodexPluginHash { root } => codex_plugin::run(&root),
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),
+        Commands::T3AlwaysOn { reset } => t3_always_on::run(reset),
         Commands::HexSettings { action } => hex_settings::run(action),
         Commands::PearSettings { action } => pear_settings::run(action),
         Commands::HexModel { hex } => hex_model::run(&hex),

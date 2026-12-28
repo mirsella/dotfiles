@@ -66,6 +66,17 @@ runs the running server's own runtime CLI, so a stale launcher does not break
 capture or sync. Home Manager runs no settings watcher and no CLI-alignment
 unit.
 
+T3 has no always-on setting. Each server records when T3 Connect can reach it
+and counts the machine as always on after 22 hours up on two of the last three
+days. Clients expect a machine that falls short to be offline at times, and load
+balancing picks it last. `host-tools t3-always-on` shows the verdict for main
+and laptop; `--reset` deletes the record on both without restarting T3. Clients
+that are already connected keep the old verdict until they reconnect. The
+verdict stays undecided for two to three days and returns to "not always on" if
+the machine still sleeps or loses its T3 Connect tunnel. Clients treat undecided
+as always on, but T3 downloads updates in the background only on a machine it
+has confirmed as always on.
+
 Chezmoi stores portable T3 preferences and project registrations in
 `~/.config/t3code/portable-settings.json`. The Nix-built `t3-settings` helper
 captures fields listed in `pkgs/host-tools/src/t3-settings-allowlist.json`.
