@@ -5,7 +5,6 @@
 use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -156,42 +155,7 @@ fn hosts(flake: &Path) -> Result<Vec<String>> {
 }
 
 fn probe(host: &str, local: bool) -> Result<Probe> {
-    let mut command = if local {
-        Command::new("bash")
-    } else {
-        // Feeding the script to `bash -s` keeps it out of the remote login
-        // shell's quoting (predator's is nu).
-        let mut ssh = Command::new("ssh");
-        ssh.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            host,
-            "bash",
-        ]);
-        ssh
-    };
-    let mut child = command
-        .arg("-s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start probe for {host}"))?;
-    child
-        .stdin
-        .take()
-        .context("probe stdin")?
-        .write_all(PROBE.as_bytes())?;
-    let output = child.wait_with_output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "unreachable ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    parse_probe(&String::from_utf8_lossy(&output.stdout))
+    parse_probe(&crate::util::host_script(host, local, PROBE).context("unreachable")?)
 }
 
 fn desired(flake: &Path, host: &str, nixos: bool) -> Result<String> {

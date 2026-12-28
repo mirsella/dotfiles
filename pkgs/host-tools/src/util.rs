@@ -1,7 +1,13 @@
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    io::Write as _,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 pub fn path(path: &Path) -> Result<&str> {
     path.to_str().context("path is not UTF-8")
@@ -36,6 +42,46 @@ pub fn run(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Run a Bash script on this host, or on `host` over SSH, and return its stdout.
+pub fn host_script(host: &str, local: bool, script: &str) -> Result<String> {
+    let mut command = if local {
+        Command::new("bash")
+    } else {
+        // Feeding the script to `bash -s` keeps it out of the remote login
+        // shell's quoting (nu on every host).
+        let mut ssh = Command::new("ssh");
+        ssh.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            host,
+            "bash",
+        ]);
+        ssh
+    };
+    let mut child = command
+        .arg("-s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start script for {host}"))?;
+    child
+        .stdin
+        .take()
+        .context("script stdin")?
+        .write_all(script.as_bytes())?;
+    let output = child.wait_with_output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 pub fn json(program: &str, args: &[&str]) -> Result<Value> {
     serde_json::from_str(&output(program, args)?).with_context(|| format!("parse {program} JSON"))
 }
@@ -54,7 +100,6 @@ pub fn agent(seconds: u64) -> ureq::Agent {
 }
 
 pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write;
     let mut temporary =
         tempfile::NamedTempFile::new_in(path.parent().context("checkpoint lacks parent")?)?;
     temporary.write_all(contents)?;
