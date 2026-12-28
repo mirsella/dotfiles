@@ -36,6 +36,7 @@
       }
     ],
     "fileLinkOpenTarget": "dialog",
+    "foldBackgroundUpdates": true,
     "followUpBehavior": "queue",
     "fontFamilyCode": "",
     "fontFamilyComposer": "",
@@ -51,6 +52,7 @@
     "hostRequestNotificationsEnabled": true,
     "htmlPreviewWidth": "chat",
     "inAppNotificationsEnabled": true,
+    "keepRunningInTray": true,
     "labsWarningAccepted": true,
     "language": "en",
     "loadBalancingEnabled": true,
@@ -141,6 +143,7 @@
       ]
     },
     "defaultThreadEnvMode": "local",
+    "deleteOldToolCalls": true,
     "fallbackModelSelection": {
       "instanceId": "opencode",
       "model": "openai/gpt-6.3-astra",
@@ -151,6 +154,7 @@
         }
       ]
     },
+    "fastWorktreeCheckout": true,
     "favorites": [
       {
         "model": "opencode/deepseek-v4.1-flash-free",
@@ -446,7 +450,6 @@
     "removeAgentCreditsOnMerge": true,
     "sidebarAutoSettleAfterDays": null,
     "sidebarAutoSettleOnMerge": false,
-    "simlockDeviceHostsEnabled": true,
     "snoozePresets": [
       {
         "kind": "after",
