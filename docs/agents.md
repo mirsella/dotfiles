@@ -83,9 +83,9 @@ captures fields listed in `pkgs/host-tools/src/t3-settings-allowlist.json`.
 It excludes credentials, provider environment variables, browser profiles,
 saved connections, microphone devices, extra tracked project folders,
 onboarding state, window geometry and load-balancing weights, because each
-workstation prefers the other one. Raw `~/.t3` and Electron profile
-directories are ignored by chezmoi. Conversations and attachments need a
-separate backup.
+workstation sets itself to Normal and the other one to Prefer. Raw `~/.t3` and
+Electron profile directories are ignored by chezmoi. Conversations and
+attachments need a separate backup.
 T3 launches its own OpenCode server for providers without `serverUrl`.
 The drop-in installed by `bootstrap-agent-tools` sets their `OPENCODE_CONFIG`
 to the packaged config before every T3 service start. It hides native
