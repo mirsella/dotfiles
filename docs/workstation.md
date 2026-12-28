@@ -244,10 +244,10 @@ preferences with `hex-settings capture`. The bundle selects Cohere Transcribe,
 English transcription and UI, Meta+Space dictation, Ctrl+Alt+V paste-last,
 toggle recording, the current Labs switches and five-minute idle unloading.
 
-Cohere can't use vocabulary hints during recognition. Hex applies Global
-replacements after transcription. T3 uses Parakeet v3 in English and passes
-vocabulary hints to the model. `t3-settings sync` imports both the vocabulary
-and Global replacements from the Hex bundle into T3's dictionary. Keep aliases
+T3 uses Cohere Transcribe too. Cohere can't use vocabulary hints during
+recognition; Hex applies Global replacements after transcription. `t3-settings
+sync` imports both the vocabulary and Global replacements from the Hex bundle
+into T3's dictionary. Keep aliases
 specific: `new shell output` can map to `Nushell output` without changing
 `open a new shell`.
 
