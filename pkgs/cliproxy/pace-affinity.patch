@@ -39,6 +39,34 @@ index 8650d73..53ed51d 100644
      // Server.Stop closes the HTTP server without draining (http.Server.Close).
      drop(server);
      served
+diff --git a/crates/cpa-exec/src/lib.rs b/crates/cpa-exec/src/lib.rs
+index 94a50f1..66e93f5 100644
+--- a/crates/cpa-exec/src/lib.rs
++++ b/crates/cpa-exec/src/lib.rs
+@@ -82,6 +82,7 @@ mod payload_barrier;
+ mod payload_media;
+ pub mod proxy;
+ mod quota;
++pub use quota::claude_reset_delay;
+ mod rawjson;
+ mod replay;
+ #[cfg(test)]
+diff --git a/crates/cpa-exec/src/quota.rs b/crates/cpa-exec/src/quota.rs
+index 1e62b58..c4034c6 100644
+--- a/crates/cpa-exec/src/quota.rs
++++ b/crates/cpa-exec/src/quota.rs
+@@ -102,6 +102,11 @@ pub(crate) fn rate_limit_reset_for_error(headers: &HeaderMap, body: &[u8]) -> Op
+     reset_for_error(headers, body, SystemTime::now(), fuzz())
+ }
+
++/// Pace compares the advertised reset to the cache TTL before adding retry jitter.
++pub fn claude_reset_delay(error: &ExecError) -> Option<Duration> {
++    reset_for_error(&error.headers, &error.body, SystemTime::now(), Duration::ZERO)
++}
++
+ /// [`reset`] with one exception: an explicit per-minute rate-limit error carries no
+ /// quota window, so an unclassified unified reset must not stretch its short
+ /// `Retry-After` into an hours-long cooldown. It applies only when the body is exactly
 diff --git a/crates/cpa-server/src/affinity.rs b/crates/cpa-server/src/affinity.rs
 index 3f446f8..cc93ba6 100644
 --- a/crates/cpa-server/src/affinity.rs
@@ -46,7 +74,7 @@ index 3f446f8..cc93ba6 100644
 @@ -19,6 +19,14 @@ struct Group {
      aliases: Vec<Key>,
  }
- 
+
 +/// A group as kept across restarts; `until` is its deadline in Unix seconds.
 +#[derive(serde::Serialize, serde::Deserialize)]
 +pub struct Saved {
@@ -61,7 +89,7 @@ index 3f446f8..cc93ba6 100644
 @@ -157,6 +165,27 @@ impl Cache {
          *self = Self::default();
      }
- 
+
 +    pub fn save(&self, now: Instant, wall: u64) -> Vec<Saved> {
 +        self.groups
 +            .values()
@@ -150,7 +178,7 @@ index f153973..c2fd9b4 100644
          Err(rejection) => return read_failed(&rejection),
      };
 diff --git a/crates/cpa-server/src/dispatch.rs b/crates/cpa-server/src/dispatch.rs
-index f3d5a50..b110d3b 100644
+index f3d5a50..b446f66 100644
 --- a/crates/cpa-server/src/dispatch.rs
 +++ b/crates/cpa-server/src/dispatch.rs
 @@ -1071,6 +1071,7 @@ async fn run_routed(
@@ -194,17 +222,16 @@ index f3d5a50..b110d3b 100644
                  if let Some(m) = &lcp {
                      tracker.lcp_session(m);
                  }
-@@ -2357,7 +2367,16 @@ async fn attempt(
+@@ -2357,22 +2367,41 @@ async fn attempt(
              || (call.operation == Operation::CountTokens
                  && classify::is_count_endpoint_missing(error, upstream)
                  && !action.force_cooldown);
 -        let outcome = if neutral {
-+        let outcome = if action.pace_stop {
++        let outcome = if action.pace_limit.is_some() {
 +            let mut denied = error.clone();
 +            denied.scope = cpa_core::exec::FailureScope::Credential;
 +            // A short probe cooldown is not evidence of the provider reset.
 +            if denied.retry_after.is_none() {
-+                denied.headers.insert("x-pace-probe", "1".parse().unwrap());
 +                denied.retry_after = Some(Duration::from_secs(60));
 +            }
 +            Outcome::Failure(denied)
@@ -212,30 +239,57 @@ index f3d5a50..b110d3b 100644
              Outcome::Neutral(error.clone())
          } else {
              Outcome::Failure(error.clone())
-@@ -2373,6 +2392,9 @@ async fn attempt(
+         };
+-        let stop = if action.matched {
++        let stop = if let Some(limit) = action.pace_limit {
++            // A new chat has no cache to keep, so it moves on at once.
++            matches!(lease.selection.pace_reason, "affinity" | "new-session-id")
++                && limit.should_stop(
++                    cpa_exec::claude_reset_delay(error),
++                    policy.session_affinity_ttl,
++                    lease.selection.pace_preferred_alternative,
++                )
++        } else if action.matched {
+             action.stop
+         } else {
+             (target.compact && classify::is_compact_fault(error)) || classify::is_request_invalid(error)
+         };
+         // A credential-wide quota ends this credential's model pool.
+-        let last_here = stop || i + 1 == target.models.len() || classify::credential_scoped(error);
++        let last_here = stop || action.pace_limit.is_some() || i + 1 == target.models.len() || classify::credential_scoped(error);
+         // Go returns a stopping bootstrap failure as is: an error, not a stream, so the
          // handler's bootstrap retries never see it. Any other one goes on as a
          // `streamBootstrapError`, whose `Headers()` are the stream's.
          let mut fault = fault;
-+        if action.pace_stop {
-+            fault.error.headers.insert("x-pace-stop", "1".parse().unwrap());
++        if stop && let Some(limit) = action.pace_limit {
++            limit.mark(&mut fault.error);
 +        }
          if stop {
              fault.bootstrap = None;
          } else if let Some(headers) = &fault.bootstrap {
 diff --git a/crates/cpa-server/src/errors.rs b/crates/cpa-server/src/errors.rs
-index 24a1f0b..2e711dd 100644
+index 24a1f0b..d243ada 100644
 --- a/crates/cpa-server/src/errors.rs
 +++ b/crates/cpa-server/src/errors.rs
-@@ -133,6 +133,20 @@ fn write_with(
+@@ -133,6 +133,29 @@ fn write_with(
      body: fn(u16, &str) -> String,
      direct_body: impl FnOnce(u16, &bytes::Bytes) -> bytes::Bytes,
  ) -> Response {
-+    if matches!(failure, Failure::Rejected {error, ..} | Failure::Exec(error)
-+        if error.headers.contains_key("x-pace-stop"))
++    if let Failure::Rejected {error, ..} | Failure::Exec(error) = failure
++        && let Some(limit) = error.headers.get("x-pace-stop")
 +    {
-+        // Even a header-only limit needs a stable signal for T3's reset lookup.
-+        let text = "Max five-hour usage limit. Resend to switch accounts.";
-+        let mut res = crate::respond::json(429, "application/json", body(429, text));
++        // T3 resumes the thread at the reset it reads here, in Claude Code's format.
++        let label = if limit == "weekly" {
++            "You've hit your weekly limit"
++        } else {
++            "Claude five-hour usage limit"
++        };
++        let reset = failure.retry_after().map_or_else(String::new, |seconds| {
++            let at = chrono::Utc::now() + std::time::Duration::from_secs(seconds + 59);
++            at.format(" · resets %-I:%M%P (UTC)").to_string()
++        });
++        let text = format!("{label}{reset}. Resend to switch accounts.");
++        let mut res = crate::respond::json(429, "application/json", body(429, &text));
 +        res.headers_mut()
 +            .insert("x-should-retry", HeaderValue::from_static("false"));
 +        if let Some(seconds) = failure.retry_after() {
@@ -254,17 +308,17 @@ index cf61e1f..70cf109 100644
 @@ -76,7 +76,7 @@ pub struct Turn {
      pub parts: Vec<Part>,
  }
- 
+
 -fn sha_hex(data: &[u8]) -> String {
 +pub(crate) fn sha_hex(data: &[u8]) -> String {
      format!("{:x}", Sha256::digest(data))
  }
- 
+
 diff --git a/crates/cpa-server/src/runtime.rs b/crates/cpa-server/src/runtime.rs
-index b73ef6d..7ee97d9 100644
+index b73ef6d..f6ec3e1 100644
 --- a/crates/cpa-server/src/runtime.rs
 +++ b/crates/cpa-server/src/runtime.rs
-@@ -1295,6 +1295,12 @@ pub struct Selection {
+@@ -1295,6 +1295,13 @@ pub struct Selection {
      pub session_parent: Option<String>,
      /// The session forked from `session_parent` (inherits its binding).
      pub session_fork: bool,
@@ -274,13 +328,14 @@ index b73ef6d..7ee97d9 100644
 +    /// Local Pace: request size bounds the cost of rebuilding a warm Claude cache.
 +    pub generation_bytes: Option<usize>,
 +    pub pace_reason: &'static str,
++    pub pace_preferred_alternative: bool,
      /// A request without an explicit session, for the LCP matcher (Go `pickLCP`). Set
      /// only with session affinity on; it then decides the binding instead of `session`.
      pub lcp: Option<Arc<crate::lcp::Request>>,
-@@ -1853,6 +1859,28 @@ impl CredentialStore {
+@@ -1853,6 +1860,28 @@ impl CredentialStore {
              .clone()
      }
- 
+
 +    /// Saves which credential each running chat is bound to, for [`Self::restore_affinity`].
 +    pub fn save_affinity(&self, path: &Path) -> std::io::Result<()> {
 +        let saved = {
@@ -306,7 +361,7 @@ index b73ef6d..7ee97d9 100644
      /// Go `RestoreCooldownStates`: live records of live credentials whose cooling is
      /// enabled, then a rewrite that drops everything else.
      fn restore_cooldowns(&self, dir: &std::path::Path) {
-@@ -2110,7 +2138,7 @@ impl CredentialStore {
+@@ -2110,7 +2139,7 @@ impl CredentialStore {
      /// [`Self::select_ranked`] with the choice a plugin scheduler made.
      pub(crate) fn select_picked(
          self: &Arc<Self>,
@@ -315,17 +370,35 @@ index b73ef6d..7ee97d9 100644
          policy: Arc<Policy>,
          admit: &Admit<'_>,
          ranks: &crate::scheduler::Ranks<'_>,
-@@ -2121,7 +2149,20 @@ impl CredentialStore {
+@@ -2121,7 +2150,37 @@ impl CredentialStore {
              let inner = self.read();
              let mut scheduler = self.scheduler.lock().unwrap_or_else(PoisonError::into_inner);
              let configured = matches!(pick, Pick::Configured);
-+            if configured && let Some((until, confirmed)) = scheduler.pace_pause(&selection, &policy, now) {
-+                let mut e = ExecError::local(429, FailureScope::Request, "Max five-hour usage limit. Resend to switch accounts.");
-+                e.retry_after = confirmed.then_some(until - now);
-+                e.headers.insert("x-pace-stop", "1".parse().unwrap());
-+                return Err(AcquireError::Scheduler(e));
+-            let (eligible, candidates) = ready(&inner.creds, &scheduler, &selection, &policy, admit, now, configured)?;
++            let available = ready(&inner.creds, &scheduler, &selection, &policy, admit, now, configured);
++            // Rank as for a new chat: by priority, then by the earlier weekly reset.
++            let ahead = |a: &Credential, b: &Credential| {
++                let (first, second) = (crate::scheduler::priority(a), crate::scheduler::priority(b));
++                first > second
++                    || (first == second
++                        && policy.strategy == crate::scheduler::Strategy::SoonestReset
++                        && ranks(a).weekly_reset.zip(ranks(b).weekly_reset).is_some_and(|(a, b)| a < b))
++            };
++            let preferred = |bound: &Credential, candidates: &[(&Arc<Credential>, String)]| {
++                bound.provider == "claude" && candidates.iter().any(|(other, _)| {
++                    other.provider == "claude" && other.id != bound.id
++                        && ahead(other, bound)
++                        && !ranks(other).exhausted
++                })
++            };
++            if configured && let Some(error) = scheduler.pace_pause(&mut selection, &policy, now, |id| {
++                available.as_ref().is_ok_and(|(_, candidates)| {
++                    inner.creds.iter().find(|c| c.id == id).is_some_and(|c| preferred(c, candidates))
++                })
++            }) {
++                return Err(AcquireError::Scheduler(error));
 +            }
-             let (eligible, candidates) = ready(&inner.creds, &scheduler, &selection, &policy, admit, now, configured)?;
++            let (eligible, candidates) = available?;
 +            scheduler.pace_reason = if !selection.exclude.is_empty() || selection.retry_round > 0 {
 +                "retry"
 +            } else if eligible.len() > candidates.len() {
@@ -336,18 +409,19 @@ index b73ef6d..7ee97d9 100644
              let refs: Vec<(&Credential, &str)> = candidates.iter().map(|(c, p)| (c.as_ref(), p.as_str())).collect();
              let chosen = match &pick {
                  // Go serves the candidate from its pre-call snapshot without checking it
-@@ -2146,6 +2187,7 @@ impl CredentialStore {
+@@ -2146,6 +2205,8 @@ impl CredentialStore {
                  }
              };
              let (c, m) = eligible.iter().find(|(c, _)| c.id == picked.id).unwrap();
 +            selection.pace_reason = scheduler.pace_reason;
++            selection.pace_preferred_alternative = configured && preferred(c, &candidates);
              let generation = scheduler.reserve_probe(c, m, now);
              (Arc::clone(c), lcp, generation, scheduler.dispatch())
          };
-@@ -3901,6 +3943,11 @@ pub(crate) fn credentials_changed(a: &Credential, b: &Credential) -> bool {
+@@ -3901,6 +3962,11 @@ pub(crate) fn credentials_changed(a: &Credential, b: &Credential) -> bool {
          || use_siwc(a) != use_siwc(b)
  }
- 
+
 +fn unix_now() -> u64 {
 +    let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH);
 +    now.map_or(0, |d| d.as_secs())
@@ -357,19 +431,19 @@ index b73ef6d..7ee97d9 100644
  /// sibling and a rename. The temp name does not end in `.json`, so a crash never leaves
  /// a loadable credential.
 diff --git a/crates/cpa-server/src/scheduler.rs b/crates/cpa-server/src/scheduler.rs
-index 3f658b2..73ea3b2 100644
+index 3f658b2..9a94cfe 100644
 --- a/crates/cpa-server/src/scheduler.rs
 +++ b/crates/cpa-server/src/scheduler.rs
 @@ -427,6 +427,7 @@ pub struct ErrorRule {
- 
+
  #[derive(Debug, Clone, Copy)]
  pub struct ErrorAction {
-+    pub(crate) pace_stop: bool,
++    pub(crate) pace_limit: Option<PaceLimit>,
      /// A configured request-scoped rule decided this outcome.
      pub matched: bool,
      pub stop: bool,
 @@ -443,6 +444,13 @@ fn metadata<'a>(c: &'a Credential, key: &str) -> Option<&'a Value> {
- 
+
  /// A credential's priority tier, as selection reads it.
  pub(crate) fn priority(c: &Credential) -> i64 {
 +    // A Paced reset override must never survive a stalled controller or reset.
@@ -381,14 +455,52 @@ index 3f658b2..73ea3b2 100644
 +    }
      integer(c, "priority").unwrap_or(0)
  }
- 
-@@ -479,6 +487,29 @@ fn oauth(c: &Credential) -> bool {
+
+@@ -479,6 +487,74 @@ fn oauth(c: &Credential) -> bool {
      c.str("api_key").is_none() && !c.attributes.contains_key("api_key")
  }
- 
+
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum PaceLimit {
++    Weekly,
++    FiveHour,
++}
++
++impl PaceLimit {
++    pub(crate) fn mark(self, error: &mut ExecError) {
++        let value = match self {
++            Self::Weekly => "weekly",
++            Self::FiveHour => "5h",
++        };
++        error.headers.insert("x-pace-stop", axum::http::HeaderValue::from_static(value));
++    }
++
++    pub(crate) fn should_stop(self, reset: Option<Duration>, ttl: Duration, preferred: bool) -> bool {
++        match self {
++            Self::Weekly => reset.is_some_and(|delay| delay < ttl),
++            Self::FiveHour => !preferred || reset.is_none_or(|delay| delay < ttl),
++        }
++    }
++}
++
++struct PacePause {
++    limit: PaceLimit,
++    until: Instant,
++    reset: Option<Instant>,
++    notified: std::collections::HashSet<crate::affinity::Key>,
++}
++
++fn pace_chat(s: &Selection, lcp: Option<&crate::lcp::Match>) -> Option<crate::affinity::Key> {
++    if let Some(found) = lcp {
++        return Some((s.lcp.as_ref()?.namespace(&s.model), s.model.clone(), found.session.clone()));
++    }
++    let keys = session_keys(s)?;
++    Some(keys.root.unwrap_or(keys.primary))
++}
++
 +// A weekly rejection takes precedence, including simultaneous caps. A
 +// representative claim on its own describes normal responses too.
-+fn five_hour(error: &ExecError) -> Option<bool> {
++fn claude_limit(error: &ExecError) -> Option<PaceLimit> {
 +    let field = |key| error.headers.get(key).and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
 +    let status = field("anthropic-ratelimit-unified-5h-status");
 +    let claim = field("anthropic-ratelimit-unified-representative-claim");
@@ -396,65 +508,68 @@ index 3f658b2..73ea3b2 100644
 +    if field("anthropic-ratelimit-unified-7d-status") == "rejected"
 +        || field("anthropic-ratelimit-unified-7d-utilization").parse::<f64>() == Ok(1.)
 +        || (rejected && matches!(claim.as_str(), "seven_day" | "weekly" | "7d"))
-+        || status.starts_with("allowed")
 +    {
-+        return Some(false);
++        return Some(PaceLimit::Weekly);
 +    }
 +    if status == "rejected"
 +        || (rejected && matches!(claim.as_str(), "five_hour" | "five-hour" | "5h" | "session"))
 +        || field("anthropic-ratelimit-unified-5h-utilization").parse::<f64>() == Ok(1.)
 +    {
-+        return Some(true);
++        return Some(PaceLimit::FiveHour);
 +    }
-+    None
++    let text = crate::classify::rule_text(error).to_ascii_lowercase();
++    let mentions = |names: &[&str]| {
++        names.iter().any(|name| [" limit", " usage limit"].iter().any(|end| text.contains(&format!("{name}{end}"))))
++    };
++    if !field("anthropic-ratelimit-unified-7d-status").starts_with("allowed") && mentions(&["weekly"]) {
++        return Some(PaceLimit::Weekly);
++    }
++    (!status.starts_with("allowed") && mentions(&["session", "5-hour", "5 hour", "5h", "five-hour", "five hour"]))
++        .then_some(PaceLimit::FiveHour)
 +}
 +
  impl Policy {
      pub fn retry_limit(&self, c: &Credential) -> usize {
          integer(c, "request_retry")
-@@ -526,17 +557,19 @@ impl Policy {
-                 .flatten()
-         });
-         if let Some(rules) = rules {
--            let body = crate::classify::rule_text(error);
-             let status = i64::from(crate::classify::go_status(error));
-             for rule in rules {
-                 if rule.status <= 0 || rule.status != status {
-                     continue;
-                 }
--                let matches = rule.r#match.iter().any(|s| !s.is_empty() && body.contains(s))
--                    || rule
--                        .match_regex
--                        .iter()
--                        .any(|s| !s.is_empty() && regex::Regex::new(s).is_ok_and(|re| re.is_match(&body)));
-+                let pace_stop = status == 429 && c.provider == "claude"
-+                    && rule.action.eq_ignore_ascii_case("stop-and-cooldown")
-+                    && rule.match_regex.iter().any(|r| r.contains("session") && r.contains("limit"));
-+                let matches = if pace_stop { five_hour(error) } else { None }.unwrap_or_else(|| {
-+                    let body = crate::classify::rule_text(error);
-+                    rule.r#match.iter().any(|s| !s.is_empty() && body.contains(s))
-+                        || rule.match_regex.iter().any(|s| !s.is_empty() && regex::Regex::new(s).is_ok_and(|re| re.is_match(&body)))
-+                });
-                 if !matches {
-                     continue;
-                 }
-@@ -548,6 +581,7 @@ impl Policy {
+@@ -518,6 +594,21 @@ impl Policy {
+     }
+
+     pub fn error_action(&self, c: &Credential, error: &ExecError) -> ErrorAction {
++        let claude_quota = c.provider == "claude" && crate::classify::go_status(error) == 429;
++        let limit = claude_quota.then(|| claude_limit(error)).flatten();
++        // The same rule covers every Claude account. Decide whether to stop at each
++        // generation: a second chat can enter the last hour of a longer cooldown.
++        if self.session_affinity
++            && limit.is_some_and(|limit| limit == PaceLimit::FiveHour || error.retry_after.is_some())
++        {
++            return ErrorAction {
++                pace_limit: limit,
++                matched: true,
++                stop: false,
++                cooldown: true,
++                force_cooldown: true,
++            };
++        }
+         let file_rules: Option<Vec<ErrorRule>> =
+             metadata(c, "request_scoped_errors").and_then(|v| serde_json::from_value(v.clone()).ok());
+         let rules = file_rules.as_ref().filter(|r| !r.is_empty()).or_else(|| {
+@@ -548,6 +639,7 @@ impl Policy {
                      _ => continue,
                  };
                  return ErrorAction {
-+                    pace_stop,
++                    pace_limit: None,
                      matched: true,
                      stop,
                      cooldown,
-@@ -557,6 +591,7 @@ impl Policy {
+@@ -557,6 +649,7 @@ impl Policy {
          }
          let request = crate::classify::is_request_invalid(error);
          ErrorAction {
-+            pace_stop: false,
++            pace_limit: None,
              matched: false,
              stop: request,
              cooldown: !crate::classify::skips_cooldown(error),
-@@ -704,7 +739,11 @@ pub(crate) struct Scheduler {
+@@ -704,7 +797,11 @@ pub(crate) struct Scheduler {
      cursors: HashMap<(String, String), usize>,
      pub(crate) cooldowns: HashMap<(String, String), Cooldown>,
      /// Session affinity bindings (Go `SessionAffinitySelector.cache`).
@@ -462,15 +577,15 @@ index 3f658b2..73ea3b2 100644
 +    pub(crate) affinity: crate::affinity::Cache,
 +    last_pace_move: Option<Instant>,
 +    pace_sample: Option<u64>,
-+    pace_paused: HashMap<String, (Instant, bool)>,
++    pace_paused: HashMap<String, PacePause>,
 +    pub(crate) pace_reason: &'static str,
      /// Bindings of requests without an explicit session (Go
      /// `SessionAffinitySelector.matcher`).
      lcp: crate::lcp::Matcher,
-@@ -755,9 +794,44 @@ pub fn compat_cooling(cfg: &cpa_core::config::Config) -> Vec<(String, Option<boo
+@@ -755,9 +852,44 @@ pub fn compat_cooling(cfg: &cpa_core::config::Config) -> Vec<(String, Option<boo
          .collect()
  }
- 
+
 +/// Identifies the conversation behind a Claude session ID, which OpenCode replaces in a
 +/// running chat. The `claude-chat-continuity` OpenCode plugin tags the first message with
 +/// the chat's own ID. Without a tag, use the first user text: a fork keeps that message,
@@ -512,7 +627,7 @@ index 3f658b2..73ea3b2 100644
      fallback: Option<crate::affinity::Key>,
      /// The raw parent/alias session, for Go `isSubagentSession`.
      parent: String,
-@@ -769,8 +843,10 @@ fn session_keys(selection: &Selection) -> Option<SessionKeys> {
+@@ -769,8 +901,10 @@ fn session_keys(selection: &Selection) -> Option<SessionKeys> {
      let model = canonical_model(&selection.model).to_owned();
      let parent = selection.session_parent.clone().unwrap_or_default();
      let fallback = (!parent.is_empty() && parent != primary).then(|| (scope.clone(), model.clone(), parent.clone()));
@@ -523,33 +638,53 @@ index 3f658b2..73ea3b2 100644
          fallback,
          parent,
      })
-@@ -994,6 +1070,81 @@ impl Scheduler {
+@@ -994,6 +1128,101 @@ impl Scheduler {
              .map(|(c, _)| c)
      }
- 
-+    // Deliver the known stop once to each pre-existing binding. New sessions
-+    // and a resend after that stop are free to use the other credential.
-+    pub(crate) fn pace_pause(&mut self, s: &Selection, policy: &Policy, now: Instant) -> Option<(Instant, bool)> {
-+        if s.generation_bytes.is_none() || s.retry_round != 0 || !s.exclude.is_empty()
+
++    // Keep the binding for a chat that waits. During cooldown its second
++    // generation can rebind normally, even if the client replaced the session ID.
++    pub(crate) fn pace_pause(
++        &mut self,
++        s: &mut Selection,
++        policy: &Policy,
++        now: Instant,
++        preferred: impl Fn(&str) -> bool,
++    ) -> Option<ExecError> {
++        if s.retry_round != 0 || !s.exclude.is_empty()
 +            || self.pace_paused.is_empty() || !self.affinity(policy) { return None; }
-+        self.pace_paused.retain(|_, (end, _)| *end > now);
-+        if let Some(req) = &s.lcp {
++        self.pace_paused.retain(|_, pause| pause.until > now);
++        let (id, chat) = if let Some(req) = &s.lcp {
 +            let ns = req.namespace(&s.model);
 +            let found = self.lcp.find(&ns, req.prepared(), now)?;
-+            let until = *self.pace_paused.get(&found.auth)?;
-+            self.lcp.remove(&ns, &req.prepared().fingerprints, &found.auth, found.access, now);
-+            return Some(until);
++            let chat = pace_chat(s, Some(&found))?;
++            (found.auth, chat)
++        } else {
++            let keys = session_keys(s)?;
++            let id = keys.root.iter().chain([&keys.primary]).find_map(|key| self.affinity.get(key, now))?;
++            (id, keys.root.unwrap_or(keys.primary))
++        };
++        let pause = self.pace_paused.get_mut(&id)?;
++        // Counting tokens on the ready plan must neither consume a stop nor
++        // rebind the chat before its next generation.
++        if s.generation_bytes.is_none() {
++            s.session = None;
++            s.lcp = None;
++            return None;
 +        }
-+        let keys = session_keys(s)?;
-+        let id = keys.root.iter().chain([&keys.primary]).find_map(|key| self.affinity.get(key, now))?;
-+        let until = *self.pace_paused.get(&id)?;
-+        for key in std::iter::once(&keys.primary).chain(&keys.root) {
-+            self.affinity.compare_and_delete(key, &id);
++        let reset = pause.reset.map(|at| at.saturating_duration_since(now));
++        if !pause.limit.should_stop(reset, policy.session_affinity_ttl, preferred(&id))
++            || !pause.notified.insert(chat)
++        {
++            return None;
 +        }
-+        Some(until)
++        let mut error = ExecError::local(429, cpa_core::exec::FailureScope::Request, "Claude usage limit");
++        error.retry_after = reset.map(|_| pause.until - now);
++        pause.limit.mark(&mut error);
++        Some(error)
 +    }
 +
-+    // Both directions use the same permit on Max. Replacing it atomically
++    // Both directions use the same permit on one account. Replacing it atomically
 +    // revokes the opposite direction. Only move between ready credentials.
 +    fn pace_move<'a>(
 +        &mut self,
@@ -605,7 +740,7 @@ index 3f658b2..73ea3b2 100644
      /// [`Self::pick_ranked`], with the LCP binding of a request without an explicit
      /// session (Go `pickLCP`): its session identity, lineage and access generation.
      pub fn pick_session<'a>(
-@@ -1013,6 +1164,11 @@ impl Scheduler {
+@@ -1013,6 +1242,11 @@ impl Scheduler {
              if let Some(found) = self.lcp.find(&namespace, request.prepared(), now)
                  && let Some((c, _)) = candidates.iter().find(|(c, _)| c.id == found.auth)
              {
@@ -617,7 +752,7 @@ index 3f658b2..73ea3b2 100644
                  return Some((c, Some(found)));
              }
              let picked = self.pick_unbound(candidates, selection, policy.strategy, ranks)?;
-@@ -1039,12 +1195,18 @@ impl Scheduler {
+@@ -1039,12 +1273,25 @@ impl Scheduler {
          self.affinity.sweep(now, ttl);
          let fork = selection.session_fork;
          let subagent = !fork && cpa_common::session::is_subagent_session(&keys.primary.2, &keys.parent);
@@ -634,22 +769,46 @@ index 3f658b2..73ea3b2 100644
 +        let by_id = self.affinity.get_and_refresh(&keys.primary, now, ttl);
 +        let by_root = keys.root.as_ref().and_then(|root| self.affinity.get(root, now));
 +        let new_id = by_root.is_some() && by_root != by_id;
-+        let reuse = match by_root.or(by_id) {
++        let bound = by_root.or(by_id);
++        // A new subagent or fork follows its parent, but has no turn of its own to stop.
++        let reason = match &bound {
++            None => "inherited",
++            Some(_) if new_id => "new-session-id",
++            Some(_) => "affinity",
++        };
++        let reuse = match bound {
              // A bound credential that is no longer available is replaced, not inherited.
              Some(id) => find(&id),
              None => keys
-@@ -1054,7 +1216,10 @@ impl Scheduler {
+@@ -1054,7 +1301,10 @@ impl Scheduler {
                  .filter(|_| !subagent || policy.session_affinity_subagents)
                  .and_then(|id| find(&id)),
          };
 +        // Logged apart so a client that keeps replacing its session IDs stands out.
-+        if reuse.is_some() { self.pace_reason = if new_id { "new-session-id" } else { "affinity" }; }
++        if reuse.is_some() { self.pace_reason = reason; }
          let picked = match reuse {
 +            Some(c) if !subagent => self.pace_move(c, candidates, selection, ranks, now).unwrap_or(c),
              Some(c) => c,
              None => self.pick_unbound(candidates, selection, policy.strategy, ranks)?,
          };
-@@ -1103,6 +1268,7 @@ impl Scheduler {
+@@ -1081,6 +1331,16 @@ impl Scheduler {
+         if !self.affinity(policy) {
+             return;
+         }
++        if let Outcome::Failure(error) = outcome
++            && error.status == 429 && c.provider == "claude"
++            && policy.error_action(c, error).pace_limit.is_some()
++            && let Some(pause) = self.pace_paused.get_mut(&c.id)
++        {
++            if selection.generation_bytes.is_some() && let Some(chat) = pace_chat(selection, lcp) {
++                pause.notified.insert(chat);
++            }
++            return;
++        }
+         let success = match outcome {
+             Outcome::Success => true,
+             Outcome::Failure(error) if policy.error_action(c, error).cooldown => false,
+@@ -1103,6 +1363,7 @@ impl Scheduler {
              return;
          };
          let mut targets = vec![keys.primary.clone()];
@@ -657,22 +816,47 @@ index 3f658b2..73ea3b2 100644
          if let Some(fallback) = keys.fallback
              && !cpa_common::session::is_subagent_session(&keys.primary.2, &keys.parent)
          {
-@@ -1353,6 +1519,14 @@ impl Scheduler {
+@@ -1145,12 +1406,12 @@ impl Scheduler {
+         let providers_key = provider_keys.join(",");
+         let tier = candidates
+             .iter()
+-            .map(|(c, _)| integer(c, "priority").unwrap_or(0))
++            .map(|(c, _)| priority(c))
+             .max()?;
+         let mut ready: Vec<(&Credential, &str)> = candidates
+             .iter()
+             .copied()
+-            .filter(|(c, _)| integer(c, "priority").unwrap_or(0) == tier)
++            .filter(|(c, _)| priority(c) == tier)
+             .collect();
+         ready.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+         // Providers that have ready candidates, in the request's provider order.
+@@ -1353,6 +1614,24 @@ impl Scheduler {
      ) {
          let model = canonical_model(model);
          self.apply(c, model, outcome, policy, picked, seq, now);
 +        if let Outcome::Failure(error) = outcome
 +            && c.provider == "claude" && error.status == 429
-+            && policy.error_action(c,error).pace_stop
++            && let Some(limit) = policy.error_action(c, error).pace_limit
 +            && let Some(wait) = self.wait(c,model,now)
 +        {
-+            let confirmed = !error.headers.contains_key("x-pace-probe") && wait <= Duration::from_secs(18000);
-+            self.pace_paused.insert(c.id.clone(), (now + wait.min(Duration::from_secs(18000)), confirmed));
++            let reset = cpa_exec::claude_reset_delay(error).map(|d| now + d);
++            let until = now + wait;
++            // Concurrent rejections of the same window share one notification per chat.
++            let pause = self.pace_paused.entry(c.id.clone()).or_insert_with(|| PacePause {
++                limit, until, reset, notified: Default::default(),
++            });
++            if pause.until <= now || pause.limit != limit {
++                pause.notified.clear();
++            }
++            pause.limit = limit;
++            pause.until = until;
++            pause.reset = reset;
 +        }
          // Go stamps the failing state with the dispatch watermark; a credential-wide 429
          // also stamps the credential and every sibling state. A credential-level failure
          // stamps the credential even when it skips the cooldown (Go's auth-level branch
-@@ -1712,6 +1886,7 @@ impl Scheduler {
+@@ -1712,6 +1991,7 @@ impl Scheduler {
      /// Clears every cooldown of one credential (Go `ResetQuota`), returning the models
      /// that were cooling.
      pub fn reset(&mut self, id: &str) -> Vec<String> {
@@ -680,8 +864,8 @@ index 3f658b2..73ea3b2 100644
          let mut models: Vec<String> = self
              .cooldowns
              .keys()
-@@ -1992,6 +2167,7 @@ impl Scheduler {
- 
+@@ -1992,6 +2272,7 @@ impl Scheduler {
+
      /// Clears every cooldown of one credential; returns the model keys that had one.
      pub(crate) fn reset_cooldowns(&mut self, id: &str) -> Vec<String> {
 +        self.pace_paused.remove(id);
@@ -695,7 +879,7 @@ index 8ab17be..5b2df22 100644
 @@ -2098,10 +2098,31 @@ enum Ending<'a> {
      Failed(&'a cpa_core::exec::ExecError),
  }
- 
+
 +static PACE_DIR: std::sync::LazyLock<Option<std::path::PathBuf>> =
 +    std::sync::LazyLock::new(|| std::env::var_os("PACE_ACTIVITY_DIR").map(Into::into));
 +
@@ -771,7 +955,7 @@ index d729678..5544fac 100644
 --- a/crates/cpa-server/tests/claude_passthrough.rs
 +++ b/crates/cpa-server/tests/claude_passthrough.rs
 @@ -186,7 +186,11 @@ async fn claude_messages_end_to_end() {
- 
+
      // Non-streaming: JSON path, body forwarded byte for byte, upstream headers dropped.
      let json_body = r#"{ "model":"claude-opus-5-5",  "messages":[{"role":"user","content":"hi"}] }"#;
 -    let res = post(json_body).await.unwrap();
@@ -784,37 +968,61 @@ index d729678..5544fac 100644
      assert_eq!(res.headers()["content-type"], "application/json");
      assert!(res.headers().get("request-id").is_none() && res.headers().get("x-secret").is_none());
 diff --git a/crates/cpa-server/tests/scheduler_attempts.rs b/crates/cpa-server/tests/scheduler_attempts.rs
-index 7abbda3..b72074b 100644
+index 7abbda3..a49e77f 100644
 --- a/crates/cpa-server/tests/scheduler_attempts.rs
 +++ b/crates/cpa-server/tests/scheduler_attempts.rs
-@@ -21,6 +21,7 @@ enum Mode {
+@@ -21,6 +21,10 @@ enum Mode {
      FirstFails,
      Quota,
      FirstLimited(&'static str),
-+    MaxLimit(bool),
++    Success,
++    Limit { five: bool, weekly: bool, delay: &'static str },
++    /// The first credential's week resets in three days, the second's in this many.
++    Ties(u64),
      NoReset,
      RequestFault,
      Transport,
-@@ -39,6 +40,13 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
+@@ -39,6 +43,13 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
      let token = req.headers()["authorization"].to_str().unwrap().to_owned();
      mock.seen.lock().unwrap().push(token.clone());
      match mock.mode {
-+        Mode::MaxLimit(weekly) if token == "Bearer fake-a" && mock.seen.lock().unwrap().len() == 3 => {
++        Mode::Limit { five, weekly, delay } if token == "Bearer fake-a" && mock.seen.lock().unwrap().len() == 3 => {
 +            (StatusCode::TOO_MANY_REQUESTS, [
-+                ("retry-after", "100"),
-+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
++                ("retry-after", delay),
++                ("anthropic-ratelimit-unified-5h-status", if five { "rejected" } else { "allowed" }),
 +                ("anthropic-ratelimit-unified-7d-status", if weekly { "rejected" } else { "allowed" }),
 +            ], "rate limited").into_response()
 +        }
          Mode::Quota if token == "Bearer fake-b" => {
              (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "100")], "second quota").into_response()
          }
-@@ -149,7 +157,14 @@ impl Fixture {
+@@ -46,6 +57,20 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
+         Mode::FirstLimited(hint) if token == "Bearer fake-a" => {
+             (StatusCode::TOO_MANY_REQUESTS, [("retry-after", hint)], "quota").into_response()
+         }
++        Mode::Ties(days) => {
++            let first = token == "Bearer fake-a";
++            let limited = first && mock.seen.lock().unwrap().len() == 3;
++            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
++            let reset = now + 86400 * if first { 3 } else { days };
++            (if limited { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK }, [
++                ("content-type", "application/json".to_owned()),
++                ("retry-after", "7200".to_owned()),
++                ("anthropic-ratelimit-unified-5h-status", if limited { "rejected" } else { "allowed" }.to_owned()),
++                ("anthropic-ratelimit-unified-7d-status", "allowed".to_owned()),
++                ("anthropic-ratelimit-unified-7d-utilization", "0.5".to_owned()),
++                ("anthropic-ratelimit-unified-7d-reset", reset.to_string()),
++            ], "{\"ok\":true}").into_response()
++        }
+         Mode::NoReset => (StatusCode::TOO_MANY_REQUESTS, "quota").into_response(),
+         Mode::FirstFails if token == "Bearer fake-a" => {
+             (StatusCode::SERVICE_UNAVAILABLE, "first failed").into_response()
+@@ -149,7 +174,14 @@ impl Fixture {
              },
          ));
          rt.publish_policy(policy);
 -        let (url, proxy) = serve(router(rt.clone())).await;
-+        let app = if matches!(mode, Mode::MaxLimit(_)) {
++        let app = if matches!(mode, Mode::Limit { .. } | Mode::Success) {
 +            let config = Config::parse("observability:\n  usage:\n    usage-statistics-enabled: true\n").unwrap();
 +            rt.usage_queue().configure(true, &config);
 +            cpa_server::observability::router(&rt, router(rt.clone()))
@@ -825,52 +1033,168 @@ index 7abbda3..b72074b 100644
          Self {
              url,
              rt,
-@@ -185,6 +200,201 @@ impl Fixture {
+@@ -185,6 +217,317 @@ impl Fixture {
      }
  }
- 
-+#[tokio::test]
-+async fn max_five_hour_header_stops_each_bound_session_once_but_weekly_fails_over() {
+
++async fn bound_chats(five: bool, weekly: bool, delay: &'static str, ttl: u64) -> Fixture {
 +    use serde_json::json;
-+    for weekly in [false, true] {
-+        let fixture = Fixture::new(Mode::MaxLimit(weekly), &[
-+            json!({"priority":1,"email":"pace@example.test","request_scoped_errors":[{
-+                "status":429,"action":"stop-and-cooldown","match-regexr":["session limit"]
-+            }]}),json!({})
-+        ], Policy {
++    let source = json!({"priority":1,"email":"pace@example.test"});
++    let fixture = Fixture::new(Mode::Limit { five, weekly, delay }, &[source, json!({})], Policy {
++        session_affinity: true,
++        session_affinity_ttl: std::time::Duration::from_secs(ttl),
++        max_trusted_cooldown: std::time::Duration::from_secs(18000),
++        ..Policy::default()
++    }).await;
++    for id in ["one", "two"] {
++        assert_eq!(fixture.chat(id).await.status(), 200);
++    }
++    assert_eq!(fixture.seen(), ["Bearer fake-a", "Bearer fake-a"]);
++    fixture
++}
++
++impl Fixture {
++    async fn chat(&self, id: &str) -> wreq::Response {
++        self.turn(id, id).await
++    }
++
++    async fn turn(&self, id: &str, first_message: &str) -> wreq::Response {
++        wreq::Client::new().post(format!("{}/v1/messages", self.url))
++            .header("x-claude-code-session-id", id)
++            .json(&serde_json::json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":first_message}]}))
++            .send().await.unwrap()
++    }
++
++    fn priority(&self, priority: i64) {
++        let store = self.rt.store();
++        let mut source = (*store.get("a").unwrap()).clone();
++        source.metadata.insert("priority".into(), priority.into());
++        source.attributes.insert("priority".into(), priority.to_string());
++        store.reconcile(vec![source, (*store.get("b").unwrap()).clone()]);
++    }
++}
++
++#[tokio::test]
++async fn a_short_reset_stops_each_bound_chat_once_even_if_the_other_plan_is_preferred() {
++    for (five, weekly) in [(true, false), (false, true), (true, true)] {
++        let fixture = bound_chats(five, weekly, "3599", 3600).await;
++        fixture.priority(-1);
++        for id in ["one", "two"] {
++            let res = fixture.chat(id).await;
++            assert_eq!(res.status(), 429);
++            assert_eq!(res.headers()["x-should-retry"], "false");
++            assert!(res.headers().contains_key("retry-after"));
++            let label = if weekly { "weekly limit" } else { "five-hour usage limit" };
++            let text = res.text().await.unwrap();
++            assert!(text.contains(label) && text.contains(" · resets ") && text.contains("m (UTC)"), "{text}");
++            assert_eq!(fixture.seen().len(), 3);
++        }
++        assert_eq!(fixture.chat("new").await.status(), 200);
++        assert_eq!(fixture.turn("replacement", "one").await.status(), 200);
++        assert_eq!(fixture.chat("two").await.status(), 200);
++        assert!(fixture.seen()[3..].iter().all(|s| s == "Bearer fake-b"));
++    }
++}
++
++#[tokio::test]
++async fn a_new_subagent_never_stops() {
++    let fixture = bound_chats(true, false, "100", 3600).await;
++    let res = wreq::Client::new().post(format!("{}/v1/messages", fixture.url))
++        .header("x-claude-code-session-id", "one")
++        .header("x-claude-code-agent-id", "helper")
++        .json(&serde_json::json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":"task"}]}))
++        .send().await.unwrap();
++    assert_eq!(res.status(), 200);
++    // It starts on its parent's account, then moves on.
++    assert_eq!(&fixture.seen()[2..], ["Bearer fake-a", "Bearer fake-b"]);
++}
++
++#[tokio::test]
++async fn new_chats_ignore_an_expired_priority() {
++    let expired = serde_json::json!({"priority":-1,"pace_until":1});
++    let fixture = Fixture::new(Mode::Success, &[expired, serde_json::json!({})], Policy::default()).await;
++    assert_eq!(fixture.chat("new").await.status(), 200);
++    assert_eq!(fixture.seen(), ["Bearer fake-a"]);
++}
++
++#[tokio::test]
++async fn waiting_for_reset_keeps_the_binding_despite_a_priority_change() {
++    for weekly in [true, false] {
++        let fixture = bound_chats(!weekly, weekly, "100", 3600).await;
++        fixture.priority(-1);
++        assert_eq!(fixture.chat("one").await.status(), 429);
++        let count = wreq::Client::new().post(format!("{}/v1/messages/count_tokens", fixture.url))
++            .header("x-claude-code-session-id", "two")
++            .json(&serde_json::json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":"two"}]}))
++            .send().await.unwrap();
++        assert_eq!(count.status(), 200);
++        assert_eq!(fixture.chat("two").await.status(), 429);
++        // This mock counts locally. Neither the count nor the second stop goes upstream.
++        assert_eq!(fixture.seen().len(), 3);
++        fixture.rt.store().reset_cooldowns("a");
++        for id in ["one", "two", "new"] {
++            assert_eq!(fixture.chat(id).await.status(), 200);
++        }
++        assert_eq!(&fixture.seen()[3..], ["Bearer fake-a", "Bearer fake-a", "Bearer fake-b"]);
++    }
++}
++
++#[tokio::test]
++async fn long_five_hour_stops_follow_live_priority_and_require_a_known_reset() {
++    for (delay, priority, expected) in [
++        ("7200", -1, 200), ("7200", 0, 429), ("7200", 1, 429), ("", -1, 429),
++    ] {
++        let fixture = bound_chats(true, false, delay, 3600).await;
++        fixture.priority(priority);
++        let first = fixture.chat("one").await;
++        assert_eq!(first.status().as_u16(), expected);
++        if delay.is_empty() {
++            assert!(!first.headers().contains_key("retry-after"));
++        }
++        assert_eq!(fixture.chat("two").await.status().as_u16(), expected);
++        assert_eq!(fixture.seen().len(), if expected == 200 { 5 } else { 3 });
++        for id in ["one", "two"] {
++            assert_eq!(fixture.chat(id).await.status(), 200);
++        }
++        assert!(fixture.seen()[3..].iter().all(|s| s == "Bearer fake-b"));
++    }
++    let fixture = bound_chats(true, false, "7200", 3600).await;
++    assert_eq!(fixture.chat("one").await.status(), 429);
++    fixture.priority(-1);
++    assert_eq!(fixture.chat("two").await.status(), 200);
++    assert_eq!(fixture.seen().last().unwrap(), "Bearer fake-b");
++}
++
++#[tokio::test]
++async fn at_equal_priority_the_earlier_weekly_reset_is_preferred() {
++    for (days, expected) in [(1, 200), (5, 429)] {
++        let fixture = Fixture::new(Mode::Ties(days), &[serde_json::json!({"priority":1}), serde_json::json!({})], Policy {
++            strategy: cpa_server::scheduler::Strategy::SoonestReset,
 +            session_affinity: true,
-+            session_affinity_ttl: std::time::Duration::from_secs(3600),
++            max_trusted_cooldown: std::time::Duration::from_secs(18000),
 +            ..Policy::default()
 +        }).await;
-+        let client = wreq::Client::new();
-+        let send = |id: &'static str| client.post(format!("{}/v1/messages",fixture.url))
-+            .header("x-claude-code-session-id",id)
-+            .json(&json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":id}]})).send();
-+        for id in ["one","two"] {
-+            assert_eq!(send(id).await.unwrap().status().as_u16(),200);
++        assert_eq!(fixture.chat("one").await.status(), 200);
++        fixture.priority(-1);
++        assert_eq!(fixture.chat("other").await.status(), 200);
++        fixture.priority(0);
++        assert_eq!(fixture.chat("one").await.status().as_u16(), expected);
++        assert_eq!(fixture.seen()[..3], ["Bearer fake-a", "Bearer fake-b", "Bearer fake-a"]);
++    }
++}
++
++#[tokio::test]
++async fn weekly_failover_and_five_hour_preference_use_the_configured_affinity_boundary() {
++    for weekly in [false, true] {
++        let fixture = bound_chats(true, weekly, "600", 600).await;
++        if !weekly {
++            fixture.priority(-1);
 +        }
-+        assert_eq!(fixture.seen(),["Bearer fake-a","Bearer fake-a"]);
-+        for id in ["one","two"] {
-+            let res=send(id).await.unwrap();
-+            if !weekly {
-+                assert_eq!(res.status().as_u16(),429);
-+                assert_eq!(res.headers()["x-should-retry"],"false");
-+                assert!(res.text().await.unwrap().contains("five-hour usage limit"));
-+                assert_eq!(fixture.seen().len(),3);
-+            } else {
-+                assert_eq!(res.status().as_u16(),200);
-+            }
-+        }
-+        for id in ["new","one","two"] {
-+            assert_eq!(send(id).await.unwrap().status().as_u16(),200);
-+        }
-+        assert!(fixture.seen()[3..].iter().all(|s|s=="Bearer fake-b"));
-+        // A banked reset must end the stop along with the cooldown.
-+        fixture.rt.store().reset_cooldowns("a");
-+        for _ in 0..2 {
-+            assert_eq!(send("after reset").await.unwrap().status().as_u16(),200);
-+            assert_eq!(fixture.seen().last().unwrap(),"Bearer fake-a");
-+        }
++        assert_eq!(fixture.chat("one").await.status(), 200);
++        assert_eq!(fixture.seen().last().unwrap(), "Bearer fake-b");
++        // The second chat now has strictly less than one TTL left to wait.
++        assert_eq!(fixture.chat("two").await.status(), 429);
++        assert_eq!(fixture.chat("two").await.status(), 200);
 +    }
 +}
 +
@@ -891,10 +1215,10 @@ index 7abbda3..b72074b 100644
 +        fixture.seen().last().unwrap().clone()
 +    };
 +    let path = std::env::temp_dir().join(format!("pace-affinity-{}.json", std::process::id()));
-+    let before = Fixture::new(Mode::MaxLimit(false), &[json!({"priority":-1}), json!({})], policy.clone()).await;
++    let before = Fixture::new(Mode::Success, &[json!({"priority":-1}), json!({})], policy.clone()).await;
 +    assert_eq!(account(&before, "running").await, "Bearer fake-b");
 +    before.rt.store().save_affinity(&path).unwrap();
-+    let after = Fixture::new(Mode::MaxLimit(false), &[json!({"priority":1}), json!({})], policy).await;
++    let after = Fixture::new(Mode::Success, &[json!({"priority":1}), json!({})], policy).await;
 +    after.rt.store().restore_affinity(&path).unwrap();
 +    std::fs::remove_file(&path).unwrap();
 +    assert_eq!(account(&after, "running").await, "Bearer fake-b");
@@ -909,7 +1233,7 @@ index 7abbda3..b72074b 100644
 +        session_affinity_ttl: std::time::Duration::from_secs(3600),
 +        ..Policy::default()
 +    };
-+    let fixture = Fixture::new(Mode::MaxLimit(false), &[json!({"priority":-1}), json!({})], policy).await;
++    let fixture = Fixture::new(Mode::Success, &[json!({"priority":-1}), json!({})], policy).await;
 +    let client = wreq::Client::new();
 +    let account = async |id: &str, texts: &[&str]| {
 +        let content: Vec<_> = texts.iter().map(|text| json!({"type":"text","text":text})).collect();
