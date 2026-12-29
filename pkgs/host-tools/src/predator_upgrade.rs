@@ -78,13 +78,28 @@ fn available_bytes(output: &str) -> Result<u64> {
 
 #[derive(Deserialize)]
 struct LoginSession {
+    session: String,
     class: String,
 }
 
-fn has_login(output: &str) -> Result<bool> {
-    Ok(serde_json::from_str::<Vec<LoginSession>>(output)?
-        .iter()
-        .any(|session| !matches!(session.class.as_str(), "manager" | "manager-early")))
+/// A process left running after logout keeps its session listed as "closing",
+/// so only sessions in another state count.
+fn has_login(output: &str, state: impl Fn(&str) -> Result<String>) -> Result<bool> {
+    for session in serde_json::from_str::<Vec<LoginSession>>(output)? {
+        if !matches!(session.class.as_str(), "manager" | "manager-early")
+            && state(&session.session)?.trim() != "closing"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn session_state(id: &str) -> Result<String> {
+    capture(
+        "loginctl",
+        &["show-session", id, "--property=State", "--value"],
+    )
 }
 
 /// Fails while CLIProxy finished a request within `CLIPROXY_QUIET` of `now`.
@@ -114,7 +129,10 @@ fn cliproxy_quiet(dir: &Path, now: SystemTime) -> Result<()> {
 
 fn check_idle(user: &str) -> Result<()> {
     ensure!(
-        !has_login(&capture("loginctl", &["list-sessions", "--json=short"])?)?,
+        !has_login(
+            &capture("loginctl", &["list-sessions", "--json=short"])?,
+            session_state
+        )?,
         "a user is logged in"
     );
     // Direct SSH and public web connections. Remote CLIProxy clients arrive
@@ -350,11 +368,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_user_manager_is_not_a_login() -> Result<()> {
-        assert!(!has_login(r#"[{"class":"manager"}]"#)?);
-        assert!(has_login(r#"[{"class":"manager"},{"class":"user"}]"#)?);
-        assert!(has_login(r#"[{"class":"future-class"}]"#)?);
-        assert!(has_login(r#"[{}]"#).is_err());
+    fn only_open_sessions_beyond_the_user_manager_are_logins() -> Result<()> {
+        let state = |id: &str| {
+            Ok(match id {
+                "left" => "closing\n",
+                _ => "active\n",
+            }
+            .to_owned())
+        };
+        let login = |output: &str| has_login(output, state);
+        let manager = r#"{"session":"1","class":"manager"}"#;
+        let left = r#"{"session":"left","class":"user"}"#;
+        let open = r#"{"session":"3","class":"user"}"#;
+        assert!(!login(&format!("[{manager}]"))?);
+        assert!(!login(&format!("[{manager},{left}]"))?);
+        assert!(login(&format!("[{manager},{left},{open}]"))?);
+        assert!(login(r#"[{"session":"4","class":"future-class"}]"#)?);
+        assert!(login("[{}]").is_err());
         Ok(())
     }
 
