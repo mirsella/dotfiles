@@ -9,6 +9,7 @@
     inputs.hermes-agent.homeManagerModules.default
     ../../modules/home/workstation
   ];
+  workstation.bloodHex.enable = true;
   programs.hermes-agent.enable = true;
   services.hermes-agent = {
     enable = true;

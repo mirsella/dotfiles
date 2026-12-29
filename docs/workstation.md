@@ -240,9 +240,28 @@ host-tools cliproxy pace
 After pulling dotfiles updates on another workstation, repeat the activation.
 Refresh the Plasma widget after changing its credentials.
 
+## Blood Hex voice dictation
+
+Hosts with `workstation.bloodHex.enable` (laptop) run Blood Hex, the Hex 4 beta,
+instead of Hex 3. `pkgs/blood-hex` builds it from upstream's `blood` branch with
+Vulkan, because the official Linux build recognizes speech on the CPU only. To
+update it, change `rev`, `version` and the toolchain pins together; upstream's
+`scripts/install-toolchain.sh` lists the matching pins.
+
+On first start, `blood-hex.service` imports Hex 3's settings and history into
+`~/.blood-hex` and selects the Cohere model already in `~/.local/share/hex`.
+After that, change settings in the app; they stay on that machine, and Chezmoi
+does not track them. To import again, stop the service and move `~/.blood-hex` away.
+
+Its Wayland shortcuts need the `input` group, which lets every program of that
+user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for
+remote control permission. To go back to Hex 3, remove the option and activate;
+its settings and history are untouched.
+
 ## Hex voice dictation
 
-`modules/home/workstation/hex.nix` starts Hex with the graphical session on main and laptop.
+`modules/home/workstation/hex.nix` starts Hex 3 with the graphical session on
+hosts without Blood Hex (main).
 Home Manager owns `hex.service` and a hidden XDG autostart entry so the app's
 Launch at login toggle cannot create a second login launcher. `hex-model.service`
 installs the selected model if needed. Nix compiles Hex from the upstream `dev`

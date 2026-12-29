@@ -3,6 +3,7 @@ let
   executable = lib.getExe pkgs.hex;
   settings = "${pkgs.host-tools}/bin/host-tools hex-settings";
   supportDir = "${config.xdg.dataHome}/hex";
+  hex3 = !config.workstation.bloodHex.enable;
   desktop = pkgs.makeDesktopItem {
     name = "anomaly.hex";
     desktopName = "Hex";
@@ -19,13 +20,17 @@ let
   };
 in
 {
-  home.packages = [ pkgs.hex ];
+  # Blood Hex replaces the app, but the command and settings tool stay: T3's
+  # dictionary comes from the Hex 3 settings.
+  home.packages = lib.mkIf hex3 [ pkgs.hex ];
   home.file.".local/bin/hex".source = executable;
   home.file.".local/bin/hex-settings".source = pkgs.writeShellScript "hex-settings" ''
     exec ${settings} "$@"
   '';
 
-  xdg.dataFile."applications/anomaly.hex.desktop".source = "${desktop}/share/applications/anomaly.hex.desktop";
+  xdg.dataFile."applications/anomaly.hex.desktop" = lib.mkIf hex3 {
+    source = "${desktop}/share/applications/anomaly.hex.desktop";
+  };
 
   # One login owner. Hex deliberately leaves foreign/symlinked entries alone.
   xdg.configFile."autostart/anomaly.hex.desktop".text = ''
@@ -35,7 +40,7 @@ in
     Hidden=true
   '';
 
-  systemd.user.services.hex = {
+  systemd.user.services.hex = lib.mkIf hex3 {
     Unit = {
       Description = "Hex voice dictation";
       After = [ "graphical-session.target" ];
@@ -60,7 +65,7 @@ in
   };
 
   # The selected model is device-local data, not a file to put in Git.
-  systemd.user.services.hex-model = {
+  systemd.user.services.hex-model = lib.mkIf hex3 {
     Unit = {
       Description = "Ensure Hex's selected speech model is installed";
       After = [ "hex.service" ];
