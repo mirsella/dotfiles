@@ -299,7 +299,7 @@ T3 writes titles and commit messages with
 `anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
 denied because it exposes the whole model catalog.
 The `anthropic-grant-fallback` plugin moves grant sessions to the matching
-`claude-agent` model when the promotional credit, read through CodexBar, can't
+`claude-agent` model when the promotional credit in Claude Console can't
 cover a turn or the grant refuses a request for lack of credit. It notifies once
 when the credit runs out, then not again until the credit has renewed. Its state
 is in `~/.local/state/opencode/anthropic-grant-fallback/`.

@@ -383,6 +383,8 @@ assert lib.assertMsg (
   && lib.hasPrefix "path:/nix/store/" upgrade.flake
    && lib.hasInfix (builtins.unsafeDiscardStringContext "predator-upgrade '${upgrade.flake}' mirsella") unit.script
   && server.environment.etc."hermes-release-revision".text == "${flake.inputs.hermes-agent.rev}\n"
+  && server.environment.etc."hermes-release-tag".text
+    == "${(import ../modules/hermes-release.nix { inherit (flake) inputs; inherit lib; }).tag}\n"
   && builtins.elem pkgs.podman unit.path
   && (builtins.fromJSON server.environment.etc."immich-images.json".text)
     == builtins.fromJSON (builtins.readFile "${flake.inputs.immich-pins}/images.json")
@@ -523,10 +525,10 @@ assert lib.assertMsg (
   && server.systemd.services.camofox-browser.environment.CAMOFOX_BIND_HOST == "127.0.0.1"
   && server.systemd.services.camofox-browser.environment.VNC_RFB_BIND == "127.0.0.1"
   && server.systemd.services.camofox-browser.environment.NOVNC_PORT == "6080"
-  && server.systemd.services.camofox-browser.environment.CAMOUFOX_INSTALL_DIR
-    == "${flake.nixosConfigurations.predator.pkgs.camoufox}/lib/camoufox"
+  && server.systemd.services.camofox-browser.environment.CAMOUFOX_EXECUTABLE
+    == "${flake.nixosConfigurations.predator.pkgs.camoufox}/lib/camoufox/camoufox-bin"
   && lib.all (name: lib.any (package: lib.getName package == name)
-    server.systemd.services.camofox-browser.path) [ "which" "gawk" ]
+    server.systemd.services.camofox-browser.path) [ "which" "gawk" "util-linux" ]
   && lib.all (port: !(builtins.elem port server.networking.firewall.allowedTCPPorts))
      [ 5900 6080 9377 9378 9119 9120 ]
   && lib.all (text: lib.hasInfix text server.services.caddy.virtualHosts."hermes.mirsella.mooo.com".extraConfig)

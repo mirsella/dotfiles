@@ -15,7 +15,6 @@
     ./blood-hex.nix
     ./bluetooth-volume.nix
     ./cliproxy.nix
-    ./codexbar.nix
     ./database-nocow.nix
     ./desktop-mcp.nix
     ./electron-theme.nix

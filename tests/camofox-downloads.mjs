@@ -4,10 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const { attachDownloadListener, captureFetchedResource, clearTabDownloads } =
-  await import(pathToFileURL(process.argv[2]));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "camofox-download-test-"));
 process.env.CAMOFOX_DOWNLOADS_DIR = directory;
+const { attachDownloadListener, captureFetchedResource, clearTabDownloads } =
+  await import(pathToFileURL(process.argv[2]));
 const tab = { downloads: [] };
 const resource = {
   url: "https://example.com/resource.pdf",
@@ -54,18 +54,18 @@ try {
   await clearTabDownloads(tabState);
   assert.deepEqual(await fs.readdir(directory), []);
 
-  const stat = fs.stat;
-  fs.stat = async (file) => {
-    if (file.startsWith(directory)) throw new Error("download stat failed");
-    return stat(file);
+  const readFile = fs.readFile;
+  fs.readFile = async (file) => {
+    assert.equal(path.dirname(file), os.tmpdir());
+    throw new Error("staging read failed");
   };
   try {
     await onDownload(download);
     assert.equal(tabState.downloads.at(-1).filePath, null);
-    assert.match(tabState.downloads.at(-1).failure, /download stat failed/);
+    assert.match(tabState.downloads.at(-1).failure, /staging read failed/);
     assert.deepEqual(await fs.readdir(directory), []);
   } finally {
-    fs.stat = stat;
+    fs.readFile = readFile;
   }
   await clearTabDownloads(tabState);
 

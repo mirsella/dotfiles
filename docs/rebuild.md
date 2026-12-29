@@ -9,8 +9,7 @@ as the user; there is no `home-manager` CLI:
 "$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)/activate"
 ```
 
-Pacman/AUR own their application binaries, except Hex, the CLI behind the
-`~/.local/bin/codexbar` launcher (pinned in `pkgs/codexbar-cli`) and the writable
+Pacman/AUR own their application binaries, except Hex and the writable
 agent installs in [docs/agents.md](agents.md). Chezmoi owns editable application
 dotfiles; Home Manager activation does not run it. Root-owned Arch files come
 from `arch/`; see [Custom service programs](#custom-service-programs).
@@ -33,20 +32,23 @@ so it reuses their copied store paths instead of rebuilding them.
 
 Predator's daily upgrade refreshes every direct flake input except those in
 `HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`, so nixpkgs, Home
-Manager and the CachyOS kernel move to their latest
-revisions. It also selects the latest stable Hermes release from GitHub. It
+Manager and the CachyOS kernel move to their latest revisions. It
 builds against the deployed configuration's read-only source in the Nix
 store. Inputs pinned to a revision or tag in `flake.nix` stay put, and so do
 package sources under `pkgs/`; `nix-update` advances those on a workstation.
-The upgrade also keeps the private workstation input `sleev-offline` locked.
+The upgrade keeps `sleev-offline`, `hex` and `neovim-nightly-overlay` locked.
+Sleev, Slack MCP and the paired Camofox server and Camoufox engine need
+manual upgrades.
 It overrides the Hermes inputs and `immich-pins` for that build only, leaving
 Git and `flake.lock` alone. A Hermes revision change requires a verified
 backup from `hermes-backup.service`.
 
-Immich starts from `/run/current-system/etc/immich-images.json`. The upgrade
-accepts consecutive stable patches in the installed minor release. It holds
-the current images and logs why if a patch is missing, release notes are empty
-or flag compatibility risks, Compose changes, or an image lookup or pull fails.
+Hermes and Immich accept consecutive stable patches within the installed
+minor release. The upgrade reads `/etc/hermes-release-tag` and
+`/etc/immich-images.json` and checks each release on GitHub. Missing patches,
+empty notes, compatibility warnings or a failed lookup keep that app at its
+installed version. The job logs the reason and continues the system update.
+Immich also stays put if Compose changes or an image lookup or pull fails.
 PostgreSQL and Valkey stay pinned. Before switching versions it requires healthy
 containers, a fresh `db-backup.service` bundle and a full read of `immich.dump`
 with `pg_restore`. It checks all four digests, health and the API version after

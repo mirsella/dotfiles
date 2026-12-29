@@ -414,6 +414,7 @@ in {
       "d ${state}/workspace/downloads 0750 ${owner} ${ownerGroup} -"
     ];
     environment.etc."hermes-release-revision".text = "${inputs.hermes-agent.rev}\n";
+    environment.etc."hermes-release-tag".text = "v${releaseVersion}\n";
     services.hermes-agent = {
       enable = true;
       inherit package;
@@ -595,13 +596,12 @@ in {
       wantedBy = [ "multi-user.target" ];
       requires = [ "hermes-network-isolation.service" ];
       after = [ "hermes-network-isolation.service" "sops-install-secrets.service" ];
-      path = with pkgs; [ xorg-server x11vnc python3Packages.websockify procps coreutils findutils gnugrep gnused gawk fontconfig bash which ];
+      path = with pkgs; [ xorg-server x11vnc python3Packages.websockify procps coreutils findutils gnugrep gnused gawk fontconfig bash which util-linux ];
       environment = {
         HOME = browserState;
         CAMOFOX_BIND_HOST = "127.0.0.1";
         CAMOFOX_PORT = "9377";
         CAMOUFOX_EXECUTABLE = "${pkgs.camoufox}/lib/camoufox/camoufox-bin";
-        CAMOUFOX_INSTALL_DIR = "${pkgs.camoufox}/lib/camoufox";
         CAMOFOX_DOWNLOADS_DIR = "/var/lib/camofox-downloads";
         XDG_CACHE_HOME = "${browserState}/cache";
         CAMOFOX_PREWARM = "false";

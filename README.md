@@ -29,7 +29,7 @@ Home Manager `homeConfigurations.<hostname>`.
 | Installing main or laptop, package list | [docs/install.md](docs/install.md) |
 | Rebuilding hosts, checks and host-tools | [docs/rebuild.md](docs/rebuild.md) |
 | Deploying a commit to every affected host | [docs/deploy.md](docs/deploy.md) |
-| Workstation widgets, CodexBar, Hex, memory, ADB, RyzenAdj | [docs/workstation.md](docs/workstation.md) |
+| Workstation widgets, Pace, Hex, memory, ADB, RyzenAdj | [docs/workstation.md](docs/workstation.md) |
 | OpenCode, Codex, Claude Code, T3 Code, MCPs and prompts | [docs/agents.md](docs/agents.md) |
 | Bootvine and authenticated boot | [docs/boot.md](docs/boot.md) |
 | Predator storage, photos and power | [docs/predator.md](docs/predator.md) |

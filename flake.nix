@@ -158,13 +158,12 @@
         // workstationBuilt;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
-      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "mcp-remote" "zen-browser" "cliproxy" "codexbar-plasmoid" ];
+      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "mcp-remote" "zen-browser" "cliproxy" ];
       # These build from this checkout or pin their own sources; nix-update
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
       # Hex tracks the flake input `hex`, which `nix flake update` advances.
       # Slack stays on the reviewed fork commit until upstream supports uploads.
-      # codexbar-cli stays on 0.84.0; see its package for the 0.85.0 crash.
       # camofox-browser also tags engine backups, which nix-update takes for
       # releases. Camoufox renamed its archives to camoucat in 159 prereleases.
       localPackages = [
@@ -172,7 +171,6 @@
         "blood-hex" # The compiler, app and transcription engine move together.
         "camofox-browser"
         "camoufox"
-        "codexbar-cli"
         "context7-account-broker"
         "hermes-parakeet"
         "hex"
@@ -290,7 +288,6 @@
         hosts = ./tests/hosts.nix;
         predator = ./tests/predator.nix;
       } // {
-        codexbar-plasmoid = pkgs.codexbar-plasmoid;
         opencode-extensions = pkgs.opencode-extensions;
         leanrea-decompile = pkgs.runCommandCC "leanrea-decompile-test" {
           nativeBuildInputs = [ pkgs.leanrea pkgs.binutils pkgs.hermes-dec ];

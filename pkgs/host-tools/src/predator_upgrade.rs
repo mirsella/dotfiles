@@ -1,5 +1,5 @@
 use crate::{
-    predator_boot,
+    app_release, predator_boot,
     update_immich::{self, Pins},
     util,
 };
@@ -46,7 +46,10 @@ const HELD_INPUTS: &[&str] = &[
     "rust-overlay",
     // Private and workstation-only; root on Predator has no GitHub key.
     "sleev-offline",
-    // Overridden with the latest Hermes release.
+    // Workstation app branches have no stable patch boundary.
+    "hex",
+    "neovim-nightly-overlay",
+    // Overridden with the installed Hermes revision or an eligible patch.
     "hermes-agent",
     "hermes-release-stamp",
     // Always override from the running system, even when GitHub is unavailable.
@@ -298,48 +301,38 @@ pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct HermesRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-}
-
-fn latest_hermes_release() -> Result<String> {
+fn hermes_patch(current: app_release::Version) -> Result<Option<String>> {
     let mut response = util::agent(20)
-        .get("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
+        .get("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=100")
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "predator-nixos-upgrade")
         .call()
-        .context("fetch the latest stable Hermes release")?;
+        .context("fetch Hermes releases")?;
     ensure!(
         response.status().is_success(),
         "GitHub release lookup returned HTTP {}",
         response.status()
     );
-    let release: HermesRelease = response.body_mut().read_json()?;
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .context("Hermes release tag has no v prefix")?;
-    let components: Vec<_> = version.split('.').collect();
-    ensure!(
-        !release.draft
-            && !release.prerelease
-            && components.len() == 3
-            && components.iter().all(|part| part.parse::<u32>().is_ok()
-                && part.bytes().all(|byte| byte.is_ascii_digit())),
-        "GitHub did not return a stable Hermes release: {}",
-        release.tag_name
-    );
-    Ok(release.tag_name)
+    let releases: Vec<serde_json::Value> = response.body_mut().read_json()?;
+    Ok(app_release::pick(current, &releases, true)?.map(str::to_owned))
 }
 
 pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     let (source, host) = flake
         .rsplit_once('#')
         .context("expected a deployed flake reference with a hostname")?;
-    let release = latest_hermes_release()?;
+    let current = util::read("/etc/hermes-release-revision")?;
+    let installed = util::read("/etc/hermes-release-tag")?;
+    let installed = installed.trim();
+    let version = app_release::parse(installed).context("invalid installed Hermes tag")?;
+    let patch = match hermes_patch(version) {
+        Ok(tag) => tag,
+        Err(error) => {
+            eprintln!("hermes: holding {installed} for this run: {error:#}");
+            None
+        }
+    };
+    let release = patch.as_deref().unwrap_or(installed);
     let inputs = refreshed_inputs(&util::output(
         "nix",
         &["flake", "metadata", "--json", source],
@@ -350,7 +343,9 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     );
     let scratch = tempfile::tempdir_in("/run")?;
     let target = format!("{source}#nixosConfigurations.{host}.config.system.build.toplevel");
-    let hermes_input = format!("github:NousResearch/hermes-agent/{release}");
+    // A held version must not follow a moved tag or revert to the older lockfile.
+    let reference = patch.as_deref().unwrap_or(current.trim());
+    let hermes_input = format!("github:NousResearch/hermes-agent/{reference}");
     // Nix exposes the input revision but discards the tag used to select it.
     let stamp = scratch.path().join("hermes-release");
     std::fs::create_dir(&stamp)?;
@@ -398,7 +393,11 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         "built Immich pins differ from the planned images"
     );
     let candidate = util::read(system.join("etc/hermes-release-revision"))?;
-    let current = util::read("/etc/hermes-release-revision")?;
+    ensure!(
+        util::read(system.join("etc/hermes-release-tag"))?.trim() == release
+            && (candidate != current) == patch.is_some(),
+        "built Hermes release differs from planned {release}"
+    );
     // The out-link protects the candidate throughout both activation checks.
     if root_free()? < MIN_FREE {
         eprintln!("Build crossed the root free-space floor; collecting before the idle check");
@@ -504,6 +503,7 @@ mod tests {
             "nixpkgs":"nixpkgs","home-manager":"home-manager_2",
             "nixpkgs-workstation-built":"nixpkgs_3","sleev-offline":"sleev-offline",
             "rust-overlay":"rust-overlay","immich-pins":"immich-pins",
+            "hex":"hex","neovim-nightly-overlay":"neovim-nightly-overlay",
             "hermes-agent":"hermes-agent","hermes-release-stamp":["hermes-agent"]}},
             "nixpkgs":{}}}}"#;
         assert_eq!(refreshed_inputs(metadata)?, ["home-manager", "nixpkgs"]);

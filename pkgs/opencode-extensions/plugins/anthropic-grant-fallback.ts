@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 // Code, so the fallback is OpenCode's claude-agent driver; grant requests must never pass as Claude Code.
 //
 // Each turn reserves a fixed amount for its model, so grant turns stop once less than that is left. The
-// credit left is CodexBar's last Claude Console balance minus what grant turns spent since that read and a
+// credit left is the last Claude Console grant balance minus what grant turns spent since that read and a
 // reserve for each turn in progress, so turns that start together don't count on the same credit. A turn
 // that still runs out is refused, moves, and retries its step on the subscription. A retried step reloads
 // the session, but a compaction request keeps the model it was built with, so turns move before their
@@ -52,12 +52,8 @@ const abandonedTurnMs = 3 * 60 * 60_000;
 // to access the Anthropic API" or "You have reached your specified API usage limits".
 const spentCredit = /credit balance|billing|API usage limit/i;
 
-// CodexBar's primary window is the active promotional tranche, such as "$158.80 of $200.00 left · Expires
-// Jan 3, 2027 (UTC)". Its prepaid balance also counts purchased credit, which the grant must never spend.
-const tranche = /^\$([\d,]+(?:\.\d+)?) of \$([\d,]+(?:\.\d+)?) left/;
-
 type ProviderError = { type: string; message: string; status?: number; response?: { body?: string } };
-type Credit = { left: number; total: number; checkedAt: number };
+type Credit = { left: number; total: number; checkedAt: number; expires?: number };
 // A grant turn in a `turn-*.json` file until a balance read includes it: one in progress reserves its
 // model's fixed amount, a finished one counts what it spent.
 type TurnRecord = { startedAt: number; reserve: number } | { finishedAt: number; spent: number };
@@ -83,11 +79,12 @@ function subscriptionModel(model: { id: string; variant?: string }) {
 
 const run = promisify(execFile);
 const home = () => process.env.HOME || homedir();
+const hostTools = () => join(home(), ".nix-profile/bin/host-tools");
 const gateway = () => existsSync(join(home(), ".cliproxy-rs/gateway.json"));
 
 // Keep the device bearer in host-tools. Only opaque turn IDs and amounts leave this process.
 async function coordinate(action: string, id: string, amount: number) {
-  const { stdout } = await run(join(home(), ".nix-profile/bin/host-tools"), ["cliproxy", "grant", action, id, String(amount)], {
+  const { stdout } = await run(hostTools(), ["cliproxy", "grant", action, id, String(amount)], {
     timeout: 4000,
   });
   return JSON.parse(stdout);
@@ -131,6 +128,7 @@ async function balances() {
   const [credit] = [local, shared?.credit]
     .filter((c): c is Credit => [c?.left, c?.total, c?.checkedAt].every(Number.isFinite) && c.checkedAt <= Date.now() + 30_000)
     .sort((a, b) => b.checkedAt - a.checkedAt);
+  if (credit?.expires !== undefined && credit.expires * 1000 <= Date.now()) return { credit: { ...credit, left: 0 }, shared };
   return { credit, shared };
 }
 
@@ -167,27 +165,14 @@ async function pendingSpend(since: number, now: number) {
 async function readCredit(): Promise<Credit> {
   // Taken before the read, so a refusal or a finished turn during it still counts as newer than the balance.
   const checkedAt = Date.now();
-  // Keep the native balance probe available offline or between shared readings.
-  const codexbar = join(process.env.HOME || homedir(), ".local/bin/codexbar");
-  // A failed read exits 1 and gives the reason in the JSON output.
-  const stdout = await run(codexbar, ["usage", "--provider", "claudeplatform", "--format", "json"], { timeout: 30_000 }).then(
-    (result) => result.stdout,
-    (error) => {
-      if (!error.stdout?.trim()) throw error;
-      return error.stdout as string;
-    },
-  );
-  const records: unknown = JSON.parse(stdout);
-  const record = Array.isArray(records) ? records.find((record) => record?.provider === "claudeplatform") : undefined;
-  if (record?.error) throw new Error(String(record.error.message));
-  const usage = record?.usage;
-  if (!usage) throw new Error(`CodexBar returned no Claude Platform usage: ${stdout.slice(0, 200)}`);
-  // CodexBar leaves the window out when no promotional credit is active.
-  if (!usage.primary) return { left: 0, total: 0, checkedAt };
-  const match = tranche.exec(String(usage.primary.resetDescription));
-  if (!match) throw new Error(`CodexBar reported promotional credit in an unknown form: ${usage.primary.resetDescription}`);
-  const [left, total] = [match[1], match[2]].map((amount) => Number(amount.replaceAll(",", "")));
-  return { left, total, checkedAt };
+  // Use Pace's Console reader even without Predator. The session key stays in host-tools.
+  const { stdout } = await run(hostTools(), ["cliproxy", "grant-balance"], { timeout: 30_000 }).catch((error) => {
+    throw new Error(error.stderr?.trim() || error.message);
+  });
+  const { left, total, expires } = JSON.parse(stdout);
+  if (![left, total].every(Number.isFinite) || left < 0 || left > total || (total > 0 && !Number.isSafeInteger(expires)))
+    throw new Error("Invalid Claude Console grant balance");
+  return { left, total, checkedAt, expires };
 }
 
 // Every copy of the plugin in a process shares one balance read and one queue of turn claims.
@@ -202,13 +187,13 @@ function refreshCredit() {
   state.attemptedAt = Date.now();
   state.refresh ??= readCredit()
     .then(async (credit) => {
-      if (credit.total === 0) console.warn("[grant-fallback] CodexBar reports no active promotional credit; grant turns start on the subscription");
+      if (credit.total === 0) console.warn("[grant-fallback] Claude Console reports no active promotional credit; grant turns start on the subscription");
       // Another process may have stored a newer read meanwhile, and pruned turn records against it.
       if (((await storedCredit())?.checkedAt ?? Number.NEGATIVE_INFINITY) > credit.checkedAt) return;
       await writeState("credit.json", JSON.stringify(credit));
     })
     .catch(async (error) => {
-      console.warn("[grant-fallback] Could not read the grant's credit through CodexBar", error);
+      console.warn("[grant-fallback] Could not read the Claude Console grant", error);
       await notifyUnreadable(error);
     })
     .catch(notifyFailed)
@@ -226,8 +211,8 @@ async function notifyUnreadable(error: unknown) {
   const reason = (error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200);
   const failure =
     age === undefined
-      ? "CodexBar can't read the Claude Platform credit"
-      : `CodexBar hasn't read the Claude Platform credit for ${Math.floor(age / 3_600_000)} hours`;
+      ? "OpenCode can't read the Claude Platform credit"
+      : `OpenCode hasn't read the Claude Platform credit for ${Math.floor(age / 3_600_000)} hours`;
   await notifyOncePerDay(
     "unreadable",
     "Anthropic grant credit unreadable",

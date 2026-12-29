@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,12 +146,11 @@ impl Ledger {
         let Some(balance) = reading.balance()? else {
             return Ok(None);
         };
-        if now - reading.at >= 6 * HOUR || now >= balance.expires + DAY {
+        if now - reading.at >= 6 * HOUR || now >= balance.expires {
             return Ok(None);
         }
         let reserved = self.pending(now);
         let free = (balance.left - reserved).max(0.);
-        // Aim for the start of the named UTC day: the grant has no exact expiry time.
         let seconds = (balance.expires - now).max(0);
         let days = seconds as f64 / DAY as f64;
         let daily_spend = self.balances.first_key_value().and_then(|(at, start)| {
@@ -283,45 +282,113 @@ pub(super) fn store(dir: &Path, update: Update, now: i64) -> Result<Value> {
     })
 }
 
-fn probe() -> Result<Reading> {
-    let at = Utc::now().timestamp();
-    let data: Value = serde_json::from_slice(&util::command_output(
-        Command::new(home()?.join(".local/bin/codexbar")).args([
-            "usage",
-            "--provider",
-            "claudeplatform",
-            "--json",
-        ]),
-    )?)?;
-    let usage = &data[0]["usage"];
+// The overall prepaid balance includes purchases. Only a subscription grant in
+// promo_tranches is usable, and an unreadable response is not a zero balance.
+fn promotion(credits: &Value, at: i64) -> Result<Reading> {
     ensure!(
-        data[0]["provider"] == "claudeplatform" && usage.is_object(),
-        "missing Claude Platform balance"
+        credits["currency"] == "USD" && credits["balance"]["credits"]["exponent"] == 2,
+        "expected Claude Console balances in USD cents"
     );
-    let updated = DateTime::parse_from_rfc3339(
-        usage["updatedAt"]
-            .as_str()
-            .context("missing grant timestamp")?,
-    )?
-    .timestamp();
-    ensure!(
-        (-60..300).contains(&(at - updated)),
-        "stale CodexBar reading"
-    );
-    let description = if usage["primary"].is_null() {
-        None
-    } else {
-        Some(
-            usage["primary"]["resetDescription"]
+    let mut next = None;
+    for grant in credits["promo_tranches"]
+        .as_array()
+        .context("missing Claude promotions")?
+    {
+        if grant["program_id"] != "subscription_api_credit" {
+            continue;
+        }
+        let left = grant["remaining_amount_minor_units"]
+            .as_u64()
+            .context("invalid remaining credit")?;
+        let total = grant["granted_amount_minor_units"]
+            .as_u64()
+            .context("invalid grant amount")?;
+        ensure!(left <= total, "remaining credit exceeds grant");
+        if left == 0 {
+            continue;
+        }
+        let expiry = DateTime::parse_from_rfc3339(
+            grant["expires_at"]
                 .as_str()
-                .context("missing promotional tranche")?
-                .to_owned(),
+                .context("missing grant expiry")?,
+        )?
+        .to_utc();
+        if expiry.timestamp() > at && next.is_none_or(|(date, _, _)| expiry < date) {
+            next = Some((expiry, left, total));
+        }
+    }
+    // Keep Pace's wire format compatible with the other workstation and the
+    // stored ledger. The date denotes the start of the UTC expiry day.
+    let description = next.map(|(expiry, left, total)| {
+        format!(
+            "${}.{:02} of ${}.{:02} left · Expires {} (UTC)",
+            left / 100,
+            left % 100,
+            total / 100,
+            total % 100,
+            expiry.format("%b %-d, %Y")
         )
+    });
+    Ok(Reading { at, description })
+}
+
+fn probe() -> Result<Reading> {
+    let key = util::read(home()?.join(".config/opencode/anthropic-console-session"))?;
+    let key = key.trim();
+    ensure!(
+        !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic() && b != b';'),
+        "invalid Claude Console session key"
+    );
+    let agent = super::super::local_agent();
+    let get = |path: &str| -> Result<Value> {
+        let mut response = agent
+            .get(format!(
+                "https://platform.claude.com/api/organizations{path}"
+            ))
+            .header("Cookie", format!("sessionKey={key}"))
+            .header("Accept", "application/json")
+            .call()
+            .context("read Claude Console (check session and billing access)")?;
+        ensure!(
+            response.status() == 200,
+            "Claude Console returned {}",
+            response.status()
+        );
+        Ok(response.body_mut().read_json()?)
     };
-    Ok(Reading {
-        at: at.min(updated),
-        description,
-    })
+    let organizations = get("")?;
+    let mut api = organizations
+        .as_array()
+        .context("missing Claude organizations")?
+        .iter()
+        .filter(|org| {
+            org["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|c| c == "api"))
+        });
+    let id = api.next().context("no Claude API organization")?["uuid"]
+        .as_str()
+        .context("missing Claude organization ID")?;
+    ensure!(
+        api.next().is_none(),
+        "multiple Claude API organizations; cannot identify the grant account"
+    );
+    ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid Claude organization ID"
+    );
+    let at = Utc::now().timestamp();
+    promotion(&get(&format!("/{id}/prepaid/credits"))?, at)
+}
+
+pub fn balance() -> Result<()> {
+    let reading = probe()?;
+    let value = match reading.balance()? {
+        Some(balance) => serde_json::to_value(balance)?,
+        None => json!({"left":0,"total":0}),
+    };
+    println!("{value}");
+    Ok(())
 }
 
 pub fn sync() -> Result<()> {
@@ -346,6 +413,36 @@ pub fn sync() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_unexpired_subscription_grants_count() -> Result<()> {
+        let at = 1797514442;
+        let grant = |expiry: &str, left: u64| {
+            json!({
+                "program_id":"subscription_api_credit", "expires_at":expiry,
+                "remaining_amount_minor_units":left, "granted_amount_minor_units":20000
+            })
+        };
+        let mut credits = json!({
+            "currency":"USD", "balance":{"credits":{"exponent":2}}, "amount":50000,
+            "tranches":[grant("2027-01-01T00:00:00Z", 500)],
+            "promo_tranches":[grant("2026-01-01T00:00:00Z", 700),
+                grant("2027-01-01T00:00:00Z", 0), {"program_id":"unrelated"}]
+        });
+        assert!(promotion(&credits, at)?.balance()?.is_none());
+        credits["promo_tranches"] = json!([
+            grant("2027-03-01T00:00:00Z", 5000),
+            grant("2027-01-03T00:00:00Z", 107)
+        ]);
+        let reading = promotion(&credits, at)?;
+        let balance = reading.balance()?.unwrap();
+        assert_eq!((balance.left, balance.total), (1.07, 200.));
+        assert_eq!(balance.expires, 1798934400);
+        credits["promo_tranches"][1]["remaining_amount_minor_units"] = json!(20001);
+        assert!(promotion(&credits, at).is_err());
+        credits["promo_tranches"] = Value::Null;
+        assert!(promotion(&credits, at).is_err());
+        Ok(())
+    }
     #[test]
     fn shared_turns_reserve_a_fixed_amount_and_settle_once() -> Result<()> {
         let dir = tempfile::tempdir()?;

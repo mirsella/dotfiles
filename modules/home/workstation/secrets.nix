@@ -14,6 +14,7 @@ in
         // {
           telegram_env = "telegram.env";
           anthropic_grant_api_key = "opencode/anthropic-grant-key";
+          anthropic_console_session = "opencode/anthropic-console-session";
         }
       )
       // import ../../agent-mcp-secrets.nix home

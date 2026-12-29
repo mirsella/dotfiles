@@ -1,5 +1,6 @@
 mod adb;
 mod agent_tools;
+mod app_release;
 mod arch_eac_repo;
 mod arch_maintenance;
 mod attention;

@@ -1,15 +1,15 @@
 //! Shared Immich image resolution for reviewed workstation updates and Predator.
-use crate::util;
+use crate::{
+    app_release::{parse, pick},
+    util,
+};
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
 const OWNER: &str = "immich-app";
 const IMAGES: [&str; 2] = ["immich-server", "immich-machine-learning"];
-
-type Version = (u64, u64, u64);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -116,58 +116,6 @@ impl Pins {
         );
         Ok(())
     }
-}
-
-fn parse(tag: &str) -> Option<Version> {
-    let mut parts = tag.strip_prefix('v')?.split('.');
-    let version = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    let (a, b, c) = version;
-    (tag == format!("v{a}.{b}.{c}")).then_some(version)
-}
-
-/// Never leap over an unreviewed patch, including one missing from the release feed.
-fn pick(current: Version, releases: &[Value], nightly: bool) -> Result<Option<&str>> {
-    let mut newer: Vec<_> = releases
-        .iter()
-        .filter(|release| release["prerelease"] == false && release["draft"] == false)
-        .filter_map(|release| {
-            let tag = release["tag_name"].as_str()?;
-            Some((parse(tag)?, tag, release))
-        })
-        .filter(|(version, ..)| *version > current)
-        .collect();
-    newer.sort_by_key(|r| r.0);
-    let warning = Regex::new(
-        r"(?i)\b(breaking|incompatible|manual(ly)?|migration(s)?|migrat(e|ing)|action required|required action|before (upgrading|updating)|minimum version)\b",
-    )?;
-    let mut previous = current;
-    let mut selected = None;
-    for (version, tag, release) in newer {
-        if version.0 != current.0 || (nightly && version.1 != current.1) {
-            eprintln!("immich: {tag} needs a reviewed upgrade");
-            break;
-        }
-        if nightly {
-            ensure!(
-                version.2 - previous.2 == 1,
-                "missing or duplicate patch before {tag}"
-            );
-            let notes = release["body"]
-                .as_str()
-                .context("missing Immich release notes")?;
-            ensure!(
-                !notes.trim().is_empty() && !warning.is_match(notes),
-                "{tag} has empty notes or a compatibility warning; review manually"
-            );
-        }
-        previous = version;
-        selected = Some(tag);
-    }
-    Ok(selected)
 }
 
 fn get(

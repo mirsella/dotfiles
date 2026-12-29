@@ -221,24 +221,18 @@ completed turn counts at its actual cost until the next balance reading. Abandon
 after three hours. If a reservation fails, OpenCode uses the matching
 Claude subscription model.
 
-`secrets/codexbar.yaml` holds the shared CodexBar config
-snapshot, encrypted with SOPS for the existing age recipients. Keep API keys out
-of `~/.config/codexbar/config.json`.
-
-Home Manager installs Pace and the `~/.local/bin/codexbar` launcher for
-the pinned Nix CLI (0.85.0 crashes on the
-Claude Platform probe). A pacman `codexbar-cli` is optional. Activate Home
-Manager:
+OpenCode and Pace use the same Claude Console reader. It counts only the
+unexpired subscription promotion that expires first. Purchased credits never
+count. It stops if the session has access to multiple API organizations.
+To renew an expired session, update `anthropic_console_session` in
+`secrets/services.yaml` with the `sessionKey` value from `platform.claude.com`
+using SOPS, then activate Home Manager on both workstations. The session
+stays on the workstations. Check the local balance and Predator's report:
 
 ```sh
-home_profile=$(nix build ".#homeConfigurations.$(hostname).activationPackage" --no-link --print-out-paths)
-"$home_profile/activate"
+host-tools cliproxy grant-balance
 host-tools cliproxy pace
-~/.local/bin/codexbar usage --provider claudeplatform --json
 ```
-
-After pulling dotfiles updates on another workstation, repeat the activation.
-Refresh the Plasma widget after changing its credentials.
 
 ## Blood Hex voice dictation
 

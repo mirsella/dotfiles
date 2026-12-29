@@ -76,7 +76,7 @@ assert lib.assertMsg (
   lib.all (name: !(server.sops.secrets ? ${name}) && !(serverHome.sops.secrets ? ${name})) [
     "telegram_env"
     "anthropic_grant_api_key"
-    "codexbar_config"
+    "anthropic_console_session"
     "rclone_conf"
   ]
 ) "Predator must not install workstation secrets";

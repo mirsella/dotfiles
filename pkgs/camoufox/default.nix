@@ -37,15 +37,15 @@
   libxcb,
 }:
 let
-  version = "158.0-beta.40";
+  version = "158.0.1-beta.41";
   versionParts = lib.splitString "-" version;
 in
 stdenv.mkDerivation {
   pname = "camoufox";
   version = version;
   src = fetchurl {
-    url = "https://github.com/daijro/camoufox/releases/download/v${version}/camoufox-${version}-lin.x86_64.zip";
-    hash = "sha256-Lq1JjUdlOUrd0yeNamY5YvP5mxiamdP5Zt5WZWzvyCM=";
+    url = "https://github.com/daijro/camoucat/releases/download/v${version}/camoufox-${version}-lin.x86_64.zip";
+    hash = "sha256-Py6x0EUfpY5F5D5V9eYYFWUGl5GuYMBXTwzrHwE0HDM=";
   };
   nativeBuildInputs = [ unzip autoPatchelfHook patchelfUnstable ];
   # Firefox's relrhack loader reads relocations at fixed offsets. Preserve the
@@ -71,6 +71,7 @@ stdenv.mkDerivation {
     runHook preInstall
     mkdir -p "$out/lib/camoufox" "$out/bin"
     cp -a source/. "$out/lib/camoufox/"
+    grep -qx 'Version=${version}' "$out/lib/camoufox/application.ini"
     chmod +x "$out/lib/camoufox/camoufox-bin"
     printf '%s\n' '{"version":"${lib.head versionParts}","release":"${lib.last versionParts}"}' > "$out/lib/camoufox/version.json"
     ln -s "$out/lib/camoufox/camoufox-bin" "$out/bin/camoufox"

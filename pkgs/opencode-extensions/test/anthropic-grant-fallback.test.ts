@@ -11,24 +11,26 @@ let warn: Mock<typeof console.warn>;
 let error: Mock<typeof console.error>;
 const stops: (() => Promise<void>)[] = [];
 
-// A notify-send that records each notification's summary and body, and exits with NOTIFY_EXIT. A CodexBar
-// that prints CODEXBAR_OUT and exits with CODEXBAR_EXIT; with no output written, it fails without a reason.
-// While it reads, it stores CODEXBAR_RACE as another process's balance read.
+// Simulate the Console reader and the separate Predator reservation command.
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "grant-fallback-"));
   await mkdir(join(root, "bin"));
-  await mkdir(join(root, "home/.local/bin"), { recursive: true });
+  await mkdir(join(root, "home/.nix-profile/bin"), { recursive: true });
   await writeFile(join(root, "bin/notify-send"), '#!/bin/sh\necho "$3|$4" >> "$NOTIFY_LOG"\nexit "${NOTIFY_EXIT:-0}"\n', { mode: 0o755 });
   await writeFile(
-    join(root, "home/.local/bin/codexbar"),
-    '#!/bin/sh\n[ -z "$CODEXBAR_RACE" ] || cp "$CODEXBAR_RACE" "$XDG_STATE_HOME/opencode/anthropic-grant-fallback/credit.json"\ncat "$CODEXBAR_OUT" || exit\nexit "${CODEXBAR_EXIT:-0}"\n',
+    join(root, "home/.nix-profile/bin/host-tools"),
+    `#!/bin/sh
+if [ "$*" != "cliproxy grant-balance" ]; then exec "$HOME/predator" "$@"; fi
+if [ -f "$HOME/newer.json" ]; then cp "$HOME/newer.json" "$XDG_STATE_HOME/opencode/anthropic-grant-fallback/credit.json"; fi
+if [ -f "$HOME/grant-error" ]; then cat "$HOME/grant-error" >&2; exit 1; fi
+cat "$HOME/grant.json"
+`,
     { mode: 0o755 },
   );
   process.env.PATH = `${join(root, "bin")}:${saved.PATH}`;
   process.env.HOME = join(root, "home");
   process.env.XDG_STATE_HOME = join(root, "state");
   process.env.NOTIFY_LOG = join(root, "notifications");
-  process.env.CODEXBAR_OUT = join(root, "codexbar.json");
   delete (globalThis as any)[sharedKey];
   warn = spyOn(console, "warn").mockImplementation(() => {});
   error = spyOn(console, "error").mockImplementation(() => {});
@@ -45,9 +47,6 @@ afterEach(async () => {
   }
   delete process.env.NOTIFY_LOG;
   delete process.env.NOTIFY_EXIT;
-  delete process.env.CODEXBAR_OUT;
-  delete process.env.CODEXBAR_EXIT;
-  delete process.env.CODEXBAR_RACE;
   setSystemTime();
   await rm(root, { recursive: true, force: true });
 });
@@ -78,29 +77,8 @@ const finishedSpends = async () => {
   return records.filter((record) => "finishedAt" in record).map((record) => record.spent).sort((a, b) => a - b);
 };
 
-const codexbar = (resetDescription: string | undefined) =>
-  writeFile(
-    join(root, "codexbar.json"),
-    JSON.stringify([
-      {
-        provider: "claudeplatform",
-        source: "web",
-        usage: {
-          ...(resetDescription === undefined ? { primary: null } : { primary: { resetDescription, usedPercent: 20 } }),
-          providerCost: { balance: 158.81, used: 158.81, limit: 0, period: "Prepaid credits", currencyCode: "USD" },
-        },
-      },
-    ]),
-  );
-
-// As CodexBar fails when the Claude Console session has expired.
-async function codexbarFails(message: string) {
-  process.env.CODEXBAR_EXIT = "1";
-  await writeFile(
-    join(root, "codexbar.json"),
-    JSON.stringify([{ provider: "claudeplatform", source: "auto", error: { message, code: 1, kind: "runtime" } }]),
-  );
-}
+const expires = 1798934400;
+const consoleBalance = (data: object) => writeFile(join(root, "home/grant.json"), JSON.stringify(data));
 
 // `decide` fails a request of a session pinned to the grant model, as T3 pins it before every turn.
 // `retryAgain` fails a request built for `model` without pinning the session, as when another request of the
@@ -195,8 +173,7 @@ async function predator(script: string) {
   const home = process.env.HOME!;
   await mkdir(join(home, ".cliproxy-rs"));
   await writeFile(join(home, ".cliproxy-rs/gateway.json"), '{"predator":true}');
-  await mkdir(join(home, ".nix-profile/bin"), { recursive: true });
-  await writeFile(join(home, ".nix-profile/bin/host-tools"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  await writeFile(join(home, "predator"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
 }
 
 const opus = { providerID: "anthropic-grant", id: "claude-opus-5-6", variant: "xhigh" };
@@ -500,7 +477,7 @@ test("without a balance read since the refusal, grant turns start on the subscri
   await writeFile(join(stateDir(), "refused.json"), "garbled");
   expect(await prompt(opus, "ses_5")).toEqual(opus);
   await refreshed();
-  expect(warn.mock.calls.some(([message]) => String(message).includes("Could not read the grant's credit through CodexBar"))).toBe(true);
+  expect(warn.mock.calls.some(([message]) => String(message).includes("Could not read the Claude Console grant"))).toBe(true);
 });
 
 test("every copy of the plugin sees a refusal, as each project directory and process loads its own", async () => {
@@ -512,13 +489,13 @@ test("every copy of the plugin sees a refusal, as each project directory and pro
 test("a stale balance is read again in the background, and an old one decides nothing", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const { prompt } = await fixture();
-  await codexbar("$150.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
+  await consoleBalance({ left: 150, total: 200, expires });
   await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() - 7 * 60 * 60_000 });
   expect(await prompt(opus)).toEqual(opus);
   await refreshed();
-  expect(await readState("credit.json")).toEqual({ left: 150, total: 200, checkedAt: Date.now() });
+  expect(await readState("credit.json")).toEqual({ left: 150, total: 200, expires, checkedAt: Date.now() });
   // Under six hours old it still decides, and a read within five minutes is not repeated.
-  await codexbar("$0.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
+  await consoleBalance({ left: 0, total: 0 });
   await writeState("credit.json", { left: 0, total: 200, checkedAt: Date.now() - 6 * 60_000 });
   expect(await prompt(opus, "ses_2")).toEqual(movedOpus);
   expect(refreshed()).toBeUndefined();
@@ -531,9 +508,8 @@ test("a stale balance is read again in the background, and an old one decides no
 test("a slow balance read doesn't replace a newer one from another process", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const newer = { left: 120, total: 200, checkedAt: Date.now() + 1 };
-  await writeFile(join(root, "newer.json"), JSON.stringify(newer));
-  process.env.CODEXBAR_RACE = join(root, "newer.json");
-  await codexbar("$150.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
+  await writeFile(join(root, "home/newer.json"), JSON.stringify(newer));
+  await consoleBalance({ left: 150, total: 200, expires });
   await writeState("credit.json", { left: 150, total: 200, checkedAt: Date.now() - 10 * 60_000 });
   await (await fixture()).prompt(haiku);
   await refreshed();
@@ -541,19 +517,25 @@ test("a slow balance read doesn't replace a newer one from another process", asy
 });
 
 test.each([
-  ["$1,234.50 of $2,000.00 left · Expires Jan 3, 2027 (UTC)", { left: 1234.5, total: 2000 }, undefined],
-  [undefined, { left: 0, total: 0 }, "CodexBar reports no active promotional credit"],
-  ["Prepaid balance $158.81", undefined, "Could not read the grant's credit through CodexBar"],
-])("CodexBar's promotional tranche %p is read as %p", async (description, credit, warning) => {
+  [{ left: 1234.5, total: 2000, expires }, { left: 1234.5, total: 2000, expires }, undefined],
+  [{ left: 0, total: 0 }, { left: 0, total: 0 }, "Claude Console reports no active promotional credit"],
+  [{ balance: 158.81 }, undefined, "Could not read the Claude Console grant"],
+])("Console response %p is read as %p", async (response, credit, warning) => {
   setSystemTime(new Date(2026, 11, 15, 9));
   const { prompt } = await fixture();
-  await codexbar(description);
+  await consoleBalance(response);
   await prompt(haiku);
   await refreshed();
   if (credit === undefined) expect(await readFile(join(stateDir(), "credit.json"), "utf8").catch(() => undefined)).toBeUndefined();
   else expect(await readState("credit.json")).toEqual({ ...credit, checkedAt: Date.now() });
   if (warning === undefined) expect(warn).not.toHaveBeenCalled();
   else expect(String(warn.mock.calls[0][0])).toContain(warning);
+});
+
+test("a recent grant balance stops covering turns at its UTC expiry", async () => {
+  setSystemTime(new Date(expires * 1000));
+  await writeState("credit.json", { left: 100, total: 200, expires, checkedAt: Date.now() - 60_000 });
+  expect(await (await fixture()).prompt(opus)).toEqual(movedOpus);
 });
 
 test("running out of credit notifies once, and again only after the credit renews", async () => {
@@ -618,7 +600,7 @@ test("a failed shared reservation notifies daily, but not while the grant is kno
 test("a stale balance on Predator doesn't use up the notification for running out of credit", async () => {
   await predator(`echo '{"hold":"no current promotional balance"}'`);
   setSystemTime(new Date(2026, 11, 15, 9));
-  await codexbar("$150.00 of $200.00 left · Expires Jan 3, 2027 (UTC)");
+  await consoleBalance({ left: 150, total: 200, expires });
   await writeState("credit.json", { left: 150, total: 200, checkedAt: Date.now() - 8 * 60 * 60_000 });
   const { prompt } = await fixture();
   expect(await prompt(opus)).toEqual(movedOpus);
@@ -628,9 +610,9 @@ test("a stale balance on Predator doesn't use up the notification for running ou
   expect((await notifications()).map((line) => line.split("|")[0])).toEqual(["Anthropic grant unavailable", "Anthropic grant credit low"]);
 });
 
-test("a balance CodexBar can't read shows a daily notification once no balance decides turns", async () => {
+test("a failed Console read shows a daily notification once no balance decides turns", async () => {
   setSystemTime(new Date(2026, 11, 15, 9));
-  await codexbarFails("Claude Console session expired");
+  await writeFile(join(root, "home/grant-error"), "Claude Console session expired");
   await writeState("credit.json", { left: 150, total: 200, checkedAt: Date.now() - 5 * 60 * 60_000 });
   const { prompt, decide } = await fixture();
   // A five-hour-old balance still decides, so a failed read only logs why.
@@ -647,7 +629,7 @@ test("a balance CodexBar can't read shows a daily notification once no balance d
   // A move the same day still shows its own notification.
   await decide(opus, exhausted[0]);
   expect(await notifications()).toEqual([
-    "Anthropic grant credit unreadable|CodexBar hasn't read the Claude Platform credit for 6 hours: Claude Console session expired. Until it can, grant turns move to the Claude subscription only after the grant refuses one.",
+    "Anthropic grant credit unreadable|OpenCode hasn't read the Claude Platform credit for 6 hours: Claude Console session expired. Until it can, grant turns move to the Claude subscription only after the grant refuses one.",
     "Anthropic grant out of credit|anthropic-grant/claude-opus-5-6 moved to claude-agent/opus. Grant sessions keep moving to the Claude subscription until the credit renews.",
   ]);
 });

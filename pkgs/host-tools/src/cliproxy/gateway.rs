@@ -61,6 +61,8 @@ pub enum Action {
     },
     /// Print Claude's linked five-hour reset as Unix seconds.
     ClaudeReset,
+    /// Read the subscription promotion directly from Claude Console as JSON.
+    GrantBalance,
     /// Synchronize the promotional balance with Predator, or reserve or settle a turn.
     Grant {
         #[command(subcommand)]
@@ -477,6 +479,7 @@ pub fn run(action: Action) -> Result<()> {
         Action::Direct => return pace::direct::sync(&dir),
         Action::Route { mode } => return pace::route_claude(mode),
         Action::ClaudeReset => return pace::claude_reset(),
+        Action::GrantBalance => return pace::grant::balance(),
         Action::Grant { action } => {
             return match action {
                 Some(action) => pace::grant::send(action),

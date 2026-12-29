@@ -86,6 +86,7 @@ update-system-backup.sh
 .config/opencode/compact-skill-catalog.path
 .config/opencode/mcp-on-demand.path
 .config/opencode/anthropic-grant-key
+.config/opencode/anthropic-console-session
 .local/bin/opencode-idle-watchdog
 .local/bin/t3-idle-watchdog
 .local/bin/context7-account-broker
@@ -93,15 +94,6 @@ update-system-backup.sh
 .local/bin/peer-load
 .local/bin/split-keyboard-battery
 .local/bin/kache
-# SOPS owns the shared snapshot; CodexBar owns its writable credential config.
-# Never capture these plaintext files with chezmoi.
-.local/bin/codexbar
-.config/codexbar/shared-config.json
-.config/codexbar/config.json
-.config/codexbar/config.json.lock
-# Home Manager selects the patched widget ahead of the system-installed copy.
-.local/share/plasma/plasmoids/com.github.psimaker.codexbar
-.local/share/plasma/plasmoids/com.github.psimaker.codexbar/**
 .local/share/plasma/plasmoids/org.mirsella.computer-load
 .local/share/plasma/plasmoids/org.mirsella.computer-load/**
 .local/share/plasma/plasmoids/org.mirsella.keyboard-battery
