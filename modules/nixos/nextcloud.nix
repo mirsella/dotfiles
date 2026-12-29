@@ -70,9 +70,9 @@
     extraApps = {
       integration_immich = pkgs.fetchNextcloudApp {
         appName = "integration_immich";
-        appVersion = "1.5.1";
-        sha256 = "BRHNg/hFmFfB21M57yZqVd99+cJswwT4Gxug5JditG0=";
-        url = "https://github.com/xXRoxXeRXx/integration_immich/releases/download/v1.5.1/integration_immich.tar.gz";
+        appVersion = "1.13.2";
+        sha256 = "ZYKub119HcuCYJ4rHtoarsY2HqSIovAggPVLbBecAfM=";
+        url = "https://github.com/xXRoxXeRXx/integration_immich/releases/download/v1.13.2/integration_immich.tar.gz";
         license = "agpl3Plus";
       };
       checksum = pkgs.fetchNextcloudApp {
@@ -84,7 +84,16 @@
       };
     };
     secrets.mail_smtppassword = config.sops.secrets.cloudflare-email.path;
+    # Tells sync clients about changes so they don't have to poll.
+    notify_push = {
+      enable = true;
+      nextcloudUrl = "https://mirsella.mooo.com/nextcloud";
+    };
   };
+
+  # Clients use the public URL above, but the daemon must skip Caddy: Caddy
+  # replaces X-Forwarded-For, which fails notify_push's trusted proxy check.
+  systemd.services.nextcloud-notify_push.environment.NEXTCLOUD_URL = lib.mkForce "http://127.0.0.1:8080";
 
   systemd.services.nextcloud-setup = {
     requires = [ "sops-install-secrets.service" ];
