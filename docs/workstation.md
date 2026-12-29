@@ -435,6 +435,21 @@ Main's `/etc` also sets oomd's `SwapUsedLimit=95%`, backed up under
 `dotfiles/system/main/` by `dotfiles/update-system-backup.sh`. The threshold is
 dormant because no cgroups are opted into oomd monitoring.
 
+## Marshall Acton II
+
+LU ACTON 2 can stay connected to [two audio devices at a time](https://www.marshall.com/us/en/support/speakers/support-for-acton-ii-bluetooth/how-to-connect-and-pair).
+A phone playing through headphones can still hold a speaker connection. A third
+device may show "Connected" over Bluetooth LE while its audio connection times
+out. Disconnect the speaker on one of the other devices, then click **Reconnect**
+in the KDE notification. There is no need to unpair it.
+
+On main and laptop, `bluetooth-volume.service` tries to restore missing audio
+once per connection. If no audio output appears, it waits for a click before
+trying again. It also restores missing volume control. After a successful
+request it limits the speaker to 40% once, when this computer is playing.
+An idle computer leaves the other source's volume alone. Starting playback on
+another connected device can switch the speaker to that device.
+
 ## Android wireless debugging
 
 `adb-wireless.service` starts at login on the workstations. It subscribes to ADB's

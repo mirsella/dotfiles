@@ -1,14 +1,15 @@
 //! The Marshall can connect over LE without audio (A2DP), or start playing
 //! without volume control (AVRCP). Request only the missing profile.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use dbus::{
-    Path as ObjectPath,
+    Message, MessageType, Path as ObjectPath,
     arg::{PropMap, prop_cast},
     blocking::{
         Connection,
         stdintf::org_freedesktop_dbus::{ObjectManager, Properties, PropertiesPropertiesChanged},
     },
     message::SignalArgs,
+    strings::BusName,
 };
 use std::{
     collections::HashMap,
@@ -29,6 +30,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REPORT_DELAY: Duration = Duration::from_secs(3);
 /// 40% of AVRCP's 0-127 range.
 const MAX_VOLUME: u16 = 51;
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+const NOTIFICATION_PATH: &str = "/org/freedesktop/Notifications";
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Objects = HashMap<ObjectPath<'static>, HashMap<String, PropMap>>;
 
@@ -41,14 +45,109 @@ enum Profile {
 #[derive(Default)]
 struct Recovery {
     missing: Option<Profile>,
-    tried_audio: bool,
+    audio: AudioAttempt,
     limit_pending: bool,
+}
+
+#[derive(Default)]
+enum AudioAttempt {
+    #[default]
+    Ready,
+    Retry,
+    Requested,
+    // Dismissal or an unavailable desktop must not trigger another attempt.
+    Offered(Option<ReconnectPrompt>),
 }
 
 #[derive(Debug, PartialEq)]
 enum Action<'a> {
     Connect(Profile),
+    OfferReconnect,
     Lower(&'a ObjectPath<'static>, u16),
+}
+
+struct ReconnectPrompt {
+    bus: Connection,
+    owner: BusName<'static>,
+    id: u32,
+}
+
+enum Response {
+    Reconnect,
+    Dismissed,
+    Pending,
+}
+
+impl ReconnectPrompt {
+    fn show() -> Result<Self> {
+        let bus = Connection::new_session()?;
+        bus.add_match_no_cb(&format!(
+            "type='signal',sender='{NOTIFICATIONS}',path='{NOTIFICATION_PATH}',interface='{NOTIFICATIONS}'"
+        ))?;
+        let mut notify =
+            Message::new_method_call(NOTIFICATIONS, NOTIFICATION_PATH, NOTIFICATIONS, "Notify")
+                .map_err(anyhow::Error::msg)?;
+        notify.append_all((
+            "Bluetooth",
+            0u32,
+            "audio-speakers-bluetooth",
+            "LU ACTON 2 audio unavailable",
+            "The speaker connects to two devices at a time. If two are connected, disconnect one and try again.",
+            vec!["reconnect", "Reconnect"],
+            PropMap::new(),
+            0i32,
+        ));
+        // Plasma can reuse notification IDs after a restart. Only handle or
+        // close this ID on the server that actually returned it.
+        let reply = bus
+            .channel()
+            .send_with_reply_and_block(notify, NOTIFICATION_TIMEOUT)?;
+        let owner = reply
+            .sender()
+            .context("missing notification server")?
+            .into_static();
+        let id = reply.read1()?;
+        ensure!(id != 0, "notification server returned reserved ID 0");
+        Ok(Self { bus, owner, id })
+    }
+
+    // The session bus is independent of BlueZ. Drain only queued signals so
+    // an unanswered notification never blocks speaker or disconnect events.
+    fn response(&mut self) -> Result<Response> {
+        while let Some(message) = self.bus.channel().blocking_pop_message(Duration::ZERO)? {
+            if message.msg_type() != MessageType::Signal
+                || message.sender().as_ref() != Some(&self.owner)
+                || message.interface().as_deref() != Some(NOTIFICATIONS)
+                || message.read1::<u32>().ok() != Some(self.id)
+            {
+                continue;
+            }
+            match message.member().as_deref() {
+                Some("ActionInvoked") if message.read2::<u32, &str>()?.1 == "reconnect" => {
+                    return Ok(Response::Reconnect);
+                }
+                Some("NotificationClosed") => {
+                    self.id = 0;
+                    return Ok(Response::Dismissed);
+                }
+                _ => (),
+            }
+        }
+        Ok(Response::Pending)
+    }
+}
+
+impl Drop for ReconnectPrompt {
+    fn drop(&mut self) {
+        if self.id != 0
+            && let Err(error) = self
+                .bus
+                .with_proxy(&self.owner, NOTIFICATION_PATH, NOTIFICATION_TIMEOUT)
+                .method_call::<(), _, _, _>(NOTIFICATIONS, "CloseNotification", (self.id,))
+        {
+            eprintln!("bluetooth-volume: close reconnect notification: {error}");
+        }
+    }
 }
 
 fn connected(props: &PropMap) -> bool {
@@ -73,6 +172,9 @@ impl Recovery {
         }) else {
             return self.request(Profile::A2dp);
         };
+        if matches!(self.audio, AudioAttempt::Offered(_) | AudioAttempt::Retry) {
+            self.audio = AudioAttempt::Requested;
+        }
         if !interfaces.get(CONTROL).is_some_and(connected) {
             return self.request(Profile::Avrcp);
         }
@@ -88,17 +190,25 @@ impl Recovery {
     }
 
     fn request(&mut self, profile: Profile) -> Option<Action<'static>> {
-        // A second source may be using the speaker. Never keep trying
-        // to take a slot, even if the first request failed.
-        if profile == Profile::A2dp && self.tried_audio {
-            self.missing = None;
-            return None;
-        }
-        if self.missing.replace(profile) != Some(profile) {
+        // A click confirms the retry, but only after observe has checked
+        // that this trusted speaker still lacks an audio transport.
+        let retry = profile == Profile::A2dp && matches!(self.audio, AudioAttempt::Retry);
+        if self.missing.replace(profile) != Some(profile) && !retry {
             return None;
         }
         self.missing = None;
-        self.tried_audio |= profile == Profile::A2dp;
+        if profile == Profile::A2dp {
+            // BlueZ can accept ConnectProfile and still time out. Check for
+            // an actual transport before offering a single manual retry.
+            match self.audio {
+                AudioAttempt::Ready | AudioAttempt::Retry => self.audio = AudioAttempt::Requested,
+                AudioAttempt::Requested => {
+                    self.audio = AudioAttempt::Offered(None);
+                    return Some(Action::OfferReconnect);
+                }
+                AudioAttempt::Offered(_) => return None,
+            }
+        }
         Some(Action::Connect(profile))
     }
 
@@ -112,7 +222,25 @@ impl Recovery {
                 POLL_INTERVAL
             };
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            let Some(message) = connection.channel().blocking_pop_message(remaining)? else {
+            let timeout = if let AudioAttempt::Offered(Some(prompt)) = &mut self.audio {
+                match prompt.response() {
+                    Ok(Response::Reconnect) => {
+                        println!("bluetooth-volume: reconnect requested from notification");
+                        self.audio = AudioAttempt::Retry;
+                        break;
+                    }
+                    Ok(Response::Dismissed) => self.audio = AudioAttempt::Offered(None),
+                    Ok(Response::Pending) => (),
+                    Err(error) => {
+                        eprintln!("bluetooth-volume: read reconnect notification: {error}");
+                        self.audio = AudioAttempt::Offered(None);
+                    }
+                }
+                remaining.min(Duration::from_millis(500))
+            } else {
+                remaining
+            };
+            let Some(message) = connection.channel().blocking_pop_message(timeout)? else {
                 continue;
             };
             let Some(event) = PropertiesPropertiesChanged::from_message(&message) else {
@@ -166,6 +294,10 @@ pub fn run() -> Result<()> {
                     Err(error) => eprintln!("bluetooth-volume: connect {name}: {error}"),
                 }
             }
+            Some(Action::OfferReconnect) => match ReconnectPrompt::show() {
+                Ok(prompt) => recovery.audio = AudioAttempt::Offered(Some(prompt)),
+                Err(error) => eprintln!("bluetooth-volume: show reconnect notification: {error}"),
+            },
             Some(Action::Lower(path, volume)) => {
                 let transport = connection.with_proxy(BLUEZ, path, TIMEOUT);
                 match transport.set(TRANSPORT, "Volume", MAX_VOLUME) {
@@ -236,12 +368,36 @@ mod tests {
                 recovery.observe(&le_only),
                 Some(Action::Connect(Profile::A2dp))
             );
+            assert_eq!(recovery.observe(&le_only), None);
+            assert_eq!(recovery.observe(&le_only), Some(Action::OfferReconnect));
             for _ in 0..4 {
                 assert_eq!(recovery.observe(&le_only), None);
             }
             assert_eq!(recovery.observe(&playing), None);
             assert_eq!(recovery.observe(&Objects::new()), None);
         }
+    }
+
+    #[test]
+    fn reconnect_rechecks_the_speaker_and_allows_one_more_attempt() {
+        let le_only = speaker(None, false, 0);
+        let mut recovery = Recovery {
+            audio: AudioAttempt::Retry,
+            ..Recovery::default()
+        };
+        assert_eq!(
+            recovery.observe(&le_only),
+            Some(Action::Connect(Profile::A2dp))
+        );
+        assert_eq!(recovery.observe(&le_only), None);
+        assert_eq!(recovery.observe(&le_only), Some(Action::OfferReconnect));
+        recovery.audio = AudioAttempt::Retry;
+        assert_eq!(recovery.observe(&speaker(Some("idle"), true, 38)), None);
+        assert_eq!(recovery.observe(&le_only), None);
+        assert_eq!(recovery.observe(&le_only), Some(Action::OfferReconnect));
+        recovery.audio = AudioAttempt::Retry;
+        assert_eq!(recovery.observe(&Objects::new()), None);
+        assert_eq!(recovery.observe(&le_only), None);
     }
 
     #[test]
