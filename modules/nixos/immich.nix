@@ -58,11 +58,9 @@ in
 
   virtualisation.oci-containers.containers = {
     immich_postgres = {
-      # Upgrades the Postgres 14 cluster to 19 on its first start and keeps the
-      # old one in /var/lib/immich-pg/14.bak. Once Predator runs 19, switch to
-      # the same tag without -upgrade:
-      # 19-vectorchord1.5.0@sha256:a1c18549fff597b92a7b7dbe25aac3f0a284195b2ca49d89a5fb15a1a226e0c3
-      image = "ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade@sha256:2f889bba4bae8f4dea738d6211339cd062a9ff59793d8eeafc820e2874c4d5ed";
+      # /var/lib/immich-pg/14.bak is the Postgres 14 cluster from before the
+      # upgrade; delete it once 19 has proven itself.
+      image = "ghcr.io/immich-app/postgres:19-vectorchord1.5.0@sha256:a1c18549fff597b92a7b7dbe25aac3f0a284195b2ca49d89a5fb15a1a226e0c3";
       environment = {
         POSTGRES_USER = "immich";
         POSTGRES_DB = "immich";
