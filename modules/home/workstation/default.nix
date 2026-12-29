@@ -21,6 +21,7 @@
     ./electron-theme.nix
     ./font-rendering.nix
     ./hardware-alerts.nix
+    ./hermes.nix
     ./hex.nix
     ./kache.nix
     ./kdeconnect-remote-commands.nix
@@ -33,6 +34,8 @@
     ./sleev-maintenance.nix
     ./ssh.nix
   ];
+
+  workstation.bloodHex.enable = true;
 
   services.sleev-offline = {
     enable = true;

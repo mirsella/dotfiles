@@ -383,6 +383,9 @@ assert lib.assertMsg (
   && lib.hasPrefix "path:/nix/store/" upgrade.flake
    && lib.hasInfix (builtins.unsafeDiscardStringContext "predator-upgrade '${upgrade.flake}' mirsella") unit.script
   && server.environment.etc."hermes-release-revision".text == "${flake.inputs.hermes-agent.rev}\n"
+  && builtins.elem pkgs.podman unit.path
+  && (builtins.fromJSON server.environment.etc."immich-images.json".text)
+    == builtins.fromJSON (builtins.readFile "${flake.inputs.immich-pins}/images.json")
   && lib.hasInfix "predator-upgrade-ready mirsella" unit.serviceConfig.ExecCondition
   && lib.hasSuffix "start healthchecks-ping@nixos-upgrade.service" unit.serviceConfig.ExecStartPost
   && unit.unitConfig.ConditionPathExists == ping.path

@@ -217,6 +217,10 @@ pub fn switch(system: &Path) -> Result<SwitchOutcome> {
     let previous =
         profile_number(util::path(&previous_link)?).context("unexpected system profile link")?;
     let running_before = fs::canonicalize("/run/current-system")?;
+    // A workstation checkout can predate an unattended Immich schema upgrade.
+    // Refuse the stale closure before changing the profile or stopping services.
+    let running_images = crate::update_immich::Pins::deployed(&running_before)?;
+    running_images.check_successor(&crate::update_immich::Pins::deployed(&system)?)?;
     let transaction = tempfile::tempdir_in(STATE)?;
     let receipt = transaction.path().join("restore-profile");
     let profile_path = util::path(&profile)?;

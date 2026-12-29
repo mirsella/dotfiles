@@ -242,26 +242,36 @@ Refresh the Plasma widget after changing its credentials.
 
 ## Blood Hex voice dictation
 
-Hosts with `workstation.bloodHex.enable` (laptop) run Blood Hex, the Hex 4 beta,
-instead of Hex 3. `pkgs/blood-hex` builds it from upstream's `blood` branch with
+Main and laptop run Blood Hex, the Hex 4 beta. `pkgs/blood-hex` builds it
+from upstream's `blood` branch with
 Vulkan, because the official Linux build recognizes speech on the CPU only. To
 update it, change `rev`, `version` and the toolchain pins together; upstream's
 `scripts/install-toolchain.sh` lists the matching pins.
 
 On first start, `blood-hex.service` imports Hex 3's settings and history into
 `~/.blood-hex` and selects the Cohere model already in `~/.local/share/hex`.
-After that, change settings in the app; they stay on that machine, and Chezmoi
-does not track them. To import again, stop the service and move `~/.blood-hex` away.
+Home Manager converts the tracked Hex preferences below into Blood Hex settings
+at build time. Deploy the same bundle to share shortcuts, vocabulary and
+replacements. The workstation module sets English transcription, seven days
+of history, spoken symbols and the "stop dictation" command.
+
+At service start, `host-tools blood-hex-settings` applies changed preferences
+in one SQLite transaction. It keeps the last shared values in
+`~/.blood-hex/shared-settings.json`. Edits in the app stay local. If both sides
+change the same setting, the service stops and names the key in the journal.
+Reconcile that key with the shared value and restart `blood-hex.service`.
+Each machine keeps its own history, recordings, model path and compute device.
 
 Its Wayland shortcuts need the `input` group, which lets every program of that
 user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for
-remote control permission. To go back to Hex 3, remove the option and activate;
+remote control permission. To go back to Hex 3, disable `workstation.bloodHex.enable`
+in the shared module, update the host assertion and activate;
 its settings and history are untouched.
 
-## Hex voice dictation
+## Hex 3 and shared preferences
 
 `modules/home/workstation/hex.nix` starts Hex 3 with the graphical session on
-hosts without Blood Hex (main).
+hosts with Blood Hex disabled.
 Home Manager owns `hex.service` and a hidden XDG autostart entry so the app's
 Launch at login toggle cannot create a second login launcher. `hex-model.service`
 installs the selected model if needed. Nix compiles Hex from the upstream `dev`

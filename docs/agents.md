@@ -422,8 +422,8 @@ both watchdog commands under `~/.local/bin`.
 ### Direct app MCPs
 
 `dotfiles/private_dot_config/agent-tools/mcp.json` lists the app MCPs used by
-OpenCode, Codex and Claude Code on the workstations and Hermes on laptop and
-Predator. Home Manager
+OpenCode, Codex and Claude Code on the workstations and Hermes on all three
+hosts. Only Predator runs the Hermes gateway. Home Manager
 installs one launcher, `~/.local/bin/agent-mcp <target>`, which starts the
 selected server over stdio. Fly, Slack and Notion run locally; Linear, PostHog,
 PlanetScale, Cloudflare, Resend and Google Workspace connect directly to their vendor MCPs, and the
@@ -436,7 +436,7 @@ and starts the launcher on the first call, so idle servers cost no process.
 Its Tool Search keeps MCP schemas out of the prompt until a tool is described.
 The cache is keyed on each server's command, args and URL; a new or changed
 entry connects once at startup to refill it. `modules/hermes-lazy-mcp-cache.patch`,
-applied on laptop and Predator through `modules/hermes-patched.nix`, makes
+applied on all three hosts through `modules/hermes-patched.nix`, makes
 Hermes ignore cache TTLs, because mcp 2.x reads a missing `ttlMs`
 as 0 and would otherwise connect every server at each start. Drop the patch
 once NousResearch/hermes-agent#127942 is fixed in a release. Hermes sees only
@@ -570,8 +570,8 @@ checks Max's live quota if the gateway lacks a five-hour rejection header.
 `PUT /pace/v1/routing` takes one
 field, e.g. `{"mode":"paced-reset"}`, and applies it to the gateway on
 Predator. Neither inference nor CLIProxy management is exposed by this route.
-Use short HTTPS requests: a persistent SSH tunnel or an open connection on
-443 can keep the [nightly upgrade](rebuild.md#rebuild) waiting.
+A persistent SSH tunnel or frequent HTTPS traffic can keep the
+[nightly upgrade](rebuild.md#rebuild) waiting. Quiet HTTPS keepalives are fine.
 
 Run `host-tools cliproxy t3` on each workstation after provisioning,
 rotating its Pace key or replacing the old HTTP quota feed with the

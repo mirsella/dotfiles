@@ -57,6 +57,11 @@
     };
     # The nightly build overrides this with metadata for its unlocked release.
     hermes-release-stamp.follows = "hermes-agent";
+    # Nightly overrides only the image data, never the deployed module code.
+    immich-pins = {
+      url = "path:./modules/nixos/immich";
+      flake = false;
+    };
     # Workstation input, fetched from the private GitHub repo over SSH.
     sleev-offline = {
       url = "git+ssh://git@github.com/mirsella/sleev-offline?dir=offline-proxy";
@@ -164,6 +169,7 @@
       # releases. Camoufox renamed its archives to camoucat in 159 prereleases.
       localPackages = [
         "agent-tools"
+        "blood-hex" # The compiler, app and transcription engine move together.
         "camofox-browser"
         "camoufox"
         "codexbar-cli"
@@ -204,6 +210,7 @@
           failed=()
           ${updateCommands}
           host-tools update-immich || failed+=(immich)
+          nix eval .#ci.drvPath --raw --no-update-lock-file >/dev/null || failed+=("CI sources")
           nix flake check --no-build --no-update-lock-file || failed+=("flake check")
           if (( ''${#failed[@]} )); then
             printf 'Failed: %s\n' "''${failed[@]}" >&2

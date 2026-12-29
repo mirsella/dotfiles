@@ -27,26 +27,44 @@ ssh predator "sudo predator-boot switch $toplevel"
 
 Packages listed in `workstationBuilt` in `flake.nix` (CLIProxy and Telegram
 MCP, whose generated TL crate needs more than 3.4 GB in rustc) come from the separate
-`nixpkgs-workstation-built` input. The daily upgrade keeps that input locked,
+`nixpkgs-workstation-built` input. The daily upgrade keeps that input and
+Telegram's `rust-overlay` toolchain locked,
 so it reuses their copied store paths instead of rebuilding them.
 
 Predator's daily upgrade refreshes every direct flake input except those in
 `HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`, so nixpkgs, Home
-Manager, the CachyOS kernel and the overlays all move to their latest
+Manager and the CachyOS kernel move to their latest
 revisions. It also selects the latest stable Hermes release from GitHub. It
 builds against the deployed configuration's read-only source in the Nix
 store. Inputs pinned to a revision or tag in `flake.nix` stay put, and so do
 package sources under `pkgs/`; `nix-update` advances those on a workstation.
-The held inputs are `nixpkgs-workstation-built`, `sleev-offline` (private and
-workstation-only; Predator's root has no GitHub key) and the Hermes inputs,
-which the upgrade overrides. Before activating a different Hermes revision, it
-requires the existing Hermes backup service to publish a verified backup.
-The upgrade does not pull Git changes, edit `flake.lock`, or update pinned
-container images such as Immich.
+The upgrade also keeps the private workstation input `sleev-offline` locked.
+It overrides the Hermes inputs and `immich-pins` for that build only, leaving
+Git and `flake.lock` alone. A Hermes revision change requires a verified
+backup from `hermes-backup.service`.
+
+Immich starts from `/run/current-system/etc/immich-images.json`. The upgrade
+accepts consecutive stable patches in the installed minor release. It holds
+the current images and logs why if a patch is missing, release notes are empty
+or flag compatibility risks, Compose changes, or an image lookup or pull fails.
+PostgreSQL and Valkey stay pinned. Before switching versions it requires healthy
+containers, a fresh `db-backup.service` bundle and a full read of `immich.dump`
+with `pg_restore`. It checks all four digests, health and the API version after
+the switch. These checks cannot rule out an undocumented breaking change.
+
+Preview with `host-tools update-immich --nightly-preview /etc/immich-images.json`
+on Predator. `predator-boot switch` refuses an older Immich version. To catch
+up a workstation checkout, copy the running pins into
+`modules/nixos/immich/images.json`, review and commit them before rebuilding.
+`host-tools update-immich` in the checkout also proposes newer minor releases
+within the current major. Review their release notes before deploying.
+
 The timer starts checking at 01:00 local time. It waits until there are no
-logins, active SSH or web connections, CLIProxy requests in the last 10
+open logins, SSH connections, recent web traffic, CLIProxy requests in the last 10
 minutes, active Hermes work, heavy load, or running backups or storage
-maintenance. CLIProxy use comes from its `pace-events-*.jsonl` request log,
+maintenance. A session in `closing` has already logged out. Web sockets need
+empty queues and at least ten seconds without sending or receiving data.
+CLIProxy use comes from its `pace-events-*.jsonl` request log,
 not from sockets: Caddy keeps idle upstream connections to `:8317`. The build
 must start in an idle slot before 06:00. It usually takes under 30 minutes, but
 large rebuilds have taken over two hours, so a late one can miss activation,
@@ -55,7 +73,7 @@ free on root. Without an idle slot or free space before the build, the run
 skips the day; after the build, it fails.
 `/nix/var/nix/gcroots/predator-upgrade` keeps a build that wasn't activated,
 so the next run can reuse it. The idle check runs before the build, after the
-build, and again after any pre-switch Hermes backup. A failed run, but not a
+build, and again after each pre-switch backup. A failed run, but not a
 skipped one, emails its recent log through `failure-alert@`.
 The upgrade runs `nix store gc` after a successful switch. If the build
 leaves less than 30 GiB free, it also collects before the activation check

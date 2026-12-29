@@ -65,8 +65,13 @@ assert lib.assertMsg (
 ) "Predator must discard on its LUKS root and run the fstrim timer";
 assert lib.assertMsg (
   server.predator.hermes.enable
-  && lib.all (home: !(home.systemd.user.services ? hermes-agent)) [ homes.main serverHome ]
-) "Hermes must run only as Predator's system service; laptop's user gateway is the only other one";
+  && lib.all (home: home.programs.hermes-agent.enable) workstationHomes
+  && lib.all (home: !(home.systemd.user.services ? hermes-agent)) (workstationHomes ++ [ serverHome ])
+) "Both desktops need the Hermes CLI; only Predator runs the system gateway";
+assert lib.assertMsg (lib.all (home:
+  let units = home.systemd.user.services; in
+  units ? blood-hex && !(units ? hex) && !(units ? hex-model)
+) workstationHomes) "Only Blood Hex should own dictation shortcuts on either workstation";
 assert lib.assertMsg (
   lib.all (name: !(server.sops.secrets ? ${name}) && !(serverHome.sops.secrets ? ${name})) [
     "telegram_env"

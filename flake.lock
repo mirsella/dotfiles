@@ -272,6 +272,18 @@
         "type": "github"
       }
     },
+    "immich-pins": {
+      "flake": false,
+      "locked": {
+        "path": "./modules/nixos/immich",
+        "type": "path"
+      },
+      "original": {
+        "path": "./modules/nixos/immich",
+        "type": "path"
+      },
+      "parent": []
+    },
     "lanzaboote": {
       "inputs": {
         "crane": "crane_2",
@@ -539,6 +551,7 @@
         ],
         "hex": "hex",
         "home-manager": "home-manager",
+        "immich-pins": "immich-pins",
         "lanzaboote": "lanzaboote",
         "neovim-nightly-overlay": "neovim-nightly-overlay",
         "nix-cachyos-kernel": "nix-cachyos-kernel",

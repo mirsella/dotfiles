@@ -1,25 +1,12 @@
 {
-  inputs,
   lib,
   pkgs,
   ...
 }:
 {
   imports = [
-    inputs.hermes-agent.homeManagerModules.default
     ../../modules/home/workstation
   ];
-  workstation.bloodHex.enable = true;
-  programs.hermes-agent.enable = true;
-  services.hermes-agent = {
-    enable = true;
-    # Stamp the pinned release; upstream's default reports v0.0.0.
-    package = import ../../modules/hermes-patched.nix { inherit inputs lib pkgs; } {
-      package = inputs.hermes-agent.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      overrides = { inherit (import ../../modules/hermes-release.nix { inherit inputs lib; }) version; };
-      patches = [ ../../modules/hermes-lazy-mcp-cache.patch ];
-    };
-  };
   programs.git.settings.user.signingkey = "E88ECCA3AA187BC1";
   # 150 GiB evicted little here; the extra 50 GiB is cheap headroom.
   workstation.kache.maxSize = "200GiB";

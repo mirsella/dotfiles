@@ -1,4 +1,8 @@
-use crate::{predator_boot, util};
+use crate::{
+    predator_boot,
+    update_immich::{self, Pins},
+    util,
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, Timelike};
 use serde::Deserialize;
@@ -10,7 +14,8 @@ use std::{
 };
 
 const MIN_FREE: u64 = 30 * 1024 * 1024 * 1024;
-const RECHECK: Duration = Duration::from_secs(5 * 60);
+// Avoid sampling the same instant in the workstations' 30s probe cycles.
+const RECHECK: Duration = Duration::from_secs(5 * 60 - 7);
 /// CLIProxy appends a row to a daily `pace-events-*.jsonl` here for each
 /// upstream request it finishes.
 const CLIPROXY_STATE: &str = "/var/lib/cliproxy/.cliproxy-rs";
@@ -37,11 +42,15 @@ const MAINTENANCE: &[&str] = &[
 const HELD_INPUTS: &[&str] = &[
     // Predator can't build these packages; a workstation deploy refreshes them.
     "nixpkgs-workstation-built",
+    // Telegram uses rust-bin.stable.latest from this overlay.
+    "rust-overlay",
     // Private and workstation-only; root on Predator has no GitHub key.
     "sleev-offline",
     // Overridden with the latest Hermes release.
     "hermes-agent",
     "hermes-release-stamp",
+    // Always override from the running system, even when GitHub is unavailable.
+    "immich-pins",
 ];
 
 /// The flake's direct inputs minus `HELD_INPUTS`, from `nix flake metadata --json`.
@@ -127,6 +136,37 @@ fn cliproxy_quiet(dir: &Path, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
+/// `ss -HntOi state established` emits a single line per connection. Caddy
+/// keeps idle sockets open for minutes. Require empty queues and a quiet
+/// interval in both directions. Missing TCP_INFO never certifies idleness.
+fn clients_quiet(output: &str) -> Result<()> {
+    for line in output.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let rx = fields.next();
+        let tx = fields.next();
+        let local = fields.next().context("missing local socket address")?;
+        let (_, port) = local.rsplit_once(':').context("missing local port")?;
+        ensure!(port != "22", "SSH client connected");
+        ensure!(
+            matches!(port, "80" | "443" | "4096" | "14096"),
+            "unexpected client port: {port}"
+        );
+        ensure!(
+            rx == Some("0") && tx == Some("0"),
+            "web traffic queued on port {port}"
+        );
+        for key in ["lastsnd:", "lastrcv:"] {
+            let age = fields
+                .clone()
+                .find_map(|field| field.strip_prefix(key))
+                .context("missing web socket activity time")?
+                .parse::<u64>()?;
+            ensure!(age >= 10_000, "web traffic on port {port} {age}ms ago");
+        }
+    }
+    Ok(())
+}
+
 fn check_idle(user: &str) -> Result<()> {
     ensure!(
         !has_login(
@@ -141,16 +181,13 @@ fn check_idle(user: &str) -> Result<()> {
     let connections = capture(
         "ss",
         &[
-            "-Hnt",
+            "-HntOi",
             "state",
             "established",
             "( sport = :22 or sport = :80 or sport = :443 or sport = :4096 or sport = :14096 )",
         ],
     )?;
-    ensure!(
-        connections.trim().is_empty(),
-        "SSH or web clients are connected"
-    );
+    clients_quiet(&connections)?;
     cliproxy_quiet(Path::new(CLIPROXY_STATE), SystemTime::now())?;
     let load: f64 = util::read("/proc/loadavg")?
         .split_whitespace()
@@ -322,6 +359,20 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         format!("{{ outputs = {{ self }}: {{ releaseTag = \"{release}\"; }}; }}\n"),
     )?;
     let stamp_input = format!("path:{}", util::path(&stamp)?);
+    let active = Pins::deployed(Path::new("/run/current-system"))?;
+    let planned = match update_immich::prepare(&active) {
+        Ok(Some(next)) => next,
+        Ok(None) => active.clone(),
+        Err(error) => {
+            // A missing image or an update requiring review must not block NixOS.
+            eprintln!("immich: holding {} for this run: {error:#}", active.version);
+            active.clone()
+        }
+    };
+    let pins = scratch.path().join("immich");
+    fs::create_dir(&pins)?;
+    planned.write(&pins.join("images.json"))?;
+    let immich_input = format!("path:{}", util::path(&pins)?);
     let mut args = vec!["build", "--refresh", "--no-write-lock-file"];
     for input in &inputs {
         args.extend(["--update-input", input]);
@@ -333,12 +384,19 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         "--override-input",
         "hermes-release-stamp",
         &stamp_input,
+        "--override-input",
+        "immich-pins",
+        &immich_input,
         "--out-link",
         CANDIDATE,
         &target,
     ]);
     util::run("nix", &args)?;
     let system = Path::new(CANDIDATE).canonicalize()?;
+    ensure!(
+        Pins::deployed(&system)? == planned,
+        "built Immich pins differ from the planned images"
+    );
     let candidate = util::read(system.join("etc/hermes-release-revision"))?;
     let current = util::read("/etc/hermes-release-revision")?;
     // The out-link protects the candidate throughout both activation checks.
@@ -352,11 +410,25 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         util::run("systemctl", &["start", "hermes-backup.service"])?;
         wait_until_idle(user, ACTIVATION).context("defer activation after the Hermes backup")?;
     }
+    if active != planned {
+        eprintln!(
+            "Backing up and verifying Immich before activating {}",
+            planned.version
+        );
+        update_immich::backup()?;
+        wait_until_idle(user, ACTIVATION).context("defer activation after the database backup")?;
+        active.verify_live()?;
+    }
     match predator_boot::switch(&system)? {
         predator_boot::SwitchOutcome::Activated => {}
         predator_boot::SwitchOutcome::RebootRequired => {
             eprintln!("Predator's new system is installed and will take effect after reboot");
         }
+    }
+    if active != planned {
+        planned
+            .verify_live()
+            .context("verify upgraded Immich before reporting success")?;
     }
     // The system profile now holds this build.
     fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
@@ -389,6 +461,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_http_keepalives_are_safe_but_ssh_and_active_or_unknown_sockets_block() -> Result<()> {
+        let idle =
+            "0 0 [::ffff:192.168.1.19]:443 [::1]:12345 cubic lastsnd:10000 lastrcv:40000 lastack:2";
+        clients_quiet("")?;
+        clients_quiet(&format!("{idle}\n{idle}"))?;
+        for busy in [
+            idle.replace(":443", ":22"),
+            idle.replace("0 0 ", "0 1 "),
+            idle.replace("10000", "9999"),
+            idle.replace("40000", "5"),
+            idle.replace("lastrcv:", "unknown:"),
+            "unreadable".to_owned(),
+        ] {
+            assert!(clients_quiet(&format!("{idle}\n{busy}")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_recent_cliproxy_request_counts_as_use() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let now = SystemTime::now();
@@ -412,6 +503,7 @@ mod tests {
         let metadata = r#"{"locks":{"root":"root","nodes":{"root":{"inputs":{
             "nixpkgs":"nixpkgs","home-manager":"home-manager_2",
             "nixpkgs-workstation-built":"nixpkgs_3","sleev-offline":"sleev-offline",
+            "rust-overlay":"rust-overlay","immich-pins":"immich-pins",
             "hermes-agent":"hermes-agent","hermes-release-stamp":["hermes-agent"]}},
             "nixpkgs":{}}}}"#;
         assert_eq!(refreshed_inputs(metadata)?, ["home-manager", "nixpkgs"]);

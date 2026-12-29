@@ -5,8 +5,24 @@ let
   home = "${config.home.homeDirectory}/.blood-hex";
   hex3 = "${config.xdg.dataHome}/hex";
 
-  # The import reads Hex 3's files without changing them. It leaves out the
-  # model, language, history limit and spoken commands, so set those here.
+  # Convert the same portable preferences T3 uses. Only the settings rows
+  # leave this isolated build; history and device choices stay on the host.
+  preferences = pkgs.runCommand "blood-hex-settings.json" { } ''
+    export HOME="$PWD" BLOOD_HEX_HOME="$PWD/profile"
+    mkdir profile legacy
+    ln -s ${../../../dotfiles/private_dot_config/hex/private_portable-settings.json} legacy/settings.json
+    ${executable} --import-hex "$PWD/legacy"
+    set_value() { ${executable} --setting "$1" "$2"; }
+    set_value model_lang en
+    set_value history_retention 7d
+    set_value spoken_symbols_enabled true
+    set_value stop_phrase_enabled true
+    set_value stop_phrase_text "stop dictation"
+    ${pkgs.sqlite}/bin/sqlite3 -readonly profile/history.sqlite \
+      "select json_group_object(key,value) from settings where key != 'compute_device'" > "$out"
+  '';
+
+  # Import this machine's old history once, without changing Hex 3's files.
   firstRun = pkgs.writeShellApplication {
     name = "blood-hex-first-run";
     runtimeInputs = [ pkgs.coreutils pkgs.sqlite ];
@@ -16,14 +32,8 @@ let
       trap 'rm -rf "$staging"' EXIT
       export BLOOD_HEX_HOME=$staging
       ${executable} --import-hex ${hex3}
-      set_value() { ${executable} --setting "$1" "$2"; }
-      set_value model_lang en
-      set_value history_retention 7d
-      set_value spoken_symbols_enabled true
-      set_value stop_phrase_enabled true
-      set_value stop_phrase_text "stop dictation"
       # Its last page asks for a macOS permission and cannot be finished on Linux.
-      set_value onboarding_done true
+      ${executable} --setting onboarding_done true
       # Not a --setting key. Without it Blood Hex prefers Parakeet when present.
       sqlite3 "$staging/history.sqlite" \
         "insert or replace into settings (key, value) values ('model_path', '${hex3}/models/cohere-transcribe-2.0-Q8_0.gguf')"
@@ -67,7 +77,10 @@ in
       };
       Service = {
         Type = "exec";
-        ExecStartPre = lib.getExe firstRun;
+        ExecStartPre = [
+          (lib.getExe firstRun)
+          "${lib.getExe pkgs.host-tools} blood-hex-settings ${home} ${preferences}"
+        ];
         # On Wayland it reads shortcuts from /dev/input, which needs the input
         # group. The user manager lingers across logins, so it gains a new group
         # only after a reboot; newgrp reads the group database instead.

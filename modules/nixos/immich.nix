@@ -1,6 +1,6 @@
-{ config, pkgs, ... }:
+{ config, inputs, pkgs, ... }:
 let
-  version = "v4.0.1";
+  pins = builtins.fromJSON (builtins.readFile "${inputs.immich-pins}/images.json");
   mediaPath = "/srv/data/fast/Photos";
   modelCache = "/srv/immich-models";
   # Data the server can download again, such as reverse geocoding.
@@ -19,6 +19,20 @@ let
   ];
 in
 {
+  # Carry the effective pins into the next nightly run, even if Git is behind.
+  environment.etc."immich-images.json".text = builtins.toJSON pins;
+  assertions = [
+    {
+      assertion =
+        builtins.match "v[0-9]+\\.[0-9]+\\.[0-9]+" pins.version != null
+        && builtins.all (ref: builtins.match ".*@sha256:[0-9a-f]{64}" ref != null)
+          [ pins.postgres pins.valkey ]
+        && builtins.all (digest: builtins.match "sha256:[0-9a-f]{64}" digest != null)
+          [ pins.server pins.ml ];
+      message = "Immich needs a stable version and four immutable image digests";
+    }
+  ];
+
   sops.secrets.immich_db_password = {
     sopsFile = ../../secrets/immich.yaml;
     key = "db_password";
@@ -60,7 +74,7 @@ in
     immich_postgres = {
       # /var/lib/immich-pg/14.bak is the Postgres 14 cluster from before the
       # upgrade; delete it once 19 has proven itself.
-      image = "ghcr.io/immich-app/postgres:19-vectorchord1.5.0@sha256:a1c18549fff597b92a7b7dbe25aac3f0a284195b2ca49d89a5fb15a1a226e0c3";
+      image = pins.postgres;
       environment = {
         POSTGRES_USER = "immich";
         POSTGRES_DB = "immich";
@@ -75,13 +89,13 @@ in
         ++ [ "--shm-size=128m" ];
     };
     immich_redis = {
-      image = "docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7";
+      image = pins.valkey;
       networks = [ "podman" ];
       podman.sdnotify = "healthy";
       extraOptions = healthcheckOptions "redis-cli ping | grep -q PONG";
     };
     immich_server = {
-      image = "ghcr.io/immich-app/immich-server:${version}@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907";
+      image = "ghcr.io/immich-app/immich-server:${pins.version}@${pins.server}";
       dependsOn = [ "immich_postgres" "immich_redis" ];
       ports = [ "127.0.0.1:2283:2283" ];
       environment = {
@@ -104,7 +118,7 @@ in
       extraOptions = healthcheckOptions "immich-healthcheck";
     };
     immich_ml = {
-      image = "ghcr.io/immich-app/immich-machine-learning:${version}@sha256:0d8d2f2fcb6da353f4b1ed033300f96748b4a22153bea0d7c47f95053637ccc5";
+      image = "ghcr.io/immich-app/immich-machine-learning:${pins.version}@${pins.ml}";
       volumes = [ "${modelCache}:/cache:nosuid,nodev" ];
       networks = [ "podman" ];
       podman.sdnotify = "healthy";

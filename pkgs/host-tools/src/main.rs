@@ -147,6 +147,11 @@ enum Commands {
         #[command(subcommand)]
         action: portable_settings::Operation,
     },
+    /// Merge shared preferences before starting Blood Hex.
+    BloodHexSettings {
+        home: PathBuf,
+        preferences: PathBuf,
+    },
     /// Capture or merge Pear Desktop's portable preferences without window state or credentials.
     PearSettings {
         #[command(subcommand)]
@@ -187,7 +192,7 @@ enum Commands {
     PredatorUpgradeReady {
         user: String,
     },
-    /// Build and activate Predator's nightly NixOS and Hermes update.
+    /// Build and activate Predator's nightly NixOS, Hermes and Immich update.
     PredatorUpgrade {
         flake: String,
         user: String,
@@ -322,10 +327,13 @@ Examples:
     BluetoothVolume,
     /// Print the split keyboard's battery levels as JSON, or null when disconnected.
     KeyboardBattery,
-    /// Bump modules/nixos/immich.nix to the newest Immich release in its major.
+    /// Bump the tracked Immich pins to the newest stable release in their major.
     UpdateImmich {
-        #[arg(default_value = "modules/nixos/immich.nix")]
-        module: PathBuf,
+        #[arg(default_value = "modules/nixos/immich/images.json")]
+        pins: PathBuf,
+        /// Preview the more conservative unattended update, without writing files.
+        #[arg(long)]
+        nightly_preview: bool,
     },
     OomProtect {
         #[arg(long)]
@@ -380,6 +388,9 @@ fn run() -> Result<()> {
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),
         Commands::T3AlwaysOn { reset } => t3_always_on::run(reset),
         Commands::HexSettings { action } => hex_settings::run(action),
+        Commands::BloodHexSettings { home, preferences } => {
+            hex_settings::apply_blood(&home, &preferences)
+        }
         Commands::PearSettings { action } => pear_settings::run(action),
         Commands::HexModel { hex } => hex_model::run(&hex),
         Commands::BootstrapAgentTools { package } => agent_tools::bootstrap(&package),
@@ -464,7 +475,10 @@ fn run() -> Result<()> {
         }
         Commands::BluetoothVolume => bluetooth_volume::run(),
         Commands::KeyboardBattery => keyboard_battery::run(),
-        Commands::UpdateImmich { module } => update_immich::run(&module),
+        Commands::UpdateImmich {
+            pins,
+            nightly_preview,
+        } => update_immich::run(&pins, nightly_preview),
         Commands::OomProtect { user } => memory::run(&user),
         Commands::BtrfsSpaceCheck { notify, path } => maintenance::btrfs(&path, notify),
         Commands::DiskAlerts { path, test } => maintenance::disk_alerts(&path, test),

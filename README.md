@@ -8,15 +8,15 @@ Home Manager `homeConfigurations.<hostname>`.
 | Host | System | Machine-specific settings |
 | --- | --- | --- |
 | `main` | Arch, Plasma | Rust CPU/GPU fan controller, RGB off, power button |
-| `laptop` | Arch, Plasma | RyzenAdj limits, Hermes, signed UKI |
+| `laptop` | Arch, Plasma | RyzenAdj limits, fingerprint reader, signed UKI |
 | `predator` | NixOS, always-on server | Secure Boot, encrypted storage, ZFS and server services |
 
 - `modules/home/common/` is the home every host gets: Git, SSH, Atuin, lspmux,
   agent tools and the shared MCP inventory.
 - `modules/home/arch/` adapts that home to pacman-owned Nix and tools on the Arch
   hosts, plus their disk alerts, package cache and Btrfs upkeep.
-- `modules/home/workstation/` holds main and laptop's desktop programs, one file
-  per program. Both `hosts/{main,laptop}/home.nix` import it and keep only
+- `modules/home/workstation/` holds main and laptop's desktop programs, including
+  Blood Hex and the Hermes CLI. Both `hosts/{main,laptop}/home.nix` import it and keep only
   hardware and per-device values.
 - `modules/nixos/` and `hosts/predator/` hold Predator's system;
   `hosts/predator/home.nix` adds its Nix-provided CLI tools.

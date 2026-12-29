@@ -186,7 +186,7 @@
     allowReboot = false;
   };
   systemd.services.nixos-upgrade = {
-    path = [ config.systemd.package pkgs.iproute2 pkgs.util-linux config.boot.zfs.package ];
+    path = [ config.systemd.package pkgs.iproute2 pkgs.util-linux config.boot.zfs.package pkgs.podman ];
     script = lib.mkForce ''
       exec ${lib.getExe pkgs.host-tools} predator-upgrade ${lib.escapeShellArg config.system.autoUpgrade.flake} mirsella
     '';
