@@ -2,18 +2,18 @@
 
 buildGoModule {
   pname = "openmessage";
-  version = "0-unstable-2026-12-10";
+  version = "0.3.1-unstable-2026-12-28";
   src = fetchFromGitHub {
     owner = "MaxGhenis";
     repo = "openmessage";
-    rev = "d9c6c3599589a3e81460ffa47685fcc43b9570ce";
-    hash = "sha256-OTmZ17At17uqmGQyLZiABXIDOvjpFNdP3pOBiIjrsHU=";
+    rev = "5642560c494c725bc048a85d46b2ff7aacdfe22d";
+    hash = "sha256-pxMVrPgja5ghlL/7WB4XvP+IFd6+AXyqvUDS5Lp/R4Y=";
   };
-  vendorHash = "sha256-+jVDxT/lG5TxiBpuXls1e90ArLZttc1R8hxaZXimN3c=";
+  vendorHash = "sha256-sJDh1I8KO704iFoRGSdfsK4jUu5X2kvEiJej0R4nkoE=";
   subPackages = [ "." ];
-  # This test reruns the gmessages fork's own suite from a module checkout,
+  # These tests rerun the gmessages fork's own suite from a module checkout,
   # which the vendored sandbox build does not have.
-  checkFlags = [ "-skip=^TestGMessagesForkRejectsPayloadlessResponses$" ];
+  checkFlags = [ "-skip=^TestGMessagesFork(RejectsPayloadlessResponses|EventHandling)$" ];
   meta = {
     description = "Google Messages, WhatsApp and Signal inbox with an MCP server";
     homepage = "https://github.com/MaxGhenis/openmessage";

@@ -74,7 +74,7 @@ let
         # Keep state out of the working directory: the safeguard refuses any
         # call whose string arguments resolve, relative to it, into state.
         TELEGRAM_STATE_DIR = "/var/lib/${unit}/state";
-        TELEGRAM_MCP_LOG_FILE = "off";
+        NUMERA_TELEGRAM_MCP_LOG_FILE = "off";
         TELEGRAM_FILE_ROOTS = builtins.toJSON [ "/var/lib/${unit}/files" ];
       };
       path = [ pkgs.ffmpeg-headless ];

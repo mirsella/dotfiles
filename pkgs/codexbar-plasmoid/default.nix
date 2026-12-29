@@ -6,10 +6,10 @@
 }:
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "codexbar-plasmoid";
-  version = "0.7.0";
+  version = "0.9.0";
   src = fetchurl {
     url = "https://github.com/psimaker/codexbar-plasmoid/archive/refs/tags/v${finalAttrs.version}.tar.gz";
-    hash = "sha256-GZwb0OJblh0aBtZzgs24Z7RGWvydl2mLrJNGPRigYSE=";
+    hash = "sha256-RrwJZEyV+aYITnSYH2PUhrHbP6bpfRiVwsfwX+rppYs=";
   };
   # Show a pace verdict on every rate window from the moment it resets, not
   # only weekly and not only after the CLI's 3%-elapsed delay, and keep Codex's

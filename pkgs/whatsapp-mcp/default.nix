@@ -2,14 +2,14 @@
 
 buildGoModule {
   pname = "whatsapp-mcp";
-  version = "0-unstable-2026-12-06";
+  version = "0.10.1-unstable-2026-12-16";
   src = fetchFromGitHub {
     owner = "Sealjay";
     repo = "mcp-whatsapp";
-    rev = "0623f3b0949d2b13a1c3bfa099b3c8008d002a55";
-    hash = "sha256-pLq0YAyAOL5xQi6Z0HBxHcpL69e0jJOahbZU4x+MwBE=";
+    rev = "8878f9ee5e7764aff38cf190c0c97f1c6d0418cc";
+    hash = "sha256-DF9BR2M5QDz3f6XYNGIlNthffrQp9jd1eT16ncEwyjE=";
   };
-  vendorHash = "sha256-D0N7W8y1fCV1KxQF4PJV3Qoe0z5MYMyiZb8UhJ3IkYQ=";
+  vendorHash = "sha256-ckoBtxoRZ2ud+3am1+lmC4kH/bUWQisXNkY2vjpdF4Y=";
   subPackages = [ "cmd/whatsapp-mcp" ];
   # go-sqlite3 needs cgo.
   env.CGO_ENABLED = 1;

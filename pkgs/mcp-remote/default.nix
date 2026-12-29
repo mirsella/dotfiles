@@ -9,19 +9,19 @@
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "mcp-remote";
-  version = "0.17.2";
+  version = "0.20.0";
   src = fetchFromGitHub {
     owner = "geelen";
     repo = "mcp-remote";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-dcJzBgwo1EUTPcrCPgyAdZLjGTkO97l3AgfZzDahxl8=";
+    hash = "sha256-EJc0isGq4QIU+uc7KvirgNAHHlgH+on6MHZfNGCUqbc=";
   };
   nativeBuildInputs = [ nodejs_22 pnpm_10 pnpmConfigHook ];
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     pnpm = pnpm_10;
     fetcherVersion = 4;
-    hash = "sha256-/Gjd1zDlV134k5wLqVkfiwyjrk0bbOXWDyvN5NUBOPc=";
+    hash = "sha256-DAA0RNLoFpqX0Q+CensFbhwUofQ7WPnzV3iYP+e3zIw=";
   };
   env.HUSKY = "0";
   postPatch = ''

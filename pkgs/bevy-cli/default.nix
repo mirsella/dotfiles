@@ -1,13 +1,13 @@
 { lib, rustPlatform, fetchgit, pkg-config }:
 rustPlatform.buildRustPackage rec {
   pname = "bevy-cli";
-  version = "lint-v0.6.0-unstable-2026-10-23";
+  version = "lint-v0.6.0-unstable-2026-12-18";
   src = fetchgit {
     url = "https://github.com/TheBevyFlock/bevy_cli";
-    rev = "c69187ccb034ff4d6c2e4e6682bed3c080c119b9";
-    hash = "sha256-aJq5zVN99R6LhmiVh4hNJAdlKuiDdaKtPxvuD0363I8=";
+    rev = "faedd026f29c7a6e73a769b2fec3e32401c8e887";
+    hash = "sha256-pr0EOYDupfTKtYwFvLZppOD85fGueVCJNSZfqHVg1DY=";
   };
-  cargoHash = "sha256-pVqa6pPmIRmMgcA7G1rewcdYQHACnRRGudbfKu8Jbtg=";
+  cargoHash = "sha256-3NB0T9sSnxfjAvphKcDpTnZUlcVofgHp4Z6YqFHO4aM=";
   nativeBuildInputs = [ pkg-config ];
   doCheck = false;
 }

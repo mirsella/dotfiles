@@ -51,7 +51,7 @@
       flake = false;
     };
     hermes-agent = {
-      url = "github:NousResearch/hermes-agent/v1.0.8";
+      url = "github:NousResearch/hermes-agent/v1.1.2";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
@@ -129,6 +129,12 @@
               };
             };
         })
+        # nixpkgs renames this application after building it, which fails its own
+        # metadata check and breaks binwalk. Drop once the locked channel has
+        # nixpkgs 8b011927d.
+        (_: prev: {
+          uefi-firmware-parser = prev.python3Packages.toPythonApplication prev.python3Packages.uefi-firmware;
+        })
         (final: _: (import ./pkgs final) // inputPackages final)
         (_: _: workstationBuilt)
       ];
@@ -147,17 +153,22 @@
         // workstationBuilt;
       # nix-update follows each package's own versioning: npm lockfiles are regenerated,
       # stable releases use the stable version, and VCS packages track their branch.
-      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "zen-browser" "cliproxy" "codexbar-plasmoid" ];
+      stableVersionPackages = [ "electron-fuses" "helium" "hermes-dec" "kache" "mcp-remote" "zen-browser" "cliproxy" "codexbar-plasmoid" ];
       # These build from this checkout or pin their own sources; nix-update
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
       # Hex tracks the flake input `hex`, which `nix flake update` advances.
       # Slack stays on the reviewed fork commit until upstream supports uploads.
       # codexbar-cli stays on 0.84.0; see its package for the 0.85.0 crash.
+      # camofox-browser also tags engine backups, which nix-update takes for
+      # releases. Camoufox renamed its archives to camoucat in 159 prereleases.
       localPackages = [
         "agent-tools"
+        "camofox-browser"
+        "camoufox"
         "codexbar-cli"
         "context7-account-broker"
+        "hermes-parakeet"
         "hex"
         "host-tools"
         "idle-watchdog"
@@ -167,10 +178,8 @@
         "slack-mcp-server"
         "sleev"
       ];
-      # camofox-browser's lock carries security overrides and postPatch pins that
-      # nix-update's pre-patch --generate-lockfile would discard.
       updateVersionFlag = name:
-        if name == "camofox-browser" || builtins.elem name stableVersionPackages then
+        if builtins.elem name stableVersionPackages then
           "--version stable"
         else if builtins.pathExists (./pkgs + "/${name}/package-lock.json") then
           "--version stable --generate-lockfile"
@@ -178,7 +187,7 @@
           "--version branch";
       updateCommands = builtins.concatStringsSep "\n" (
         builtins.map
-          (name: "nix-update --flake ${updateVersionFlag name} ${nixpkgs.lib.escapeShellArg name}")
+          (name: "nix-update --flake ${updateVersionFlag name} ${nixpkgs.lib.escapeShellArg name} || failed+=(${nixpkgs.lib.escapeShellArg name})")
           (nixpkgs.lib.subtractLists localPackages (builtins.attrNames customPackages))
       );
       updatePackages = pkgs.writeShellApplication {
@@ -191,9 +200,15 @@
           fi
 
           nix flake update
+          # One broken package must not hold back the rest; report it at the end.
+          failed=()
           ${updateCommands}
-          host-tools update-immich
-          nix flake check --no-build --no-update-lock-file
+          host-tools update-immich || failed+=(immich)
+          nix flake check --no-build --no-update-lock-file || failed+=("flake check")
+          if (( ''${#failed[@]} )); then
+            printf 'Failed: %s\n' "''${failed[@]}" >&2
+            exit 1
+          fi
         '';
       };
       hostDirs = nixpkgs.lib.mapAttrs (name: _: ./hosts + "/${name}") (

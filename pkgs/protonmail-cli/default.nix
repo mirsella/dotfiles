@@ -1,13 +1,13 @@
 { lib, rustPlatform, fetchgit, sqlite }:
 rustPlatform.buildRustPackage {
   pname = "protonmail-cli";
-  version = "0.1.2-unstable-2026-10-01";
+  version = "0.2.0-unstable-2026-11-22";
   src = fetchgit {
     url = "https://github.com/filippofinke/protonmail-rs";
-    rev = "3d3c5f562a67ef9e770ebd7f79173858b468db19";
-    hash = "sha256-PF1JtpVFXrwO+BOrffrvbupwD/D+cX11DcNJIvFRZpQ=";
+    rev = "2792bd898b3517c084c2834a385c3355ec9d6402";
+    hash = "sha256-ApUJ6H3UA/LBxQtwPHb2G65iz6xN9NZY3946VLPz4mQ=";
   };
-  cargoHash = "sha256-VZzI/Xvxu4DTZXNw6RXBHd5p56MdQmRhb0qwynmQnNo=";
+  cargoHash = "sha256-0AQYPUCgeWfWpKceQ0VegEmja8WJu5j1NjTA1/hNjb4=";
   # Only the CLI, not the MCP server.
   cargoBuildFlags = [ "--bin" "protonmail-cli" ];
   # rusqlite links the system libsqlite3; newer nixos-unstable no longer puts

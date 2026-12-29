@@ -9,22 +9,22 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "telegram-mcp";
-  version = "3.6.2-unstable-2026-12-05";
+  version = "3.15.0-unstable-2026-12-29";
   src = fetchFromGitHub {
     owner = "KiaroSama";
-    repo = "Telegram-mcp";
-    rev = "69e205a72568bcc4a5ebfd9867c0089ec3352d87";
-    hash = "sha256-YJCOSPCoNz5iHWhCar/IIEq0dbL8fNdgTAtn/ix2Alk=";
+    repo = "Numera-Telegram-mcp";
+    rev = "2d30ed6bb491f3ea7a7d4320c799602f7b64e491";
+    hash = "sha256-D3LQ8CkTMmQIykeJVdNE9lF4GyTQKNj9CpWKHJhi6hg=";
   };
-  cargoHash = "sha256-SNmInK5wZsc5IXKeV5z5Ivcoese82UxGQx5PEfWdqiY=";
+  cargoHash = "sha256-4vP3CjFqQSkD1h8ByCsvWjklMJofFxAWhkyOnZz2N3o=";
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ aws-lc sqlite ];
-  cargoBuildFlags = [ "--bin" "telegram-mcp" ];
-  cargoTestFlags = [ "--bin" "telegram-mcp" ];
+  cargoBuildFlags = [ "--bin" "Numera-Telegram-mcp" ];
+  cargoTestFlags = [ "--bin" "Numera-Telegram-mcp" ];
   meta = {
     description = "Native Rust Telegram MCP server powered by grammers";
-    homepage = "https://github.com/KiaroSama/Telegram-mcp";
+    homepage = "https://github.com/KiaroSama/Numera-Telegram-mcp";
     license = lib.licenses.gpl3Plus;
-    mainProgram = "telegram-mcp";
+    mainProgram = "Numera-Telegram-mcp";
   };
 }

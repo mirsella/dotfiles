@@ -40,7 +40,7 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "leanrea";
-  version = "unstable-2026-10-17";
+  version = "0-unstable-2026-10-17";
 
   src = fetchFromGitHub {
     owner = "aicodeking";

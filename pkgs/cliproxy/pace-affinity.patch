@@ -1,5 +1,5 @@
 diff --git a/crates/cliproxy/src/main.rs b/crates/cliproxy/src/main.rs
-index 8650d73..53ed51d 100644
+index fe57169..314df54 100644
 --- a/crates/cliproxy/src/main.rs
 +++ b/crates/cliproxy/src/main.rs
 @@ -1431,6 +1431,24 @@ async fn serve(
@@ -27,23 +27,23 @@ index 8650d73..53ed51d 100644
      // What each file credential was loaded from, for Go-exact management saves.
      rt.store().note_loaded(&read);
      rt.set_local_model(local_model);
-@@ -1538,6 +1556,11 @@ async fn serve(
-             _ = &mut server => cleanup.await,
-         }
-     }
+@@ -1548,6 +1566,11 @@ async fn serve(
+         drain,
+     )
+     .await;
 +    if let Some(path) = affinity
 +        && let Err(error) = rt.store().save_affinity(&path)
 +    {
 +        tracing::warn!(%error, "could not save session bindings");
 +    }
-     // Server.Stop closes the HTTP server without draining (http.Server.Close).
      drop(server);
      served
+ }
 diff --git a/crates/cpa-exec/src/lib.rs b/crates/cpa-exec/src/lib.rs
-index 94a50f1..66e93f5 100644
+index 61010e8..17cf239 100644
 --- a/crates/cpa-exec/src/lib.rs
 +++ b/crates/cpa-exec/src/lib.rs
-@@ -82,6 +82,7 @@ mod payload_barrier;
+@@ -83,6 +83,7 @@ mod payload_barrier;
  mod payload_media;
  pub mod proxy;
  mod quota;
@@ -58,7 +58,7 @@ index 1e62b58..c4034c6 100644
 @@ -102,6 +102,11 @@ pub(crate) fn rate_limit_reset_for_error(headers: &HeaderMap, body: &[u8]) -> Op
      reset_for_error(headers, body, SystemTime::now(), fuzz())
  }
-
+ 
 +/// Pace compares the advertised reset to the cache TTL before adding retry jitter.
 +pub fn claude_reset_delay(error: &ExecError) -> Option<Duration> {
 +    reset_for_error(&error.headers, &error.body, SystemTime::now(), Duration::ZERO)
@@ -74,7 +74,7 @@ index 3f446f8..cc93ba6 100644
 @@ -19,6 +19,14 @@ struct Group {
      aliases: Vec<Key>,
  }
-
+ 
 +/// A group as kept across restarts; `until` is its deadline in Unix seconds.
 +#[derive(serde::Serialize, serde::Deserialize)]
 +pub struct Saved {
@@ -89,7 +89,7 @@ index 3f446f8..cc93ba6 100644
 @@ -157,6 +165,27 @@ impl Cache {
          *self = Self::default();
      }
-
+ 
 +    pub fn save(&self, now: Instant, wall: u64) -> Vec<Saved> {
 +        self.groups
 +            .values()
@@ -115,7 +115,7 @@ index 3f446f8..cc93ba6 100644
      pub fn is_empty(&self) -> bool {
          self.entries.is_empty()
 diff --git a/crates/cpa-server/src/claude.rs b/crates/cpa-server/src/claude.rs
-index f153973..c2fd9b4 100644
+index ed866c6..a4110b5 100644
 --- a/crates/cpa-server/src/claude.rs
 +++ b/crates/cpa-server/src/claude.rs
 @@ -51,6 +51,7 @@ pub async fn messages(
@@ -268,10 +268,10 @@ index f3d5a50..b446f66 100644
              fault.bootstrap = None;
          } else if let Some(headers) = &fault.bootstrap {
 diff --git a/crates/cpa-server/src/errors.rs b/crates/cpa-server/src/errors.rs
-index 24a1f0b..d243ada 100644
+index 6203588..33b0743 100644
 --- a/crates/cpa-server/src/errors.rs
 +++ b/crates/cpa-server/src/errors.rs
-@@ -133,6 +133,29 @@ fn write_with(
+@@ -135,6 +135,29 @@ fn write_with(
      body: fn(u16, &str) -> String,
      direct_body: impl FnOnce(u16, &bytes::Bytes) -> bytes::Bytes,
  ) -> Response {
@@ -308,12 +308,12 @@ index cf61e1f..70cf109 100644
 @@ -76,7 +76,7 @@ pub struct Turn {
      pub parts: Vec<Part>,
  }
-
+ 
 -fn sha_hex(data: &[u8]) -> String {
 +pub(crate) fn sha_hex(data: &[u8]) -> String {
      format!("{:x}", Sha256::digest(data))
  }
-
+ 
 diff --git a/crates/cpa-server/src/runtime.rs b/crates/cpa-server/src/runtime.rs
 index b73ef6d..f6ec3e1 100644
 --- a/crates/cpa-server/src/runtime.rs
@@ -335,7 +335,7 @@ index b73ef6d..f6ec3e1 100644
 @@ -1853,6 +1860,28 @@ impl CredentialStore {
              .clone()
      }
-
+ 
 +    /// Saves which credential each running chat is bound to, for [`Self::restore_affinity`].
 +    pub fn save_affinity(&self, path: &Path) -> std::io::Result<()> {
 +        let saved = {
@@ -421,7 +421,7 @@ index b73ef6d..f6ec3e1 100644
 @@ -3901,6 +3962,11 @@ pub(crate) fn credentials_changed(a: &Credential, b: &Credential) -> bool {
          || use_siwc(a) != use_siwc(b)
  }
-
+ 
 +fn unix_now() -> u64 {
 +    let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH);
 +    now.map_or(0, |d| d.as_secs())
@@ -435,7 +435,7 @@ index 3f658b2..9a94cfe 100644
 --- a/crates/cpa-server/src/scheduler.rs
 +++ b/crates/cpa-server/src/scheduler.rs
 @@ -427,6 +427,7 @@ pub struct ErrorRule {
-
+ 
  #[derive(Debug, Clone, Copy)]
  pub struct ErrorAction {
 +    pub(crate) pace_limit: Option<PaceLimit>,
@@ -443,7 +443,7 @@ index 3f658b2..9a94cfe 100644
      pub matched: bool,
      pub stop: bool,
 @@ -443,6 +444,13 @@ fn metadata<'a>(c: &'a Credential, key: &str) -> Option<&'a Value> {
-
+ 
  /// A credential's priority tier, as selection reads it.
  pub(crate) fn priority(c: &Credential) -> i64 {
 +    // A Paced reset override must never survive a stalled controller or reset.
@@ -455,11 +455,11 @@ index 3f658b2..9a94cfe 100644
 +    }
      integer(c, "priority").unwrap_or(0)
  }
-
+ 
 @@ -479,6 +487,74 @@ fn oauth(c: &Credential) -> bool {
      c.str("api_key").is_none() && !c.attributes.contains_key("api_key")
  }
-
+ 
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +pub(crate) enum PaceLimit {
 +    Weekly,
@@ -533,7 +533,7 @@ index 3f658b2..9a94cfe 100644
          integer(c, "request_retry")
 @@ -518,6 +594,21 @@ impl Policy {
      }
-
+ 
      pub fn error_action(&self, c: &Credential, error: &ExecError) -> ErrorAction {
 +        let claude_quota = c.provider == "claude" && crate::classify::go_status(error) == 429;
 +        let limit = claude_quota.then(|| claude_limit(error)).flatten();
@@ -585,7 +585,7 @@ index 3f658b2..9a94cfe 100644
 @@ -755,9 +852,44 @@ pub fn compat_cooling(cfg: &cpa_core::config::Config) -> Vec<(String, Option<boo
          .collect()
  }
-
+ 
 +/// Identifies the conversation behind a Claude session ID, which OpenCode replaces in a
 +/// running chat. The `claude-chat-continuity` OpenCode plugin tags the first message with
 +/// the chat's own ID. Without a tag, use the first user text: a fork keeps that message,
@@ -641,7 +641,7 @@ index 3f658b2..9a94cfe 100644
 @@ -994,6 +1128,101 @@ impl Scheduler {
              .map(|(c, _)| c)
      }
-
+ 
 +    // Keep the binding for a chat that waits. During cooldown its second
 +    // generation can rebind normally, even if the client replaced the session ID.
 +    pub(crate) fn pace_pause(
@@ -865,7 +865,7 @@ index 3f658b2..9a94cfe 100644
              .cooldowns
              .keys()
 @@ -1992,6 +2272,7 @@ impl Scheduler {
-
+ 
      /// Clears every cooldown of one credential; returns the model keys that had one.
      pub(crate) fn reset_cooldowns(&mut self, id: &str) -> Vec<String> {
 +        self.pace_paused.remove(id);
@@ -879,7 +879,7 @@ index 8ab17be..5b2df22 100644
 @@ -2098,10 +2098,31 @@ enum Ending<'a> {
      Failed(&'a cpa_core::exec::ExecError),
  }
-
+ 
 +static PACE_DIR: std::sync::LazyLock<Option<std::path::PathBuf>> =
 +    std::sync::LazyLock::new(|| std::env::var_os("PACE_ACTIVITY_DIR").map(Into::into));
 +
@@ -951,11 +951,11 @@ index 8ab17be..5b2df22 100644
      }
  }
 diff --git a/crates/cpa-server/tests/claude_passthrough.rs b/crates/cpa-server/tests/claude_passthrough.rs
-index d729678..5544fac 100644
+index b537df0..8128594 100644
 --- a/crates/cpa-server/tests/claude_passthrough.rs
 +++ b/crates/cpa-server/tests/claude_passthrough.rs
 @@ -186,7 +186,11 @@ async fn claude_messages_end_to_end() {
-
+ 
      // Non-streaming: JSON path, body forwarded byte for byte, upstream headers dropped.
      let json_body = r#"{ "model":"claude-opus-5-5",  "messages":[{"role":"user","content":"hi"}] }"#;
 -    let res = post(json_body).await.unwrap();
@@ -968,7 +968,7 @@ index d729678..5544fac 100644
      assert_eq!(res.headers()["content-type"], "application/json");
      assert!(res.headers().get("request-id").is_none() && res.headers().get("x-secret").is_none());
 diff --git a/crates/cpa-server/tests/scheduler_attempts.rs b/crates/cpa-server/tests/scheduler_attempts.rs
-index 7abbda3..a49e77f 100644
+index ce8b69a..cac15e7 100644
 --- a/crates/cpa-server/tests/scheduler_attempts.rs
 +++ b/crates/cpa-server/tests/scheduler_attempts.rs
 @@ -21,6 +21,10 @@ enum Mode {
@@ -1017,7 +1017,7 @@ index 7abbda3..a49e77f 100644
          Mode::NoReset => (StatusCode::TOO_MANY_REQUESTS, "quota").into_response(),
          Mode::FirstFails if token == "Bearer fake-a" => {
              (StatusCode::SERVICE_UNAVAILABLE, "first failed").into_response()
-@@ -149,7 +174,14 @@ impl Fixture {
+@@ -152,7 +177,14 @@ impl Fixture {
              },
          ));
          rt.publish_policy(policy);
@@ -1033,10 +1033,10 @@ index 7abbda3..a49e77f 100644
          Self {
              url,
              rt,
-@@ -185,6 +217,317 @@ impl Fixture {
+@@ -188,6 +220,317 @@ impl Fixture {
      }
  }
-
+ 
 +async fn bound_chats(five: bool, weekly: bool, delay: &'static str, ttl: u64) -> Fixture {
 +    use serde_json::json;
 +    let source = json!({"priority":1,"email":"pace@example.test"});

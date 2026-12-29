@@ -4,9 +4,11 @@
 { inputs, lib, pkgs }:
 { package, patches, overrides ? { } }:
 let
-  # Hermes patches a 0.19.2 header bug. On nixpkgs revisions using 0.15.2
-  # the bug is absent and the patch cannot apply. Scope this to Hermes PM.
-  pmPatchelf = if lib.versionOlder pkgs.patchelf.version "0.19" then
+  # Hermes patches a 0.19.2 header bug. Older nixpkgs patchelf (0.15.2) lacks
+  # the bug and 0.19.3 includes the fix; the patch applies to neither. Scope
+  # this to Hermes PM.
+  pmPatchelf = if lib.versionOlder pkgs.patchelf.version "0.19"
+    || lib.versionAtLeast pkgs.patchelf.version "0.19.3" then
     pkgs.patchelf // { overrideAttrs = _: pkgs.patchelf; }
   else pkgs.patchelf;
 in
