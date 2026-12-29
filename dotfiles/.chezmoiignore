@@ -29,6 +29,8 @@
 {{- if not (has .chezmoi.hostname (list "main" "laptop")) }}
 .ssh/id_ed25519_rpi
 .ssh/id_mldsa44_ed25519
+.config/wireplumber/
+.config/wireplumber/**
 {{- end }}
 .config/sops/age/
 .config/sops/age/**
