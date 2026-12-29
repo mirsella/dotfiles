@@ -157,7 +157,10 @@ stdenv.mkDerivation {
   runtimeDependencies = runtimeLibraries;
   # Arch's Vulkan drivers need host libraries that a Nix executable cannot load.
   postFixup = ''
+    # Without the channel, every Linux install counts as a development build and
+    # keeps its data in ~/.blood-hex-dev.
     wrapProgram "$out/bin/blood-hex" \
+      --set-default BLOOD_HEX_CHANNEL release \
       --prefix PATH : ${lib.makeBinPath runtimeTools} \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries} \
       --set-default VK_DRIVER_FILES ${mesa}/share/vulkan/icd.d
