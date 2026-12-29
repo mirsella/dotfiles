@@ -1,5 +1,8 @@
+mod notices;
+
 use crate::{
-    app_release, predator_boot,
+    app_release::{HERMES, HermesRelease, IMMICH, Plan},
+    predator_boot,
     update_immich::{self, Pins},
     util,
 };
@@ -301,101 +304,92 @@ pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
     }
 }
 
-fn hermes_patch(current: app_release::Version) -> Result<Option<String>> {
-    let mut response = util::agent(20)
-        .get("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=100")
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "predator-nixos-upgrade")
-        .call()
-        .context("fetch Hermes releases")?;
-    ensure!(
-        response.status().is_success(),
-        "GitHub release lookup returned HTTP {}",
-        response.status()
-    );
-    let releases: Vec<serde_json::Value> = response.body_mut().read_json()?;
-    Ok(app_release::pick(current, &releases, true)?.map(str::to_owned))
+// A release can pass the notes check but fail to fetch or apply local patches.
+// Only attribute a failed build to Hermes if the installed revision still builds.
+fn build_with_hermes(
+    current: &HermesRelease,
+    plan: &mut Result<Plan<String>>,
+    mut build: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let Some(tag) = plan.as_ref().ok().and_then(|p| p.update.as_deref()) else {
+        return build(&current.tag, &current.revision);
+    };
+    if let Err(error) = build(tag, tag) {
+        eprintln!(
+            "Build with Hermes {tag} failed: {error:#}; retrying with {}",
+            current.tag
+        );
+        build(&current.tag, &current.revision)
+            .context("build with installed Hermes also failed")?;
+        *plan = Err(error.context(format!("build with Hermes {tag} failed")));
+    }
+    Ok(())
 }
 
 pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     let (source, host) = flake
         .rsplit_once('#')
         .context("expected a deployed flake reference with a hostname")?;
-    let current = util::read("/etc/hermes-release-revision")?;
-    let installed = util::read("/etc/hermes-release-tag")?;
-    let installed = installed.trim();
-    let version = app_release::parse(installed).context("invalid installed Hermes tag")?;
-    let patch = match hermes_patch(version) {
-        Ok(tag) => tag,
-        Err(error) => {
-            eprintln!("hermes: holding {installed} for this run: {error:#}");
-            None
-        }
-    };
-    let release = patch.as_deref().unwrap_or(installed);
+    let running = Path::new("/run/current-system").canonicalize()?;
+    let current = HermesRelease::deployed(&running)?;
     let inputs = refreshed_inputs(&util::output(
         "nix",
         &["flake", "metadata", "--json", source],
     )?)?;
-    eprintln!(
-        "Building Predator with Hermes {release} and refreshed {}",
-        inputs.join(", ")
-    );
     let scratch = tempfile::tempdir_in("/run")?;
     let target = format!("{source}#nixosConfigurations.{host}.config.system.build.toplevel");
-    // A held version must not follow a moved tag or revert to the older lockfile.
-    let reference = patch.as_deref().unwrap_or(current.trim());
-    let hermes_input = format!("github:NousResearch/hermes-agent/{reference}");
-    // Nix exposes the input revision but discards the tag used to select it.
-    let stamp = scratch.path().join("hermes-release");
-    std::fs::create_dir(&stamp)?;
-    std::fs::write(
-        stamp.join("flake.nix"),
-        format!("{{ outputs = {{ self }}: {{ releaseTag = \"{release}\"; }}; }}\n"),
-    )?;
-    let stamp_input = format!("path:{}", util::path(&stamp)?);
-    let active = Pins::deployed(Path::new("/run/current-system"))?;
-    let planned = match update_immich::prepare(&active) {
-        Ok(Some(next)) => next,
-        Ok(None) => active.clone(),
-        Err(error) => {
-            // A missing image or an update requiring review must not block NixOS.
-            eprintln!("immich: holding {} for this run: {error:#}", active.version);
-            active.clone()
-        }
-    };
+    let active = Pins::deployed(&running)?;
+    let planned = notices::select(IMMICH, &active.version, update_immich::prepare(&active))
+        .unwrap_or_else(|| active.clone());
     let pins = scratch.path().join("immich");
     fs::create_dir(&pins)?;
     planned.write(&pins.join("images.json"))?;
     let immich_input = format!("path:{}", util::path(&pins)?);
-    let mut args = vec!["build", "--refresh", "--no-write-lock-file"];
-    for input in &inputs {
-        args.extend(["--update-input", input]);
-    }
-    args.extend([
-        "--override-input",
-        "hermes-agent",
-        &hermes_input,
-        "--override-input",
-        "hermes-release-stamp",
-        &stamp_input,
-        "--override-input",
-        "immich-pins",
-        &immich_input,
-        "--out-link",
-        CANDIDATE,
-        &target,
-    ]);
-    util::run("nix", &args)?;
+    let mut hermes = HERMES.check(&util::agent(20), current.version, true);
+    build_with_hermes(&current, &mut hermes, |release, reference| {
+        eprintln!(
+            "Building Predator with Hermes {release} and refreshed {}",
+            inputs.join(", ")
+        );
+        let hermes_input = format!("github:{}/{reference}", HERMES.repo);
+        // Nix exposes the revision but discards the tag. Give each attempt its own stamp.
+        let stamp = scratch.path().join(release);
+        fs::create_dir(&stamp)?;
+        fs::write(
+            stamp.join("flake.nix"),
+            format!("{{ outputs = {{ self }}: {{ releaseTag = \"{release}\"; }}; }}\n"),
+        )?;
+        let stamp_input = format!("path:{}", util::path(&stamp)?);
+        let mut args = vec!["build", "--refresh", "--no-write-lock-file"];
+        for input in &inputs {
+            args.extend(["--update-input", input]);
+        }
+        args.extend([
+            "--override-input",
+            "hermes-agent",
+            &hermes_input,
+            "--override-input",
+            "hermes-release-stamp",
+            &stamp_input,
+            "--override-input",
+            "immich-pins",
+            &immich_input,
+            "--out-link",
+            CANDIDATE,
+            &target,
+        ]);
+        util::run("nix", &args)
+    })?;
+    let patch = notices::select(HERMES, &current.tag, hermes);
+    let release = patch.as_deref().unwrap_or(&current.tag);
     let system = Path::new(CANDIDATE).canonicalize()?;
     ensure!(
         Pins::deployed(&system)? == planned,
         "built Immich pins differ from the planned images"
     );
-    let candidate = util::read(system.join("etc/hermes-release-revision"))?;
+    let candidate = HermesRelease::deployed(&system)?;
     ensure!(
-        util::read(system.join("etc/hermes-release-tag"))?.trim() == release
-            && (candidate != current) == patch.is_some(),
+        candidate.tag == release && (candidate.revision != current.revision) == patch.is_some(),
         "built Hermes release differs from planned {release}"
     );
     // The out-link protects the candidate throughout both activation checks.
@@ -404,7 +398,7 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         collect_unused()?;
     }
     wait_until_idle(user, ACTIVATION).context("defer activation after the build")?;
-    if candidate != current {
+    if patch.is_some() {
         eprintln!("Hermes revision changed; backing up and verifying its state before activation");
         util::run("systemctl", &["start", "hermes-backup.service"])?;
         wait_until_idle(user, ACTIVATION).context("defer activation after the Hermes backup")?;

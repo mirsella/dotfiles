@@ -381,7 +381,11 @@ assert lib.assertMsg (
   && !upgrade.allowReboot
   && !upgrade.persistent
   && lib.hasPrefix "path:/nix/store/" upgrade.flake
-   && lib.hasInfix (builtins.unsafeDiscardStringContext "predator-upgrade '${upgrade.flake}' mirsella") unit.script
+  && lib.hasInfix (builtins.unsafeDiscardStringContext "predator-upgrade '${upgrade.flake}' mirsella") unit.script
+  && unit.environment.UPGRADE_MAIL_KEY_FILE == server.sops.secrets.cloudflare-email.path
+  && unit.environment.UPGRADE_MAIL_RECIPIENT == capacityPolicy.recipient
+  && unit.serviceConfig.StateDirectory == "predator-upgrade"
+  && unit.serviceConfig.StateDirectoryMode == "0700"
   && server.environment.etc."hermes-release-revision".text == "${flake.inputs.hermes-agent.rev}\n"
   && server.environment.etc."hermes-release-tag".text
     == "${(import ../modules/hermes-release.nix { inherit (flake) inputs; inherit lib; }).tag}\n"
@@ -545,6 +549,25 @@ assert lib.assertMsg (
   && server.services.caddy.virtualHosts."http://:80".extraConfig
     == "redir https://mirsella.mooo.com{uri} 308\n"
 ) "Hermes must use the owner account with the Nix-owned approval gate, while its browser stays private";
+assert lib.assertMsg (
+  let
+    live = server.systemd.services.camofox-browser;
+    check = server.systemd.services.camofox-launch-check;
+    service = check.serviceConfig;
+  in
+  check.wantedBy == [ "multi-user.target" ]
+  && check.unitConfig.OnFailure == [ "failure-alert@%n.service" ]
+  && check.environment.CAMOUFOX_EXECUTABLE == live.environment.CAMOUFOX_EXECUTABLE
+  && lib.hasInfix " camofox-launch-check " service.ExecStart
+  && lib.hasSuffix " ${live.serviceConfig.ExecStart} ${live.environment.XDG_CACHE_HOME}" service.ExecStart
+  && service.Type == "oneshot" && service.Restart == "no"
+  && service.User == live.serviceConfig.User && !(service ? EnvironmentFile)
+  && service.PrivateNetwork && service.PrivateTmp && service.PrivatePIDs
+  && service.ProtectSystem == "strict" && !(service ? ReadWritePaths)
+  && service.RuntimeDirectoryMode == "0700"
+  && lib.all (dir: builtins.elem dir service.InaccessiblePaths)
+    [ "/var/lib/camofox/profiles" "/var/lib/camofox-downloads" "/var/lib/hermes-browser-control" ]
+) "The Camofox launch check must exercise the installed engine without reaching the live browser or its data";
 assert lib.assertMsg (
   server.services.hermes-agent.backend.mode == "none"
   && !(server.systemd.services ? hermes-backend)

@@ -1,5 +1,6 @@
 //! Private noVNC viewer and on-demand Camofox lifecycle. Human handoff is an
 //! agent instruction, not an ownership protocol. Caddy supplies viewer auth.
+use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
@@ -1014,31 +1015,15 @@ fn notify_ready(socket: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
-pub fn run(path: &FsPath) -> Result<()> {
-    let mut config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+fn controller(mut config: Config, secret: impl Fn(&str) -> Result<String>) -> Result<Shared> {
     config.validate()?;
     config.novnc = std::fs::canonicalize(&config.novnc).context("resolve noVNC asset directory")?;
-    let cache: TabCache = match std::fs::read(&config.state) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid browser lifecycle record")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TabCache { tab: None },
-        Err(error) => return Err(error.into()),
-    };
-    fn secret(name: &str) -> Result<String> {
-        let value =
-            std::env::var(name).with_context(|| format!("missing runtime secret {name}"))?;
-        if value.len() < 32 {
-            bail!("{name} is unexpectedly short");
-        }
-        Ok(value)
-    }
     let (disconnect, _) = broadcast::channel(8);
-    let csrf = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
-        .trim()
-        .to_owned();
+    let csrf = util::uuid()?;
     let stock =
         std::fs::read_to_string(config.novnc.join("vnc.html")).context("Read packaged noVNC UI")?;
     let (page, csp) = page(&csrf, &stock)?;
-    let app = Arc::new(App {
+    Ok(Arc::new(App {
         config,
         client: reqwest::Client::builder()
             .timeout(Duration::from_secs(50))
@@ -1055,7 +1040,100 @@ pub fn run(path: &FsPath) -> Result<()> {
         transport_timeout: Duration::from_secs(10),
         runtime: Arc::new(Mutex::new(Runtime::default())),
         disconnect,
-    });
+    }))
+}
+
+async fn launch_cycle(app: &App) -> Result<()> {
+    ensure!(
+        !app.initial_status(Duration::from_secs(30)).await?,
+        "expected a cold, isolated Camofox instance"
+    );
+    let mut runtime = app.runtime.lock().await;
+    // Use the viewer's real blank-tab creation, VNC readiness and checkpoint.
+    app.start(&mut runtime, true).await?;
+    ensure!(
+        app.backend_running().await?,
+        "Camofox lost the browser after launch"
+    );
+    app.stop(&mut runtime).await?;
+    ensure!(!app.backend_running().await?, "Camofox did not stop");
+    Ok(())
+}
+
+pub fn check_launch(path: &FsPath, server: &FsPath, cache: &FsPath) -> Result<()> {
+    use std::{fs, process::Command};
+
+    const PORT: &str = "19377";
+    let root = std::env::var_os("RUNTIME_DIRECTORY").context("missing check runtime directory")?;
+    let disposable = tempfile::tempdir_in(root)?;
+    let home = disposable.path();
+    let scratch = home.join("cache");
+    fs::create_dir(&scratch)?;
+    // A completely empty cache would miss dangling links left by a previous
+    // engine. Preserve links as links and never write through to the live cache.
+    let engine = cache.join("camoufox");
+    match fs::symlink_metadata(&engine) {
+        Ok(_) => util::run(
+            "cp",
+            &["-a", "--", util::path(&engine)?, util::path(&scratch)?],
+        )?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("No Camoufox engine cache yet; checking first launch");
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    // The unit has a private network, PID namespace and /tmp. Also use a
+    // distinct API port and throwaway keys, never the controller's credentials.
+    let mut config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    config.backend = format!("http://127.0.0.1:{PORT}").parse()?;
+    config.state = home.join("lifecycle.json");
+    let app = controller(config, |_| util::uuid())?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut child = Command::new(server)
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", scratch)
+        .env("CAMOFOX_PROFILE_DIR", home.join("profiles"))
+        .env("CAMOFOX_DOWNLOADS_DIR", home.join("downloads"))
+        .env("CAMOFOX_PORT", PORT)
+        .env("CAMOFOX_ACCESS_KEY", &app.access)
+        .env("CAMOFOX_ADMIN_KEY", &app.admin)
+        .spawn()
+        .context("start isolated Camofox server")?;
+    let result = executor.block_on(launch_cycle(&app));
+    // Give Node its normal shutdown path even if the launch failed. systemd
+    // bounds the entire check and removes any remaining display processes.
+    if child.try_wait()?.is_none() {
+        let status = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error()).context("stop isolated Camofox server");
+        }
+    }
+    let status = child.wait()?;
+    result?;
+    ensure!(status.success(), "isolated Camofox server exited {status}");
+    println!(
+        "Camofox launched, opened a blank tab with VNC, saved its disposable profile and stopped"
+    );
+    Ok(())
+}
+
+pub fn run(path: &FsPath) -> Result<()> {
+    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    let cache: TabCache = match std::fs::read(&config.state) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid browser lifecycle record")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TabCache { tab: None },
+        Err(error) => return Err(error.into()),
+    };
+    let app = controller(config, |name| {
+        let value =
+            std::env::var(name).with_context(|| format!("missing runtime secret {name}"))?;
+        ensure!(value.len() >= 32, "{name} is unexpectedly short");
+        Ok(value)
+    })?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1581,6 +1659,24 @@ mod tests {
         );
         assert!(shared_tab(&tabs, None).is_err());
         assert!(shared_tab(&json!({}), None).is_err());
+    }
+    #[tokio::test]
+    async fn launch_check_exercises_a_cold_browser_and_refuses_a_running_one() {
+        let f = fixture().await;
+        f.counts.lock().await.tab_exists = false;
+        launch_cycle(&f.app).await.unwrap();
+        {
+            let mut observed = f.counts.lock().await;
+            assert_eq!(observed.starts, 1);
+            assert_eq!(observed.created_tabs, 1);
+            assert_eq!(observed.vnc_reads, 1);
+            assert_eq!(observed.checkpoints, 1);
+            assert!(observed.navigations.is_empty());
+            assert!(!observed.running);
+            observed.running = true;
+        }
+        assert!(launch_cycle(&f.app).await.is_err());
+        assert!(f.counts.lock().await.running);
     }
     #[tokio::test]
     async fn fresh_browser_creates_blank_tab_without_rejected_navigation_url() {

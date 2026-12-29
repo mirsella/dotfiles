@@ -54,6 +54,17 @@ in
 {
   environment.systemPackages = [ pkgs.smartmontools ];
 
+  systemd.services.nixos-upgrade = {
+    environment = {
+      UPGRADE_MAIL_KEY_FILE = config.sops.secrets.cloudflare-email.path;
+      UPGRADE_MAIL_RECIPIENT = recipient;
+    };
+    serviceConfig = {
+      StateDirectory = "predator-upgrade";
+      StateDirectoryMode = "0700";
+    };
+  };
+
   services.smartd = {
     enable = true;
     extraOptions = [ "--savestates=/var/lib/smartd/" ];

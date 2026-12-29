@@ -72,6 +72,29 @@ let
   '';
   browserState = "/var/lib/camofox";
   controlState = "/var/lib/hermes-browser-control";
+  browserPath = with pkgs; [ xorg-server x11vnc python3Packages.websockify procps coreutils findutils gnugrep gnused gawk fontconfig bash which util-linux ];
+  browserEnvironment = {
+    CAMOFOX_BIND_HOST = "127.0.0.1";
+    CAMOUFOX_EXECUTABLE = "${pkgs.camoufox}/lib/camoufox/camoufox-bin";
+    CAMOFOX_PREWARM = "false";
+    SESSION_TIMEOUT_MS = "0";
+    BROWSER_IDLE_TIMEOUT_MS = "0";
+    TAB_INACTIVITY_MS = "0";
+    CAMOFOX_CRASH_REPORT_ENABLED = "false";
+    CAMOFOX_DISABLE_DEFAULT_ADDONS = "true";
+    CAMOFOX_LOCALE = "en-US";
+    CAMOFOX_TIMEZONE = "Europe/Paris";
+    CAMOFOX_INTERACTIVE = "novnc";
+    ENABLE_VNC = "true";
+    VNC_RESOLUTION = "1600x900";
+    VNC_BIND = "127.0.0.1";
+    VNC_RFB_BIND = "127.0.0.1";
+    VNC_PORT = "5900";
+    NOVNC_PORT = "6080";
+    MAX_SESSIONS = "1";
+    MAX_TABS_GLOBAL = "2";
+    MAX_TABS_PER_SESSION = "2";
+  };
   accountTools = pkgs.runCommand "hermes-account-tools" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     mkdir -p "$out/bin"
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: executable: ''
@@ -596,32 +619,12 @@ in {
       wantedBy = [ "multi-user.target" ];
       requires = [ "hermes-network-isolation.service" ];
       after = [ "hermes-network-isolation.service" "sops-install-secrets.service" ];
-      path = with pkgs; [ xorg-server x11vnc python3Packages.websockify procps coreutils findutils gnugrep gnused gawk fontconfig bash which util-linux ];
-      environment = {
+      path = browserPath;
+      environment = browserEnvironment // {
         HOME = browserState;
-        CAMOFOX_BIND_HOST = "127.0.0.1";
         CAMOFOX_PORT = "9377";
-        CAMOUFOX_EXECUTABLE = "${pkgs.camoufox}/lib/camoufox/camoufox-bin";
         CAMOFOX_DOWNLOADS_DIR = "/var/lib/camofox-downloads";
         XDG_CACHE_HOME = "${browserState}/cache";
-        CAMOFOX_PREWARM = "false";
-        SESSION_TIMEOUT_MS = "0";
-        BROWSER_IDLE_TIMEOUT_MS = "0";
-        TAB_INACTIVITY_MS = "0";
-        CAMOFOX_CRASH_REPORT_ENABLED = "false";
-        CAMOFOX_DISABLE_DEFAULT_ADDONS = "true";
-        CAMOFOX_LOCALE = "en-US";
-        CAMOFOX_TIMEZONE = "Europe/Paris";
-        CAMOFOX_INTERACTIVE = "novnc";
-        ENABLE_VNC = "true";
-        VNC_RESOLUTION = "1600x900";
-        VNC_BIND = "127.0.0.1";
-        VNC_RFB_BIND = "127.0.0.1";
-        VNC_PORT = "5900";
-        NOVNC_PORT = "6080";
-        MAX_SESSIONS = "1";
-        MAX_TABS_GLOBAL = "2";
-        MAX_TABS_PER_SESSION = "2";
       };
       serviceConfig = hardening // {
         User = "camofox"; Group = "camofox";
@@ -630,6 +633,29 @@ in {
         WorkingDirectory = browserState;
         ReadWritePaths = [ browserState "/var/lib/camofox-downloads" ];
         KillMode = "mixed";
+      };
+    };
+    # A passive health request succeeds even if the engine can't start.
+    # Check the same binaries on boot and switch, independently of live tabs.
+    systemd.services.camofox-launch-check = {
+      description = "Verify an isolated Camofox launch, blank tab and VNC display";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "camofox-browser.service" ];
+      path = browserPath;
+      environment = browserEnvironment;
+      unitConfig.OnFailure = [ "failure-alert@%n.service" ];
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        User = "camofox"; Group = "camofox";
+        Restart = "no";
+        PrivateNetwork = true;
+        PrivatePIDs = true;
+        InaccessiblePaths = [ "${browserState}/profiles" "/var/lib/camofox-downloads" controlState ];
+        RuntimeDirectory = "camofox-launch-check";
+        RuntimeDirectoryMode = "0700";
+        TimeoutStartSec = "150s";
+        TimeoutStopSec = "15s";
+        ExecStart = "${lib.getExe pkgs.host-tools} camofox-launch-check ${controllerConfig} ${lib.getExe pkgs.camofox-browser} ${browserState}/cache";
       };
     };
     systemd.services.hermes-browser-control = {

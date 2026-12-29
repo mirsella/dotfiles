@@ -874,7 +874,7 @@ impl Session {
             .context("Project attributes must be an object")?;
         body.insert("type".into(), json!(action));
         body.insert("projectId".into(), json!(id));
-        body.insert("commandId".into(), json!(uuid()?));
+        body.insert("commandId".into(), json!(util::uuid()?));
         self.request(Some(&attributes))
     }
 }
@@ -891,13 +891,6 @@ impl Drop for Session {
             );
         }
     }
-}
-
-fn uuid() -> Result<String> {
-    Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .context("Generating a Linux project/command UUID")?
-        .trim()
-        .to_owned())
 }
 
 fn warn_live_unknown_fields(
@@ -1194,7 +1187,7 @@ fn restore_projects<'a>(
                 continue;
             }
             Entry::Vacant(entry) => {
-                let id = uuid()?;
+                let id = util::uuid()?;
                 let created = session.mutate(
                     "project.create",
                     &id,

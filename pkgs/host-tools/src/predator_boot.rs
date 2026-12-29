@@ -1,5 +1,5 @@
 //! Public credential companions carry phase signatures without changing initrd.
-use crate::{boot_keys::PublicKey, util};
+use crate::{app_release::HermesRelease, boot_keys::PublicKey, util};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Subcommand;
@@ -217,8 +217,10 @@ pub fn switch(system: &Path) -> Result<SwitchOutcome> {
     let previous =
         profile_number(util::path(&previous_link)?).context("unexpected system profile link")?;
     let running_before = fs::canonicalize("/run/current-system")?;
-    // A workstation checkout can predate an unattended Immich schema upgrade.
+    // A workstation checkout can predate unattended application updates.
     // Refuse the stale closure before changing the profile or stopping services.
+    HermesRelease::deployed(&running_before)?
+        .check_successor(&HermesRelease::deployed(&system)?)?;
     let running_images = crate::update_immich::Pins::deployed(&running_before)?;
     running_images.check_successor(&crate::update_immich::Pins::deployed(&system)?)?;
     let transaction = tempfile::tempdir_in(STATE)?;
@@ -1770,6 +1772,35 @@ fn audit(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn switch_rejects_stale_unstamped_and_retagged_hermes() -> Result<()> {
+        let running = tempfile::tempdir()?;
+        let candidate = tempfile::tempdir()?;
+        for system in [running.path(), candidate.path()] {
+            fs::create_dir(system.join("etc"))?;
+            fs::write(system.join("etc/hermes-release-revision"), "a".repeat(40))?;
+        }
+        fs::write(running.path().join("etc/hermes-release-tag"), "v1.1.10\n")?;
+        let current = HermesRelease::deployed(running.path())?;
+        let check = || current.check_successor(&HermesRelease::deployed(candidate.path())?);
+        let tag = candidate.path().join("etc/hermes-release-tag");
+        assert!(check().is_err());
+        for invalid in ["v1.1.9", "v1.0.12", "v1.1.11-rc1", ""] {
+            fs::write(&tag, invalid)?;
+            assert!(check().is_err());
+        }
+        fs::write(&tag, "v1.1.10")?;
+        check()?;
+        let revision = candidate.path().join("etc/hermes-release-revision");
+        fs::write(&revision, "b".repeat(40))?;
+        assert!(check().is_err());
+        fs::write(&tag, "v1.2.0")?;
+        check()?;
+        fs::write(&revision, "")?;
+        assert!(check().is_err());
+        Ok(())
+    }
 
     fn generation_fixture(
         now: SystemTime,

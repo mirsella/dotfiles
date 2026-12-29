@@ -1,6 +1,6 @@
 //! Shared Immich image resolution for reviewed workstation updates and Predator.
 use crate::{
-    app_release::{parse, pick},
+    app_release::{IMMICH, Plan, Review, parse},
     util,
 };
 use anyhow::{Context, Result, ensure};
@@ -98,13 +98,9 @@ impl Pins {
                 "{container}: expected {digest} healthy, got {state}"
             );
         }
-        let response: Value = get(
-            &util::agent(10),
-            "http://127.0.0.1:2283/api/server/version",
-            &[],
-        )?
-        .body_mut()
-        .read_json()?;
+        let response: Value = get(&util::agent(10), "http://127.0.0.1:2283/api/server/version")?
+            .body_mut()
+            .read_json()?;
         let version = format!(
             "v{}.{}.{}",
             response["major"], response["minor"], response["patch"]
@@ -118,18 +114,12 @@ impl Pins {
     }
 }
 
-fn get(
-    agent: &ureq::Agent,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<ureq::http::Response<ureq::Body>> {
-    let mut request = agent
+fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let response = agent
         .get(url)
-        .header("User-Agent", "dotfiles-update-packages");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let response = request.call().with_context(|| format!("GET {url}"))?;
+        .header("User-Agent", "dotfiles-update-packages")
+        .call()
+        .with_context(|| format!("GET {url}"))?;
     ensure!(
         response.status().is_success(),
         "GET {url}: {}",
@@ -142,7 +132,6 @@ fn digest(agent: &ureq::Agent, image: &str, tag: &str) -> Result<String> {
     let token: Value = get(
         agent,
         &format!("https://ghcr.io/token?scope=repository:{OWNER}/{image}:pull&service=ghcr.io"),
-        &[],
     )?
     .body_mut()
     .read_json()?;
@@ -177,8 +166,10 @@ fn digest(agent: &ureq::Agent, image: &str, tag: &str) -> Result<String> {
 fn compose(agent: &ureq::Agent, tag: &str) -> Result<Value> {
     let text = get(
         agent,
-        &format!("https://github.com/immich-app/immich/releases/download/{tag}/docker-compose.yml"),
-        &[],
+        &format!(
+            "https://github.com/{}/releases/download/{tag}/docker-compose.yml",
+            IMMICH.repo
+        ),
     )?
     .body_mut()
     .read_to_string()?;
@@ -222,46 +213,49 @@ fn check_compose(compose: &Value, pins: &mut Pins, nightly: bool) -> Result<()> 
     Ok(())
 }
 
-fn resolve(current: &Pins, nightly: bool) -> Result<Option<Pins>> {
+fn resolve(current: &Pins, nightly: bool) -> Result<Plan<Pins>> {
     let agent = util::agent(60);
-    let releases: Vec<Value> = get(
-        &agent,
-        "https://api.github.com/repos/immich-app/immich/releases?per_page=30",
-        &[("Accept", "application/vnd.github+json")],
-    )?
-    .body_mut()
-    .read_json()?;
     let version = parse(&current.version).context("invalid Immich version")?;
-    let Some(tag) = pick(version, &releases, nightly)? else {
+    let Plan { update, review } = IMMICH.check(&agent, version, nightly)?;
+    let Some(tag) = update else {
         eprintln!("immich: keeping {}", current.version);
-        return Ok(None);
+        return Ok(Plan {
+            update: None,
+            review,
+        });
     };
     let mut next = current.clone();
-    let proposed = compose(&agent, tag)?;
-    check_compose(&proposed, &mut next, nightly)?;
-    if nightly {
-        ensure!(
-            proposed == compose(&agent, &current.version)?,
-            "Immich {tag} changed its Compose file; review manually"
-        );
+    let proposed = compose(&agent, &tag)?;
+    if let Err(error) = check_compose(&proposed, &mut next, nightly) {
+        if nightly {
+            return Ok(Plan::blocked(&tag, format!("Compose: {error:#}")));
+        }
+        return Err(error);
     }
-    next.version = tag.to_owned();
-    next.server = digest(&agent, IMAGES[0], tag)?;
-    next.ml = digest(&agent, IMAGES[1], tag)?;
+    if nightly && proposed != compose(&agent, &current.version)? {
+        return Ok(Plan::blocked(&tag, "The upstream Compose file changed."));
+    }
+    next.server = digest(&agent, IMAGES[0], &tag)?;
+    next.ml = digest(&agent, IMAGES[1], &tag)?;
     eprintln!("immich: {} -> {tag}", current.version);
-    Ok(Some(next))
+    next.version = tag;
+    Ok(Plan {
+        update: Some(next),
+        review,
+    })
 }
 
-pub fn prepare(current: &Pins) -> Result<Option<Pins>> {
-    let Some(next) = resolve(current, true)? else {
-        return Ok(None);
+pub fn prepare(current: &Pins) -> Result<Plan<Pins>> {
+    let plan = resolve(current, true)?;
+    let Some(next) = &plan.update else {
+        return Ok(plan);
     };
     current.verify_live()?;
     for (image, digest) in IMAGES.into_iter().zip([&next.server, &next.ml]) {
         let reference = format!("ghcr.io/{OWNER}/{image}@{digest}");
         util::run("timeout", &["10m", "podman", "pull", &reference])?;
     }
-    Ok(Some(next))
+    Ok(plan)
 }
 
 pub fn backup() -> Result<()> {
@@ -291,7 +285,16 @@ pub fn backup() -> Result<()> {
 
 pub fn run(path: &Path, nightly_preview: bool) -> Result<()> {
     let current = Pins::read(path)?;
-    if let Some(next) = resolve(&current, nightly_preview)? {
+    let plan = resolve(&current, nightly_preview)?;
+    if let Some(review) = plan.review {
+        let (tag, reason) = review.details();
+        ensure!(
+            matches!(review, Review::NewSeries(_)),
+            "Immich {tag}: {reason}"
+        );
+        eprintln!("Immich {tag}: {reason}");
+    }
+    if let Some(next) = plan.update {
         if nightly_preview {
             println!("{}", serde_json::to_string_pretty(&next)?);
         } else {
@@ -305,53 +308,6 @@ pub fn run(path: &Path, nightly_preview: bool) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn release(tag: &str, prerelease: bool) -> Value {
-        json!({ "tag_name": tag, "prerelease": prerelease, "draft": false, "body": "Bug fixes" })
-    }
-
-    #[test]
-    fn picks_the_newest_stable_release_in_the_current_major() {
-        let releases = [
-            release("v2.3.0", false),
-            release("v2.4.0-rc1", true),
-            release("v2.2.9", false),
-            release("v3.0.0", false),
-        ];
-        assert_eq!(pick((2, 2, 1), &releases, false).unwrap(), Some("v2.3.0"));
-        assert_eq!(pick((2, 3, 0), &releases, false).unwrap(), None);
-        assert_eq!(pick((3, 0, 0), &releases, false).unwrap(), None);
-        assert_eq!(pick((2, 2, 8), &releases, true).unwrap(), Some("v2.2.9"));
-        assert_eq!(pick((2, 2, 9), &releases, true).unwrap(), None);
-    }
-
-    #[test]
-    fn nightly_needs_a_complete_chain_of_stable_patches_without_warnings() {
-        let current = (4, 0, 1);
-        let mut releases = [
-            release("v4.0.3", false),
-            release("v4.0.2", false),
-            release("v4.0.4", true),
-            release("v4.0.4-rc.1", false),
-            release("v4.0.5", false),
-            release("v4.1.0", false),
-        ];
-        releases[4]["draft"] = json!(true);
-        assert_eq!(pick(current, &releases, true).unwrap(), Some("v4.0.3"));
-        assert!(pick(current, &releases[..1], true).is_err());
-        for warning in [
-            "",
-            "Breaking change",
-            "Migration guide",
-            "Action required",
-            "Manual step",
-        ] {
-            releases[1]["body"] = json!(warning);
-            assert!(pick(current, &releases, true).is_err());
-        }
-        assert!(parse("v4.0.+2").is_none());
-        assert!(!valid_digest(&format!("sha256:{}!", "a".repeat(63))));
-    }
 
     fn fixture() -> Pins {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -372,6 +328,7 @@ mod tests {
         current.write(&dir.path().join("etc/immich-images.json"))?;
         let mut next = Pins::deployed(dir.path())?;
         assert_eq!(current, next);
+        assert!(!valid_digest(&format!("sha256:{}!", "a".repeat(63))));
         current.check_successor(&next)?;
         next.version = "v4.0.1".into();
         assert!(current.check_successor(&next).is_err());

@@ -91,6 +91,10 @@ pub fn read(path: impl AsRef<Path>) -> Result<String> {
     fs::read_to_string(p).with_context(|| format!("read {}", p.display()))
 }
 
+pub fn uuid() -> Result<String> {
+    Ok(read("/proc/sys/kernel/random/uuid")?.trim().to_owned())
+}
+
 pub fn agent(seconds: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(seconds)))

@@ -39,8 +39,15 @@ package sources under `pkgs/`; `nix-update` advances those on a workstation.
 The upgrade keeps `sleev-offline`, `hex` and `neovim-nightly-overlay` locked.
 Sleev, Slack MCP and the paired Camofox server and Camoufox engine need
 manual upgrades.
-It overrides the Hermes inputs and `immich-pins` for that build only, leaving
-Git and `flake.lock` alone. A Hermes revision change requires a verified
+
+On boot and each system switch, `camofox-launch-check.service` starts a
+second copy of the installed browser with a private network and a disposable
+profile. It copies the engine cache with symlinks intact so a stale link can
+fail the check. It opens a blank tab, waits for VNC, saves the test profile
+and stops. A failure emails the service log. The live browser stays on demand.
+
+The nightly upgrade overrides the Hermes inputs and `immich-pins` for one
+build, leaving Git and `flake.lock` alone. A Hermes revision change requires a verified
 backup from `hermes-backup.service`.
 
 Hermes and Immich accept consecutive stable patches within the installed
@@ -48,16 +55,26 @@ minor release. The upgrade reads `/etc/hermes-release-tag` and
 `/etc/immich-images.json` and checks each release on GitHub. Missing patches,
 empty notes, compatibility warnings or a failed lookup keep that app at its
 installed version. The job logs the reason and continues the system update.
+If the build with a Hermes patch fails, Predator retries once with the installed
+revision. If that build also fails, it reports a system upgrade failure.
 Immich also stays put if Compose changes or an image lookup or pull fails.
 PostgreSQL and Valkey stay pinned. Before switching versions it requires healthy
 containers, a fresh `db-backup.service` bundle and a full read of `immich.dump`
 with `pg_restore`. It checks all four digests, health and the API version after
 the switch. These checks cannot rule out an undocumented breaking change.
 
+Predator emails once per release that needs review. If the check, download or patch build
+fails twice in a row for the same installed version, it sends one email and
+waits for a successful check before alerting again. It records accepted mail
+in `/var/lib/predator-upgrade` and retries failed delivery on the next run
+if the issue persists. These notices leave the NixOS update running.
+
 Preview with `host-tools update-immich --nightly-preview /etc/immich-images.json`
-on Predator. `predator-boot switch` refuses an older Immich version. To catch
-up a workstation checkout, copy the running pins into
-`modules/nixos/immich/images.json`, review and commit them before rebuilding.
+on Predator. `predator-boot switch` refuses older Hermes and Immich versions
+and a different revision of the same Hermes tag. If the checkout is behind,
+update `hermes-agent` in `flake.nix` and `flake.lock` to match Predator's
+`/etc/hermes-release-tag` and `/etc/hermes-release-revision`. For Immich, copy
+the running pins into `modules/nixos/immich/images.json` and review them.
 `host-tools update-immich` in the checkout also proposes newer minor releases
 within the current major. Review their release notes before deploying.
 

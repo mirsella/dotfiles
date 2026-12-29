@@ -209,6 +209,12 @@ enum Commands {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Exercise a disposable Camofox instance inside the isolated systemd unit.
+    CamofoxLaunchCheck {
+        config: PathBuf,
+        server: PathBuf,
+        cache: PathBuf,
+    },
     /// Fill a browser field from a command's stdout without exposing the value.
     BrowserSecret(browser_secret::Options),
     HermesConfigure {
@@ -411,6 +417,11 @@ fn run() -> Result<()> {
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::RetireImages { apply, pins } => retire_images::run(&pins, apply),
         Commands::BrowserControl { config } => browser::run(&config),
+        Commands::CamofoxLaunchCheck {
+            config,
+            server,
+            cache,
+        } => browser::check_launch(&config, &server, &cache),
         Commands::BrowserSecret(options) => browser_secret::run(options),
         Commands::Hermes { action } => hermes::operations(action),
         Commands::HermesConfigure { config, defaults } => hermes::configure(&config, &defaults),

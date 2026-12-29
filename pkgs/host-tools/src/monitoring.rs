@@ -520,7 +520,7 @@ pub fn mail(token_file: &Path, recipient: &str, subject: &str, text: &str) -> Re
                 "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT}/email/sending/send"
             ))
             .header("Authorization", format!("Bearer {token}"))
-            .send_json(json!({"from":{"name":"Predator storage","address":"noreply@voxride.com"},"to":[recipient],"subject":subject,"text":text}))?;
+            .send_json(json!({"from":{"name":"Predator","address":"noreply@voxride.com"},"to":[recipient],"subject":subject,"text":text}))?;
         let status = response.status();
         let data: Value = response.body_mut().read_json().unwrap_or(Value::Null);
         ensure!(
@@ -529,7 +529,7 @@ pub fn mail(token_file: &Path, recipient: &str, subject: &str, text: &str) -> Re
             data["errors"]
         );
         accepted(recipient, &data["result"])?;
-        println!("Storage notification accepted by Cloudflare Email Sending");
+        println!("Predator notification accepted by Cloudflare Email Sending");
         Ok(())
     })();
     result.map_err(|e| anyhow!("{}", format!("{e:#}").replace(&token, "[redacted]")))
