@@ -12,6 +12,7 @@
     inputs.sleev-offline.homeManagerModules.default
     ./adb-wireless.nix
     ./background-jobs.nix
+    ./bluetooth-volume.nix
     ./cliproxy.nix
     ./codexbar.nix
     ./database-nocow.nix

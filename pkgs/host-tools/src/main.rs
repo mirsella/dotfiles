@@ -4,6 +4,7 @@ mod arch_eac_repo;
 mod arch_maintenance;
 mod attention;
 mod backup;
+mod bluetooth_volume;
 mod boot_keys;
 mod browser;
 mod browser_secret;
@@ -317,6 +318,8 @@ Examples:
         #[arg(long)]
         oom_only: bool,
     },
+    /// Restore the Bluetooth speaker's volume control whenever it connects without it.
+    BluetoothVolume,
     /// Print the split keyboard's battery levels as JSON, or null when disconnected.
     KeyboardBattery,
     /// Bump modules/nixos/immich.nix to the newest Immich release in its major.
@@ -459,6 +462,7 @@ fn run() -> Result<()> {
         Commands::ArchMaintenance { source, oom_only } => {
             arch_maintenance::apply(&source, oom_only)
         }
+        Commands::BluetoothVolume => bluetooth_volume::run(),
         Commands::KeyboardBattery => keyboard_battery::run(),
         Commands::UpdateImmich { module } => update_immich::run(&module),
         Commands::OomProtect { user } => memory::run(&user),
