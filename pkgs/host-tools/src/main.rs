@@ -323,7 +323,7 @@ Examples:
         #[arg(long)]
         oom_only: bool,
     },
-    /// Restore the Bluetooth speaker's volume control whenever it connects without it.
+    /// Restore missing audio and volume control on the Marshall speaker.
     BluetoothVolume,
     /// Print the split keyboard's battery levels as JSON, or null when disconnected.
     KeyboardBattery,
