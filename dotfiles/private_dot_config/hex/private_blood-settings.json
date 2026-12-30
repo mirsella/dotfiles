@@ -27,10 +27,10 @@
   "spoken_symbols_enabled": "1",
   "stop_phrase_enabled": "1",
   "stop_phrase_text": "stop dictation",
-  "strip_trailing_period": "1",
+  "strip_trailing_period": "0",
   "tech_words_enabled": "1",
   "typing_wpm": "40",
   "unload_idle": "1",
-  "unload_idle_minutes": "15",
+  "unload_idle_minutes": "5",
   "while_dictating_media": "mute"
 }
