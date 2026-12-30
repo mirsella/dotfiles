@@ -1073,19 +1073,22 @@ fn synced_projects(load: &StateLoad, incoming: &Bundle) -> Vec<PortableProject> 
 
 /// Carries over bundle projects that T3 does not have here, so a capture does not
 /// drop them: those without a checkout, and those cloned but never registered.
-/// T3 omits deleted projects from its API, so `registered`, the projects it had at
-/// the last sync, tells a deleted project from one it never had.
+/// T3 omits deleted projects from its API, so the projects it had at the last sync
+/// tell a deleted project from one it never had.
 /// Removing a project without a checkout from the shared bundle is a manual edit.
 fn keep_absent_projects(
     live: &mut Bundle,
     shared: &[PortableProject],
     home: &Path,
-    registered: Option<&BTreeSet<String>>,
+    load: &StateLoad,
 ) {
+    let registered = load.registered();
     let own = roots(&live.projects);
     for project in shared {
         let root = &project.workspace_root;
-        let never_registered = registered.is_some_and(|roots| !roots.contains(root));
+        let never_registered = registered
+            .as_ref()
+            .is_some_and(|roots| !roots.contains(root));
         if !own.contains(root) && (never_registered || !expand_path(root, home).is_dir()) {
             live.projects.push(project.clone());
         }
@@ -1972,12 +1975,7 @@ fn sync_apply_and_snapshot(
     let live = match capture(policy, home, base_dir) {
         Ok(mut fresh) => {
             registered = roots(&fresh.projects);
-            keep_absent_projects(
-                &mut fresh,
-                &shared_projects,
-                home,
-                load.registered().as_ref(),
-            );
+            keep_absent_projects(&mut fresh, &shared_projects, home, load);
             Some(bundle_value(&fresh)?)
         }
         Err(error) => {
@@ -2026,12 +2024,7 @@ fn sync(
     let live_bundle = if base_dir.join("userdata").try_exists()? {
         let mut live = capture(policy, home, base_dir)?;
         registered = roots(&live.projects);
-        keep_absent_projects(
-            &mut live,
-            &synced_projects(&load, &bundle),
-            home,
-            load.registered().as_ref(),
-        );
+        keep_absent_projects(&mut live, &synced_projects(&load, &bundle), home, &load);
         Some(live)
     } else {
         None
@@ -2375,12 +2368,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             let load = load_state(&home);
             let registered = roots(&bundle.projects);
             if let Some(old) = &old {
-                keep_absent_projects(
-                    &mut bundle,
-                    &old.projects,
-                    &home,
-                    load.registered().as_ref(),
-                );
+                keep_absent_projects(&mut bundle, &old.projects, &home, &load);
             }
             let live = bundle_value(&bundle)?;
             if let Some(old) = &old {
@@ -3191,12 +3179,7 @@ mod tests {
             Some(shared_val),
             roots(&live.projects),
         ));
-        keep_absent_projects(
-            &mut live,
-            &shared.projects,
-            home.path(),
-            load.registered().as_ref(),
-        );
+        keep_absent_projects(&mut live, &shared.projects, home.path(), &load);
         let kept: Vec<_> = live
             .projects
             .iter()
@@ -3240,7 +3223,7 @@ mod tests {
             &mut live,
             &synced_projects(&load, &incoming),
             home.path(),
-            load.registered().as_ref(),
+            &load,
         );
         assert_eq!(
             decide(
