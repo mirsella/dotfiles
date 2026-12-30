@@ -462,6 +462,13 @@ buffers, so a leak there is only freed when the whole browser closes. A memory
 limit on its unit would not help, because the kernel does not count GPU buffers
 against it.
 
+One such leak comes from calls. While Zen's audio output is stalled, Firefox keeps
+every video frame it receives, with no limit (`SourceMediaTrack::AppendData` in
+`MediaTrackGraph.cpp`): a 720p test call added about 90 MiB of graphics memory a
+second. A failed Bluetooth headset can stall it for good, because WirePlumber
+suspends the output but leaves streams linked to it. `skip-failed-output.lua`
+moves them to the next output and tries the failed one again after seven seconds.
+
 On Arch, the maintenance installer installs the policy. To install just this
 service, without running storage maintenance:
 

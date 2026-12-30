@@ -31,6 +31,8 @@
 .ssh/id_mldsa44_ed25519
 .config/wireplumber/
 .config/wireplumber/**
+.local/share/wireplumber/
+.local/share/wireplumber/**
 {{- end }}
 .config/sops/age/
 .config/sops/age/**
