@@ -29,6 +29,8 @@ type Terms = BTreeMap<String, BTreeSet<String>>;
 const SERVICE: &str = "blood-hex.service";
 const VOCABULARY: &str = "vocab_v2_hexwords";
 const REPLACEMENTS: &str = "replacements";
+/// Shared through Hex's bundle, where T3 reads them.
+const WORDS: [&str; 2] = [VOCABULARY, REPLACEMENTS];
 /// Each machine keeps its own value.
 const LOCAL: [&str; 4] = [
     "compute_device",
@@ -123,7 +125,7 @@ fn blood_bundle(path: &Path) -> Result<Settings> {
         .transpose()
         .with_context(|| format!("parse {}", path.display()))?
         .unwrap_or_default();
-    for key in LOCAL.iter().chain(&[VOCABULARY, REPLACEMENTS]) {
+    for key in LOCAL.iter().chain(&WORDS) {
         ensure!(
             !bundle.contains_key(*key),
             "{} must not contain {key}",
@@ -252,7 +254,7 @@ fn plan(
         }
         let mut value = value;
         if !same(key, now, base) {
-            if key == VOCABULARY || key == REPLACEMENTS {
+            if WORDS.contains(&key.as_str()) {
                 match words.get_or_insert_with(&merge_words) {
                     Ok(words) => value = words.get(key).unwrap_or(value),
                     Err(error) => {
@@ -429,10 +431,9 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
     let base = checkpoint(&paths.home)?;
     let mut blood = blood_bundle(&paths.blood)?;
     let old = blood.clone();
-    let words = |key: &str| key == VOCABULARY || key == REPLACEMENTS;
     let mut unknown = Vec::new();
     for (key, value) in &live {
-        if words(key) || LOCAL.contains(&key.as_str()) {
+        if WORDS.contains(&key.as_str()) || LOCAL.contains(&key.as_str()) {
             continue;
         }
         // chezmoi pushes what it saves, so a setting is shared only once reviewed.
@@ -453,7 +454,7 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
         eprintln!("blood-hex-settings: Capture");
         write(&paths.blood, &json!(blood))?;
     }
-    if [VOCABULARY, REPLACEMENTS]
+    if WORDS
         .iter()
         .all(|key| same(key, live.get(*key), base.get(*key)))
     {
@@ -480,7 +481,7 @@ fn capture_words(executable: &Path, paths: &Paths, live: &Settings, base: &Setti
         return Ok(());
     }
     let converted = convert(executable, &hex)?;
-    for key in [VOCABULARY, REPLACEMENTS] {
+    for key in WORDS {
         ensure!(
             same(key, converted.get(key), live.get(key)),
             "Hex's bundle cannot represent the edited {key}"

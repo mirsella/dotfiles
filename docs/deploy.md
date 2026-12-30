@@ -90,9 +90,9 @@ Hosts with no target are skipped. Say which ones and why.
   prints a model, a local session may be using it; ask before restarting.
 - **Chezmoi:** `chezmoi apply`. Its hooks sync T3, Hex and Blood Hex settings
   and merge edits made on both sides. Report any setting they name as changed on
-  both, and any error that stops them. They skip tools missing from `PATH`, as in `ssh laptop "bash -c '...'"`, so
-  start with `export PATH="$HOME/.nix-profile/bin:$HOME/.local/bin:$PATH"` and
-  check that `blood-hex-settings` and `t3-settings` report. When `chezmoi.toml`
+  both, and any error that stops them. They skip tools missing from `PATH`, as
+  in `ssh laptop "bash -c '...'"`, so start with
+  `export PATH="$HOME/.nix-profile/bin:$HOME/.local/bin:$PATH"` and check that `blood-hex-settings` and `t3-settings` report. When `chezmoi.toml`
   itself changed, apply again to run its new hooks.
 - **Arch root maintenance:** from the checkout root,
   `sudo "$(command -v host-tools)" arch-maintenance`.
