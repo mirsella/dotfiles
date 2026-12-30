@@ -50,8 +50,8 @@ The shaded area under the Claude forecast shows how much each plan
 contributes to the balance: peach for Ultra, mint for Max. In the open
 applet, **New chats** shows which plan would take a session at each point.
 Red means neither plan is available. The compact previews show the same
-shading and an unlabeled strip. Each small block there goes to the plan with
-the most time still to show, so quick switches appear as alternating colors.
+shading and an unlabeled strip, where quick switches appear as alternating
+colors and waits of a few hours may not show.
 Changing modes can move work between plans without changing
 the total. If Max is empty, every mode uses Ultra until Max refills.
 

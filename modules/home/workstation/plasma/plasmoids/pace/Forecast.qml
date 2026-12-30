@@ -9,7 +9,9 @@ Item {
     property bool compact: false
     readonly property var rows: (summary.rows || []).filter(r => !r.missing)
     readonly property var claude: rows.find(r => r.routes)
-    readonly property int routeHeight: !compact && claude ? 21 : 0
+    // The "New chats" strip and the gap around it. Previews drop its labels.
+    readonly property int stripHeight: compact ? 4 : 16
+    readonly property int routeHeight: claude ? stripHeight + (compact ? 1 : 5) : 0
     readonly property bool tiny: height <= 40
     readonly property real start: summary.start || 0
     readonly property real end: summary.end || 0
@@ -53,26 +55,49 @@ Item {
             for (const [t,v] of ultra)
                 if (t >= checked) c.lineTo(graph.px(t), graph.py(v))
             c.lineTo(graph.px(graph.end), baseline)
-            c.fillStyle = Qt.alpha(graph.colors.peach, 0.14)
+            c.fillStyle = Qt.alpha(graph.colors.peach, graph.tiny ? 0.55 : 0.14)
             c.fill()
             c.beginPath()
             for (const [t,v] of row.points)
                 if (t >= checked) c.lineTo(graph.px(t), graph.py(v))
             for (let i = ultra.length - 1; i >= 0 && ultra[i][0] >= checked; --i)
                 c.lineTo(graph.px(ultra[i][0]), graph.py(ultra[i][1]))
-            c.fillStyle = Qt.alpha(graph.colors.mint, 0.20)
+            c.fillStyle = Qt.alpha(graph.colors.mint, graph.tiny ? 0.60 : 0.20)
             c.fill()
+        }
+        function routeColor(dest) {
+            return dest < 0 ? graph.colors.negative : dest ? graph.colors.mint : graph.colors.peach
+        }
+        function routeSpans(row) {
+            return row.routes.map(([start, dest], i) =>
+                [graph.px(start), graph.px(row.routes[i + 1]?.[0] ?? graph.end), dest])
+        }
+        // Routes can switch several times per pixel, which would blur both colors
+        // together. Give each block to whichever of its plans is owed
+        // the most time so far.
+        function newChatBlocks(c, row) {
+            const size = 2, right = graph.px(graph.end)
+            const spans = routeSpans(row)
+            const owed = new Map()
+            for (let from = Math.round(spans[0][0]); from < right; from += size) {
+                const to = Math.min(from + size, right)
+                const here = spans.filter(([start, end]) => start < to && end > from)
+                for (const [start, end, dest] of here)
+                    owed.set(dest, (owed.get(dest) ?? 0) + Math.min(to, end) - Math.max(from, start))
+                const dest = here.reduce((a, b) => owed.get(b[2]) > owed.get(a[2]) ? b : a)[2]
+                owed.set(dest, owed.get(dest) - (to - from))
+                c.fillStyle = routeColor(dest)
+                c.fillRect(from, height - graph.stripHeight, to - from, graph.stripHeight)
+            }
         }
         function newChats(c, row) {
             const y = height - graph.routeHeight
             c.font = "11px sans-serif"
             c.textAlign = "center"
-            for (let i = 0; i < row.routes.length; ++i) {
-                const [start, dest] = row.routes[i]
-                const end = i + 1 < row.routes.length ? row.routes[i + 1][0] : graph.end
-                const x = graph.px(start), w = graph.px(end) - x
-                c.fillStyle = dest < 0 ? graph.colors.negative : dest ? graph.colors.mint : graph.colors.peach
-                c.fillRect(x, y, w, 16)
+            for (const [x, end, dest] of routeSpans(row)) {
+                const w = end - x
+                c.fillStyle = routeColor(dest)
+                c.fillRect(x, y, w, graph.stripHeight)
                 const label = dest < 0 ? "Limited" : row.plans[dest].plan
                 if (w < 30 || c.measureText(label).width + 8 > w) continue
                 c.fillStyle = graph.colors.surface
@@ -98,8 +123,11 @@ Item {
                 c.stroke()
             }
             const nowX = graph.px(graph.summary.checked)
-            if (graph.claude && !graph.tiny) allocation(c, graph.claude)
-            if (graph.routeHeight) newChats(c, graph.claude)
+            if (graph.claude) {
+                allocation(c, graph.claude)
+                if (graph.compact) newChatBlocks(c, graph.claude)
+                else newChats(c, graph.claude)
+            }
             c.strokeStyle = graph.colors.soft
             c.beginPath()
             c.moveTo(nowX, graph.py(graph.ceiling))
@@ -155,7 +183,7 @@ Item {
         }
     }
     Text {
-        visible: graph.routeHeight > 0
+        visible: !graph.compact && graph.routeHeight > 0
         y: graph.height - graph.routeHeight + 1
         color: graph.colors.soft
         font.pixelSize: 11
