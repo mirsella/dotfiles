@@ -10,7 +10,7 @@
 #
 # Nothing stops these jobs when their session ends: a preview server ran for a
 # week after its last use. Unless the caller sets RuntimeMaxSec, end them after
-# two days. Callers that name a slice, like T3 for its servers, get no limit.
+# three days. Callers that name a slice, like T3 for its servers, get no limit.
 { pkgs, ... }:
 {
   home.file.".local/bin/systemd-run".source = pkgs.writeShellScript "systemd-run" ''
@@ -24,7 +24,7 @@
       esac
       set -- "$@" "$arg"
     done
-    slice= limit=--property=RuntimeMaxSec=2d
+    slice= limit=--property=RuntimeMaxSec=3d
     for arg; do
       case $arg in
         --) break ;;
@@ -34,7 +34,7 @@
       esac
     done
     [ "$slice" ] || limit=
-    [ -z "$limit" ] || echo "systemd-run wrapper: this job will be stopped after 2 days. To change that, pass -p RuntimeMaxSec=<time or infinity>." >&2
+    [ -z "$limit" ] || echo "systemd-run wrapper: this job will be stopped after 3 days. To change that, pass -p RuntimeMaxSec=<time or infinity>." >&2
     exec /usr/bin/systemd-run $slice $limit "$@"
   '';
 }

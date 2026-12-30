@@ -403,7 +403,7 @@ source.
 `/tmp` is a tmpfs, so files left there use RAM and zram.
 `modules/home/workstation/agent-tmp.nix` deletes anything unused for three days.
 
-Jobs that agents start with `systemd-run --user` stop after two days unless the
+Jobs that agents start with `systemd-run --user` stop after three days unless the
 caller sets `RuntimeMaxSec` or names a slice
 (`modules/home/workstation/background-jobs.nix`).
 
