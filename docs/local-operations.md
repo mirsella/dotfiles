@@ -56,8 +56,8 @@
   scheduler udev rule, memory policy, a drop-in that clears timed-out crash
   reports, the `/usr/local/bin/pass-cli` file-key wrapper and
   `/etc/security/pam_env.conf`, which gives every session, including
-  `ssh <host> <command>`, its `CARGO_HOME` and `RUSTUP_HOME`. The Nix daemon
-  ignores cache settings from an untrusted Home Manager config. System Caddy
+  `ssh <host> <command>`, its `CARGO_HOME`, `RUSTUP_HOME` and `GNUPGHOME`, so
+  commits over SSH find their signing key. The Nix daemon ignores cache settings from an untrusted Home Manager config. System Caddy
   (`/etc/caddy/Caddyfile`, `caddy.service`) and pacman hooks remain manual.
 - Laptop uses Plasma lid defaults. Predator stays awake; `lid-screen.nix`
   blanks only its display on lid close. Its Freebox is `192.168.1.1`. SMART

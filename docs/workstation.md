@@ -289,7 +289,6 @@ When both computers changed the same setting:
 - `chezmoi re-add` saves this computer's value. It first applies files that only
   the repository changed, so it cannot save their old content. If the other
   computer pushed first, `scripts/chezmoi-git` rebases and pushes again.
-  It saves unsigned, and says so, if the signing key isn't on that computer.
   `.gitattributes` makes Git combine the files with `host-tools merge-settings`,
   and the later save wins.
 - Every `re-add` updates all the portable files, even if you name only one. If the

@@ -4,15 +4,6 @@
 # trigger an empty auto-commit or be included in one.
 prefix=$(git rev-parse --show-prefix 2>/dev/null) || exec git "$@"
 [ -n "$prefix" ] || exec git "$@"
-# Settings must still save on a computer without its configured signing key.
-case "$1" in commit|push|pull)
-	key=$(git config user.signingkey) || key=
-	if [ -n "$key" ] && [ "$(git config --type=bool commit.gpgsign)" = true ] &&
-		! gpg --list-secret-keys "$key" >/dev/null 2>&1; then
-		echo "chezmoi-git: signing key $key is not on this computer; new commits are unsigned" >&2
-		export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
-	fi
-esac
 case "$1" in
 	commit)
 		shift
