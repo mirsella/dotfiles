@@ -107,7 +107,9 @@ input refresh does not advance this source pin. Check for active streams before
 manual switches too. Caddy can wait for a new listener, but cannot resume a
 partially delivered response. If the booted kernel or initrd is not the
 activated system's, the upgrade then reboots in an idle slot before 08:00. A
-night that stays busy leaves the reboot to a later one.
+night that stays busy leaves the reboot to a later one. Clear a manual
+`bootctl set-default` pin to an older kernel first, or every successful night
+reboots again.
 The upgrade pings its own Healthchecks.io check after a successful switch and
 after a skipped night, so that check covers nights when it failed or never ran.
 Until the dedicated ping URL is installed from the `nixos-upgrade`
