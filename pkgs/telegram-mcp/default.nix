@@ -13,10 +13,10 @@ rustPlatform.buildRustPackage {
   src = fetchFromGitHub {
     owner = "KiaroSama";
     repo = "Numera-Telegram-mcp";
-    rev = "f9cfde2acdcbf303d07191df666eb3e8f131a274";
-    hash = "sha256-TK/okFp6iTQF5lueKMwszBeIQ1yHpGDPSXZkKVgXNcA=";
+    rev = "a176be60084e1a489f908e5109f7a93dbfce09f9";
+    hash = "sha256-/eKzA4UGgFJTSrCW4d4xMwWkVatRJQtA/Xtj63FnD6Q=";
   };
-  cargoHash = "sha256-dM2Ef6o4c70fZOWD27YiNTMBonsNVphJ4t7iDi9RZNY=";
+  cargoHash = "sha256-pQY7RalsdtgK6p2Cybd5Xbsh8axuxNgcClNQsLe9phY=";
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ aws-lc sqlite ];
   cargoBuildFlags = [ "--bin" "Numera-Telegram-mcp" ];
