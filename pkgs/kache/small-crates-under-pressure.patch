@@ -1,0 +1,352 @@
+diff --git a/crates/kache-core/src/scheduler.rs b/crates/kache-core/src/scheduler.rs
+index 6eab790..80851d4 100644
+--- a/crates/kache-core/src/scheduler.rs
++++ b/crates/kache-core/src/scheduler.rs
+@@ -71,6 +71,10 @@ pub struct SchedulerDecision {
+     pub queued_ms: Option<u64>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub recovery_slots: Option<u32>,
++    /// Slots of the small lane a compile took while the pressure ceiling held
++    /// ordinary admission back.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub small_lane_slots: Option<u32>,
+ }
+ 
+ /// The most costly recorded wait in a stats window, with its original evidence.
+diff --git a/docs/commands/report.schema.json b/docs/commands/report.schema.json
+index c02a97d..0fa7c77 100644
+--- a/docs/commands/report.schema.json
++++ b/docs/commands/report.schema.json
+@@ -421,7 +421,8 @@
+         "pressure_ceiling": { "type": "integer", "minimum": 1, "description": "Lowest admission ceiling observed during the attempt." },
+         "background": { "type": "boolean", "description": "Priority used to assign this request's queue rank." },
+         "queued_ms": { "type": "integer", "minimum": 0, "description": "Time since the request received its first queue ticket. Omitted if it never queued or the queue was unavailable." },
+-        "recovery_slots": { "type": "integer", "minimum": 1 }
++        "recovery_slots": { "type": "integer", "minimum": 1 },
++        "small_lane_slots": { "type": "integer", "minimum": 1 }
+       }
+     },
+     "CrateDetail": {
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index de14009..38a6f4c 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -453,6 +453,8 @@ struct Permit {
+     root: PathBuf,
+     _slots: Vec<(u32, StoreLock)>,
+     _recovery: Vec<StoreLock>,
++    /// The [`small_lane`] slots a small compile holds beside its own.
++    _lane: Vec<StoreLock>,
+ }
+ 
+ impl Drop for Permit {
+@@ -460,6 +462,7 @@ impl Drop for Permit {
+         // Unlock before publishing, so a waiter that wakes can take the slot.
+         self._slots.clear();
+         self._recovery.clear();
++        self._lane.clear();
+         permit_wait::notify(&self.root);
+     }
+ }
+@@ -775,7 +778,7 @@ impl Scheduler {
+         let recover = wait.may_overcommit();
+         drop(wait);
+         let permit = match slots {
+-            Some(slots) => Some(self.keep(slots, weight)),
++            Some(slots) => Some(self.keep_request(slots, weight, &request)),
+             None if recover => self.acquire_recovery_permit(weight, &request, &mut ticket),
+             None => None,
+         };
+@@ -859,6 +862,9 @@ impl Scheduler {
+         if let Collect::Ready(slots) = self.admit(request, ordinary, ticket, allowance)? {
+             return Ok(Some(self.keep(slots, weight)));
+         }
++        if let Some(slots) = self.take_small_lane(request, ticket, allowance) {
++            return Ok(Some(self.keep_request(slots, weight, request)));
++        }
+         let Some(gate) =
+             StoreLock::try_acquire_unmarked(&permits_dir(&self.root).join("recovery-0"))?
+         else {
+@@ -905,6 +911,7 @@ impl Scheduler {
+             root: self.root.clone(),
+             _slots: slots,
+             _recovery: recovery,
++            _lane: Vec::new(),
+         }))
+     }
+ 
+@@ -922,6 +929,13 @@ impl Scheduler {
+         request
+             .recovering
+             .set(level == Some(pressure::Level::Calm) && ceiling < self.pool_size);
++        request.small.set(
++            if ceiling < self.pool_size && weight <= small_weight(self.pool_size) {
++                weight
++            } else {
++                0
++            },
++        );
+         let mut evidence = request.evidence.borrow_mut();
+         evidence.pool_slots = Some(self.pool_size);
+         evidence.pressure_ceiling = Some(
+@@ -997,9 +1011,63 @@ impl Scheduler {
+             root: self.root.clone(),
+             _slots: self.release_beyond(slots, weight),
+             _recovery: Vec::new(),
++            _lane: Vec::new(),
+         }
+     }
+ 
++    /// [`Self::keep`], with the lane slots `request` was admitted through.
++    fn keep_request(&self, slots: Vec<(u32, StoreLock)>, weight: u32, request: &Request) -> Permit {
++        let mut permit = self.keep(slots, weight);
++        permit._lane = request.lane.take();
++        permit
++    }
++
++    /// Slots for a small compile that the memory pressure ceiling holds back.
++    ///
++    /// Below the pool, the ceiling counts what running compiles hold, so one
++    /// heavy compile keeps every small one waiting although most slots are
++    /// free. A small compile then takes its own weight in free slots, out of
++    /// queue order, while the [`small_lane`] has room and the machine still
++    /// has that much memory available. The lane bounds what this adds to the
++    /// pressure; heavier compiles wait as before. `None` leaves the request
++    /// waiting.
++    fn take_small_lane(
++        &self,
++        request: &Request,
++        ticket: &mut Option<queue::Ticket>,
++        allowance: Duration,
++    ) -> Option<Vec<(u32, StoreLock)>> {
++        let weight = request.small.get();
++        if weight == 0 || !small_lane_has_memory() {
++            return None;
++        }
++        // Planners lock every free slot for a moment.
++        let _queue = queue::lock(&self.root, queue::LOCK_WAIT.min(allowance)).ok()??;
++        let mut lane = Vec::new();
++        for index in 0..small_lane(self.pool_size) {
++            let path = permits_dir(&self.root).join(format!("small-{index}"));
++            if let Ok(Some(lock)) = StoreLock::try_acquire_unmarked(&path) {
++                lane.push(lock);
++            }
++            if lane.len() == weight as usize {
++                break;
++            }
++        }
++        if lane.len() < weight as usize {
++            return None;
++        }
++        let Ok(Collect::Ready(slots)) = try_collect_slots(self, 0..self.pool_size, weight as usize)
++        else {
++            return None;
++        };
++        if let Some(ticket) = ticket.take() {
++            ticket.admitted();
++        }
++        request.evidence.borrow_mut().small_lane_slots = Some(weight);
++        request.lane.replace(lane);
++        Some(slots)
++    }
++
+     /// Wait for `need(waited, saved_for_tests)` free slots of `kind`, in
+     /// [`queue`] order. The need is asked again on every scan, with `waited`
+     /// false on the first, and with the free slots the last scan found the
+@@ -1196,6 +1264,28 @@ pub(crate) fn reserve_for(pool: u32) -> u32 {
+     (pool / 4).max(1)
+ }
+ 
++/// The heaviest compile that counts as small under memory pressure: a
++/// sixteenth of the pool, which stands for a sixteenth of the memory. Zero on
++/// pools under 16 slots, where one slot is already more than that.
++fn small_weight(pool: u32) -> u32 {
++    pool / 16
++}
++
++/// Slots small compiles may hold together while the memory pressure ceiling
++/// is below the pool: an eighth of it.
++fn small_lane(pool: u32) -> u32 {
++    pool / 8
++}
++
++/// Whether the memory available covers a full [`small_lane`]. False when it
++/// cannot be read, so the ceiling alone decides there.
++fn small_lane_has_memory() -> bool {
++    matches!(
++        (available_memory(), machine_memory()),
++        (Some(available), Some(memory)) if available >= memory / 8
++    )
++}
++
+ /// Slots a test asks for: `want`, clamped to the slots above the reserve.
+ /// Zero when the pool has nothing above the reserve.
+ pub(crate) fn test_need(want: u32, pool: u32) -> u32 {
+@@ -1589,6 +1679,10 @@ struct Request {
+     saved_for_tests: std::cell::Cell<u32>,
+     evidence: std::cell::RefCell<SchedulerDecision>,
+     queued_at: std::cell::Cell<Option<Instant>>,
++    /// The weight of a compile that may use the [`small_lane`], else zero.
++    small: std::cell::Cell<u32>,
++    /// The lane slots it was admitted through.
++    lane: std::cell::RefCell<Vec<StoreLock>>,
+ }
+ 
+ impl Request {
+@@ -1607,6 +1701,8 @@ impl Request {
+                 ..Default::default()
+             }),
+             queued_at: std::cell::Cell::new(None),
++            small: std::cell::Cell::new(0),
++            lane: std::cell::RefCell::new(Vec::new()),
+         }
+     }
+ 
+@@ -1649,6 +1745,9 @@ impl Scheduler {
+         match self.admit(request, need, ticket, remaining) {
+             Ok(Collect::Ready(slots)) => WaitStep::Ready(slots),
+             Ok(Collect::Busy(busy)) => {
++                if let Some(slots) = self.take_small_lane(request, ticket, remaining) {
++                    return WaitStep::Ready(slots);
++                }
+                 if start.elapsed() >= self.wait_timeout {
+                     tracing::debug!("scheduler permit wait timed out; running without a permit");
+                     request.evidence.borrow_mut().outcome = SchedulerOutcome::TimeoutFallback;
+@@ -2022,6 +2121,29 @@ fn machine_memory() -> Option<u64> {
+     *MEMORY.get_or_init(detected_memory)
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// The memory a test's scheduler finds available. Unknown unless set, so
++    /// the [`small_lane`] is closed.
++    static TEST_AVAILABLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
++}
++
++/// Memory new work can use without swapping, in bytes. Linux only.
++fn available_memory() -> Option<u64> {
++    #[cfg(test)]
++    {
++        TEST_AVAILABLE.with(std::cell::Cell::get)
++    }
++    #[cfg(all(not(test), target_os = "linux"))]
++    {
++        meminfo_bytes(&fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:")
++    }
++    #[cfg(all(not(test), not(target_os = "linux")))]
++    {
++        None
++    }
++}
++
+ fn detected_memory() -> Option<u64> {
+     {
+         #[cfg(target_os = "linux")]
+@@ -2068,12 +2190,16 @@ fn macos_memsize() -> Option<u64> {
+     (rc == 0 && bytes > 0).then_some(bytes)
+ }
+ 
+-/// `MemTotal:` of `/proc/meminfo` in bytes (the kernel's `kB` is KiB).
++/// `MemTotal:` of `/proc/meminfo` in bytes.
+ #[cfg(any(test, target_os = "linux"))]
+ fn meminfo_total_bytes(text: &str) -> Option<u64> {
+-    let line = text
+-        .lines()
+-        .find_map(|line| line.strip_prefix("MemTotal:"))?;
++    meminfo_bytes(text, "MemTotal:")
++}
++
++/// `field` of `/proc/meminfo` in bytes (the kernel's `kB` is KiB).
++#[cfg(any(test, target_os = "linux"))]
++fn meminfo_bytes(text: &str, field: &str) -> Option<u64> {
++    let line = text.lines().find_map(|line| line.strip_prefix(field))?;
+     let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+     kib.checked_mul(1024)
+ }
+@@ -2839,6 +2965,72 @@ mod tests {
+         drop(holder);
+     }
+ 
++    /// Pins a 32 GiB machine with `available` bytes left.
++    struct PinnedMemory;
++
++    impl PinnedMemory {
++        fn new(available: u64) -> Self {
++            TEST_MEMORY.with(|memory| memory.set(Some(Some(32 << 30))));
++            TEST_AVAILABLE.with(|memory| memory.set(Some(available)));
++            Self
++        }
++    }
++
++    impl Drop for PinnedMemory {
++        fn drop(&mut self) {
++            TEST_MEMORY.with(|memory| memory.set(Some(None)));
++            TEST_AVAILABLE.with(|memory| memory.set(None));
++        }
++    }
++
++    #[test]
++    fn small_compiles_run_beside_a_heavy_one_under_critical_pressure() {
++        let dir = temp_cache();
++        let mut scheduler = test_scheduler(dir.path(), 16);
++        scheduler.wait_timeout = Duration::ZERO;
++        let heavy = scheduler.acquire_permit(10).unwrap();
++        let _critical = PinnedPressure::new(Level::Critical);
++        assert!(
++            scheduler.acquire_permit(1).is_none(),
++            "available memory unknown: only the ceiling decides"
++        );
++        let _memory = PinnedMemory::new(4 << 30);
++        let small = [(); 2].map(|()| scheduler.acquire_permit(1).unwrap());
++        for permit in &small {
++            assert_eq!((permit._slots.len(), permit._lane.len()), (1, 1));
++        }
++        assert!(scheduler.acquire_permit(1).is_none(), "the lane is full");
++        drop(small);
++        assert!(scheduler.acquire_permit(2).is_none(), "not a small compile");
++        drop(scheduler.acquire_permit(1).expect("the lane is free again"));
++        let _less = PinnedMemory::new((4 << 30) - 1);
++        assert!(scheduler.acquire_permit(1).is_none(), "too little memory");
++        drop(heavy);
++    }
++
++    #[test]
++    fn the_small_lane_stays_within_the_pool_and_serves_spent_waits() {
++        let dir = temp_cache();
++        let scheduler = test_scheduler(dir.path(), 16);
++        let holder = scheduler.acquire_permit(15).unwrap();
++        let _gate = StoreLock::try_acquire(&permits_dir(&scheduler.root).join("recovery-0"))
++            .unwrap()
++            .unwrap();
++        let _critical = PinnedPressure::new(Level::Critical);
++        let _memory = PinnedMemory::new(16 << 30);
++        let last = scheduler.try_recovery_permit(1).unwrap().unwrap();
++        assert_eq!((last._slots.len(), last._lane.len()), (1, 1));
++        assert!(last._recovery.is_empty());
++        assert!(
++            scheduler.try_recovery_permit(1).unwrap().is_none(),
++            "the lane has room, the pool does not"
++        );
++        drop((last, holder));
++        for (pool, weight, lane) in [(8, 0, 1), (16, 1, 2), (32, 2, 4)] {
++            assert_eq!((small_weight(pool), small_lane(pool)), (weight, lane));
++        }
++    }
++
+     #[test]
+     fn recovery_leaves_reserved_regular_slots_for_the_earlier_waiter() {
+         let dir = temp_cache();
+diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
+index 4026d55..8578bdf 100644
+--- a/src/scheduler/pressure.rs
++++ b/src/scheduler/pressure.rs
+@@ -10,7 +10,8 @@
+ //! while the slots held, its own included, stay within the ceiling (see
+ //! [`ask`]); compiles already running keep their slots when it falls below
+ //! what they hold. Bounded recovery admission uses the compile's own weight
+-//! instead. Slots running tests hold still count against that need as
++//! instead, and so do small compiles in the bounded lane (see
++//! [`super::small_lane`]). Slots running tests hold still count against that need as
+ //! before, so a test waiting on a compile cannot stall it. With
+ //! [`TestPressureScope`] on, test leases ask the same way among the test
+ //! slots, counting idle compile reserve slots as free, and hand back the

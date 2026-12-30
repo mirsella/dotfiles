@@ -52,6 +52,17 @@ permit, so any number of them could run at once. A permit limits memory, not the
 number of builds; a wait ends after 30 minutes at most, and the compile then
 runs without one. An edit never lowers its unit's weight.
 
+`small-crates-under-pressure.patch` keeps small compiles going while memory
+pressure holds the limit down. Upstream drops the limit to one slot at critical
+pressure, so one heavy compile keeps every small one waiting. Now a compile that
+weighs at most a sixteenth of the pool may take free slots anyway, up to an
+eighth of the pool for all of them together, while an eighth of the memory is
+available. On both 32 GB workstations that is 2 GB each and 4 GB together, with
+4 GB available. Heavier compiles, tests and `kache exec` wait as before. From
+Dec 23 to 30, compiles waited 59 hours in total at critical pressure on main and
+7 on the laptop; 84% and 34% of that was for compiles this small. An admission
+through it logs `small_lane_slots` in the event's `scheduler_decisions`.
+
 `git-revision-paths.patch` leaves the revision of a git dependency out of the
 cache key and the compiled paths. Cargo unpacks each revision into its own
 directory, so upstream compiles every package of a repository again whenever

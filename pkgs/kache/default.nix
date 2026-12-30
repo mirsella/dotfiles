@@ -29,6 +29,7 @@ rustPlatform.buildRustPackage rec {
     ./git-revision-paths.patch
     ./output-size-limit.patch
     ./cranelift-asm-members.patch
+    ./small-crates-under-pressure.patch
   ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \
