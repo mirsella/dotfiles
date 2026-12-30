@@ -645,10 +645,11 @@ installer also enables its SSH jail: three failed logins ban an address for a
 minute, then five, ten, twenty minutes for repeat offenders, doubling up to a
 week, and the LAN is trusted. Arch
 uses btrfs-progs' monthly scrub timer and its own space-check unit. Home
-Manager turns on the kernel's dynamic and periodic data reclaim for every
-mounted Btrfs (`/etc/tmpfiles.d/btrfs-reclaim.conf`), which compacts mostly
-empty block groups when unallocated space falls below about ten data chunks,
-so no scheduled balance runs.
+Manager turns on the kernel's dynamic data reclaim for every mounted Btrfs
+(`/etc/tmpfiles.d/btrfs-reclaim.conf`). Once unallocated space falls below about
+ten data chunks, it compacts a block group when a deletion leaves it mostly
+empty, so no scheduled balance runs. `modules/home/arch/btrfs-reclaim.nix` says
+why periodic reclaim is off.
 Each host caps the kache build cache with `workstation.kache.maxSize`: 300 GiB
 on main and 200 GiB on the laptop (see `pkgs/kache/README.md`).
 Predator uses the equivalent Nix GC, journal and fail2ban settings from
