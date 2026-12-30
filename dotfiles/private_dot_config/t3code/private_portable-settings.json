@@ -52,7 +52,7 @@
     "hostRequestNotificationsEnabled": true,
     "htmlPreviewWidth": "chat",
     "inAppNotificationsEnabled": true,
-    "keepRunningInTray": true,
+    "keepRunningInTray": false,
     "labsWarningAccepted": true,
     "language": "en",
     "loadBalancingEnabled": true,
@@ -1163,6 +1163,15 @@
         "faviconPath": null,
         "projectIcon": null,
         "title": "like-a-king"
+      },
+      "settings": {}
+    },
+    {
+      "workspace_root": "~/dev/github.com/voxride/stream-seats",
+      "attributes": {
+        "faviconPath": null,
+        "projectIcon": null,
+        "title": "stream-seats"
       },
       "settings": {}
     },
