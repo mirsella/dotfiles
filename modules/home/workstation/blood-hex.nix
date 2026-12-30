@@ -68,7 +68,8 @@ in
         Type = "exec";
         ExecStartPre = [
           (lib.getExe firstRun)
-          "${settings} start"
+          # Dictation must start even if syncing hangs or fails.
+          "-${pkgs.coreutils}/bin/timeout 20 ${settings} start"
         ];
         # On Wayland it reads shortcuts from /dev/input, which needs the input
         # group. The user manager lingers across logins, so it gains a new group

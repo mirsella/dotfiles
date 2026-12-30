@@ -10,18 +10,47 @@ recipients = [
 	"age1pq1qwmepcjuefm0qrpfwust6fmv28zjccvrr65jcsqa6sfsq2qfawqneafjkpnqcu5vnzdwl5p8nfwxxgks8xnatjqdf9n3c7a339p98qwh2nu6h2ln40z8vfcc9emulgaf4gt4rzh43d6d55j2f43f2psq4atfr9dggzgtgf6e6hucyakmty7uez0ddqte67gxvx3pkf35sfnthjwwsl8a7vtlm8mx4hdtqhacqw9a9dez7jr9ztu3pvnqxy2wdvgh9jnvswud6468w59cvfqpyd9xu3mlatzhascua428w2xc39hhawhfzanyuwarns6gplxqc7au5amel9yx6cpn50ufdn3059td9gwxjekyzhdxdz5xqqdqjs0q6kzrkv490y645wt4slj8ndw3klx7nkdtjvrnzey9d93kjgpxuhz97mreuqwqss0yfxxgylecxkgccz9fqm92rxdcsup2kqyryw54gnqwqp2hw8s9v469rw5d329zytq9ewru403cs2uxyuntm2fupd5h55fufyftx0003j895j85uze5g2m98cxg47jggkvttvx6llptv89p3t6nxt4kqu7wqd8574exey5myyhy2nzu25h47vw5s5rcqmvgfgvj4nh4qrn4ttrkc2f9apyksxc8gyzz5gxgv0rmph9fk5f52kechxtv4v7775sv6v46pczyrmqtrea7yqu0extt5xdn3m66rh9tht5kn0hcs75x79mfg3zm9mmm9rp0nnpljztl62epyxzppy33srfrwez3xennsxmy5l4ejk48x0gg9j7cqx285g4el9qx0w3pxafzgaqzmprhrs96lhjjpf099vraxuk3hn9tggqpe4nvkddzqvy6xhdfc97t947tj2jtlcqnjmuaxmlew9tueuqvqcqty5aq3dqx9yaeja8pvaaldgg4087jpxxf5v2cevvd8zs95n6sfxqfgplnw5578ryr6a6y2emjufrxrsrhxjsapdazn45p4vg24ax5hx0842ay5a0qe9f8c6wzyczmyw2stw5wrd38cgwxu9y4zrmct9q3wajqkqdys29yuyr476xxnlv8twp5kdzxyfdwuy6f9mz68ux3jxfx6xk2mfflpxwzr3fv2cjdzh7amx7hvcnwemy4qk3eck3tf8pmfyyknfr88v3ve5mxgd0m2rc0rgdn8w78axrzqlemsjsrn0yny9860c24rx35583rnqhwvg45zqlq7putq3dx5e4r8hnls0nsse3gwsxpnxy4r6h3330c5amdgkw8s92cf6ny78avf4wy40rwccdyuffdwfmyy4wkhyddxqzvd9g3zy4wqc4snde8ez98f3vvcx4n56agj5mvqcxf2q97zxxjvezwqysgr0e8p6djvnsadr85qwe5h6tkfpvfyhzhefaqd8mtp22gupxy43c4y2qjpxq6568cqj72sca3d0j9nw7vrjt7zx8u60yc8wjx0068fn7gyl8c3nsfdyh7hvfrqjprqal220kf207p7j9xpkvd7wnrh5xfe4ftv4rjs2u3avud46c6xxp6xasjrrysr3qy4y26t45knesheu8nz6udc270j3pltekga0hpyptrc0zx7jje4dwtpc5zpjs82y49wyhnwl8hgs68xqr4uqdc89jqv6kf9jmxu7uxawz2aqt2xmgnrjk6hnyh4vdagz9jtmpkqk29xh5c6z43vvm5pyczvchncfzn2jpy9zq2rfx0jhpsey7se82ktgetje44a2d9hmqp293u2z3sey79wv6u2uenpu48m3v6wa930jdfaxf3q6q6q8j6npcm49ja93ml6yg5jld4qsxssgvpeuaqpzjl7plydfpntlencw88klzyxvytaul7cmdqfwawxya0ljhv24479taf7yn88t2hdtphfy730s0prr8lxwguy5erm6pc",
 	]
 
+# re-add would save files that only the repository changed, from a raced push or
+# a git pull, as if their old content were a local edit. Apply those first, but
+# skip the sync (RE_ADD): capture merges, and there this computer's edits win.
 [hooks.re-add.pre]
 command = "sh"
-args = ["-ec", "if command -v t3-settings >/dev/null 2>&1; then t3-settings capture --if-running; fi; if command -v hex-settings >/dev/null 2>&1; then hex-settings capture --if-present; fi; if command -v blood-hex-settings >/dev/null 2>&1; then blood-hex-settings capture --if-present; fi; if command -v pear-settings >/dev/null 2>&1; then pear-settings capture --if-present; fi"]
+args = ["-ec", '''
+case " $CHEZMOI_ARGS " in *" --dry-run"*|*" -n"*) ;; *)
+	nested() { chezmoi --config "$CHEZMOI_CONFIG_FILE" --source "$CHEZMOI_SOURCE_DIR" --destination "$CHEZMOI_DEST_DIR" "$@"; }
+	status=$(nested status --include files --path-style absolute)
+	printf '%s\n' "$status" | sed -n 's/^ M //p' | while IFS= read -r target; do
+		RE_ADD=1 nested apply --include files "$target" </dev/null
+	done
+esac
+if command -v t3-settings >/dev/null 2>&1; then t3-settings capture --if-running; fi
+if command -v hex-settings >/dev/null 2>&1; then hex-settings capture --if-present; fi
+if command -v blood-hex-settings >/dev/null 2>&1; then blood-hex-settings capture --if-present; fi
+if command -v pear-settings >/dev/null 2>&1; then pear-settings capture --if-present; fi
+''']
 
+# Record what was saved as shared, once the source holds the captured bundles.
 # re-add holds the persistent state lock while post hooks run, so a nested
 # chezmoi using the same state would time out. source-path does not need the
 # state, so point it at a fresh path that never touches the locked file.
 [hooks.re-add.post]
 command = "sh"
-args = ["-ec", "case \" $CHEZMOI_ARGS \" in *\" --dry-run\"*|*\" -n\"*) exit 0;; esac; if command -v t3-settings >/dev/null 2>&1; then target=\"$CHEZMOI_DEST_DIR/.config/t3code/portable-settings.json\"; state=\"${TMPDIR:-/tmp}/chezmoi-re-add-$$.boltdb\"; rm -f \"$state\"; source=$(chezmoi --persistent-state \"$state\" --config \"$CHEZMOI_CONFIG_FILE\" --source \"$CHEZMOI_SOURCE_DIR\" --destination \"$CHEZMOI_DEST_DIR\" source-path \"$target\"); if cmp -s \"$source\" \"$target\"; then t3-settings sync --if-running --no-capture; fi; fi"]
+args = ["-ec", '''
+case " $CHEZMOI_ARGS " in *" --dry-run"*|*" -n"*) exit 0;; esac
+saved() {
+	for bundle; do
+		target="$CHEZMOI_DEST_DIR/.config/$bundle"
+		state="${TMPDIR:-/tmp}/chezmoi-re-add-$$.boltdb"
+		rm -f "$state"
+		source=$(chezmoi --persistent-state "$state" --config "$CHEZMOI_CONFIG_FILE" --source "$CHEZMOI_SOURCE_DIR" --destination "$CHEZMOI_DEST_DIR" source-path "$target") || return
+		cmp -s "$source" "$target" || return
+	done
+}
+if command -v t3-settings >/dev/null 2>&1 && saved t3code/portable-settings.json; then t3-settings sync --if-running --no-capture; fi
+if command -v blood-hex-settings >/dev/null 2>&1 && saved hex/portable-settings.json hex/blood-settings.json; then blood-hex-settings sync --if-present; fi
+''']
 
-{{ $sync := "dry=; case \" $CHEZMOI_ARGS \" in *\" --dry-run\"*|*\" -n\"*) dry=--dry-run;; esac; if command -v t3-settings >/dev/null 2>&1; then t3-settings sync --if-running --no-capture $dry; fi; if command -v hex-settings >/dev/null 2>&1; then hex-settings sync --if-present --no-capture $dry; fi; if command -v blood-hex-settings >/dev/null 2>&1; then blood-hex-settings sync --if-present $dry; fi; if command -v pear-settings >/dev/null 2>&1; then pear-settings sync --if-present --no-capture $dry; fi" -}}
+{{ $sync := "[ -z \"$RE_ADD\" ] || exit 0; dry=; case \" $CHEZMOI_ARGS \" in *\" --dry-run\"*|*\" -n\"*) dry=--dry-run;; esac; if command -v t3-settings >/dev/null 2>&1; then t3-settings sync --if-running --no-capture $dry; fi; if command -v hex-settings >/dev/null 2>&1; then hex-settings sync --if-present --no-capture $dry; fi; if command -v blood-hex-settings >/dev/null 2>&1; then blood-hex-settings sync --if-present $dry; fi; if command -v pear-settings >/dev/null 2>&1; then pear-settings sync --if-present --no-capture $dry; fi" -}}
 [hooks.apply.post]
 command = "sh"
 args = {{ list "-ec" $sync | toJson }}

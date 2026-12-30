@@ -7,6 +7,7 @@
 use crate::{
     hex_settings,
     portable_settings::{self, read_optional, write, xdg},
+    settings_merge::{self, Side},
     util,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -52,9 +53,6 @@ pub enum Operation {
     Sync {
         #[arg(long)]
         dry_run: bool,
-        /// Replace local edits with the bundles.
-        #[arg(long)]
-        force_apply: bool,
         #[arg(long)]
         if_present: bool,
     },
@@ -98,11 +96,7 @@ pub fn run(executable: &Path, action: Operation) -> Result<()> {
             if_present: true, ..
         } if !present => Ok(()),
         Operation::Capture { .. } => capture(executable, &paths),
-        Operation::Sync {
-            dry_run,
-            force_apply,
-            ..
-        } => sync(executable, &paths, dry_run, force_apply),
+        Operation::Sync { dry_run, .. } => sync(executable, &paths, dry_run),
     }
 }
 
@@ -228,18 +222,20 @@ struct Plan {
     /// Local edits that wait for re-add.
     kept: Vec<String>,
     /// Settings that both sides changed, where the shared value replaces this one.
+    /// For a word, the whole local list.
     replaced: Settings,
     /// Words that both sides changed but could not be combined.
     unmerged: Vec<String>,
 }
 
 /// `merge_words` returns the settings for the bundle's words plus this machine's
-/// edits. It runs only when both sides changed their words.
+/// edits, and the entries that both sides changed. It runs only when both sides
+/// changed their words.
 fn plan(
     live: &Settings,
     wanted: &Settings,
     base: &Settings,
-    merge_words: impl Fn() -> Result<Settings>,
+    merge_words: impl Fn() -> Result<(Settings, Vec<String>)>,
 ) -> Plan {
     let mut plan = Plan::default();
     let mut words = None;
@@ -256,7 +252,19 @@ fn plan(
         if !same(key, now, base) {
             if WORDS.contains(&key.as_str()) {
                 match words.get_or_insert_with(&merge_words) {
-                    Ok(words) => value = words.get(key).unwrap_or(value),
+                    Ok((words, overlaps)) => {
+                        value = words.get(key).unwrap_or(value);
+                        for path in overlaps {
+                            let list = if path.starts_with("vocabulary") {
+                                VOCABULARY
+                            } else {
+                                REPLACEMENTS
+                            };
+                            if let Some(old) = live.get(list) {
+                                plan.replaced.insert(path.clone(), old.clone());
+                            }
+                        }
+                    }
                     Err(error) => {
                         eprintln!(
                             "warning: keeping local {key}, because it cannot be merged: {error:#}"
@@ -285,8 +293,8 @@ fn plan_sync(
 ) -> Plan {
     plan(live, wanted, base, || {
         let mut hex = serde_json::from_str(&util::read(&paths.hex)?)?;
-        merge_words(&mut hex, live, base)?;
-        convert(executable, &hex)
+        let overlaps = merge_words(&mut hex, live, base, false)?;
+        Ok((convert(executable, &hex)?, overlaps))
     })
 }
 
@@ -331,7 +339,7 @@ fn names<'a>(keys: impl IntoIterator<Item = &'a String>) -> String {
     keys.join(", ")
 }
 
-fn sync(executable: &Path, paths: &Paths, dry_run: bool, force: bool) -> Result<()> {
+fn sync(executable: &Path, paths: &Paths, dry_run: bool) -> Result<()> {
     let wanted = wanted(executable, paths)?;
     let live = stored(&paths.home)?;
     let old = checkpoint(&paths.home)?;
@@ -339,12 +347,6 @@ fn sync(executable: &Path, paths: &Paths, dry_run: bool, force: bool) -> Result<
     for (key, value) in &wanted {
         if same(key, live.get(key), Some(value)) {
             base.insert(key.clone(), value.clone());
-        } else if force {
-            // Treat the live value as the last shared one, so the bundle replaces it.
-            match live.get(key) {
-                Some(value) => base.insert(key.clone(), value.clone()),
-                None => base.remove(key),
-            };
         }
     }
     let plan = plan_sync(executable, paths, &live, &wanted, &base);
@@ -476,89 +478,134 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
 fn capture_words(executable: &Path, paths: &Paths, live: &Settings, base: &Settings) -> Result<()> {
     let original: Value = serde_json::from_str(&util::read(&paths.hex)?)?;
     let mut hex = original.clone();
-    merge_words(&mut hex, live, base)?;
+    let overlaps = merge_words(&mut hex, live, base, true)?;
     if hex == original {
         return Ok(());
     }
-    let converted = convert(executable, &hex)?;
-    for key in WORDS {
-        ensure!(
-            same(key, converted.get(key), live.get(key)),
-            "Hex's bundle cannot represent the edited {key}"
+    // The bundle may also hold words that never reached this app.
+    let (converted, live, base) = (
+        words(&convert(executable, &hex)?)?,
+        words(live)?,
+        words(base)?,
+    );
+    for name in ["vocabulary", "replacements"] {
+        let entries = |words: &Value| words[name].as_array().cloned().unwrap_or_default();
+        let (converted, base) = (entries(&converted), entries(&base));
+        for entry in entries(&live) {
+            ensure!(
+                base.contains(&entry) || converted.contains(&entry),
+                "Hex's bundle cannot represent {entry}"
+            );
+        }
+    }
+    if !overlaps.is_empty() {
+        eprintln!(
+            "blood-hex-settings: both sides changed {}; took this computer's value",
+            names(&overlaps)
         );
     }
     eprintln!("blood-hex-settings: Capture vocabulary and replacements");
     write(&paths.hex, &hex)
 }
 
-/// Carry only the edited words over, leaving the bundle's other entries as written.
-fn merge_words(hex: &mut Value, live: &Settings, base: &Settings) -> Result<()> {
-    let parse = |settings: &Settings| match settings.get(VOCABULARY) {
-        Some(raw) => terms(raw),
-        None => Ok(Terms::new()),
-    };
-    let (new, old) = (parse(live)?, parse(base)?);
-    let vocabulary = hex["vocabulary"]
-        .as_array_mut()
-        .context("Hex's bundle has no vocabulary")?;
-    let is =
-        |entry: &Value, term: &str| entry.as_str().or_else(|| entry["term"].as_str()) == Some(term);
-    vocabulary.retain(|entry| {
-        !old.keys()
-            .any(|term| !new.contains_key(term) && is(entry, term))
-    });
-    for (term, sounds) in &new {
-        if old.get(term) == Some(sounds) {
-            continue;
-        }
-        let entry = json!({"sounds_like": sounds, "term": term});
-        match vocabulary.iter_mut().find(|entry| is(entry, term)) {
-            Some(existing) => *existing = entry,
-            None => vocabulary.push(entry),
-        }
-    }
-
+/// The app's words in the shape of Hex's bundle.
+fn words(settings: &Settings) -> Result<Value> {
+    let terms = settings
+        .get(VOCABULARY)
+        .map_or_else(|| Ok(Terms::new()), |raw| terms(raw))?;
     // The app stores the rules it derives from vocabulary next to the user's own.
-    let derived = |terms: &Terms, find: &str, output: &str| {
+    let derived = |find: &str, output: &str| {
         terms.get(output).is_some_and(|sounds| {
             let find = find.to_lowercase();
             find == output.to_lowercase() || sounds.iter().any(|s| s.to_lowercase() == find)
         })
     };
-    let rules = |settings: &Settings, terms: &Terms| -> Result<Vec<(String, String)>> {
-        let lines = settings
-            .get(REPLACEMENTS)
-            .map_or("", String::as_str)
-            .lines();
-        let mut rules = Vec::new();
-        for line in lines {
-            let (find, output) = line
-                .split_once("=>")
-                .with_context(|| format!("unexpected replacement rule {line:?}"))?;
-            if !derived(terms, find, output) {
-                rules.push((find.to_owned(), output.to_owned()));
-            }
+    let mut replacements = Vec::new();
+    for line in settings
+        .get(REPLACEMENTS)
+        .map_or("", String::as_str)
+        .lines()
+    {
+        let (find, output) = line
+            .split_once("=>")
+            .with_context(|| format!("unexpected replacement rule {line:?}"))?;
+        if derived(find, output) {
+            continue;
         }
-        Ok(rules)
-    };
-    let (new, old) = (rules(live, &new)?, rules(base, &old)?);
-    let replacements = hex
-        .pointer_mut("/dictation_processing/default_mode/replacements")
-        .and_then(Value::as_array_mut)
-        .context("Hex's bundle has no Global replacements")?;
-    for (find, output) in old.iter().filter(|rule| !new.contains(rule)) {
-        replacements.retain(|r| r["matched_phrase"] != **find || r["output"] != **output);
-    }
-    for (find, output) in new.iter().filter(|rule| !old.contains(rule)) {
         if find.starts_with('~') || find.contains('\\') || output.contains('\\') {
             bail!("Hex has no equivalent for the replacement rule {find:?}");
         }
-        let entry = json!({"matched_phrase": find, "output": output});
-        if !replacements.contains(&entry) {
-            replacements.push(entry);
-        }
+        replacements.push(json!({"matched_phrase": find, "output": output}));
     }
-    Ok(())
+    let vocabulary: Vec<_> = terms
+        .iter()
+        .map(|(term, sounds)| json!({"sounds_like": sounds, "term": term}))
+        .collect();
+    Ok(json!({"vocabulary": vocabulary, "replacements": replacements}))
+}
+
+/// A bundle entry as `words` writes it: a bare term has no other spellings.
+fn normalized(entry: &Value) -> Value {
+    let mut entry = match entry.as_str() {
+        Some(term) => json!({"sounds_like": [], "term": term}),
+        None => entry.clone(),
+    };
+    if let Some(Value::Array(sounds)) = entry.get_mut("sounds_like") {
+        sounds.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        sounds.dedup();
+    }
+    entry
+}
+
+/// Combine the bundle's words with this machine's edits, leaving other entries as
+/// written. Returns the entries that both sides changed.
+fn merge_words(
+    hex: &mut Value,
+    live: &Settings,
+    base: &Settings,
+    live_wins: bool,
+) -> Result<Vec<String>> {
+    const LISTS: [(&str, &str); 2] = [
+        ("vocabulary", "/vocabulary"),
+        (
+            "replacements",
+            "/dictation_processing/default_mode/replacements",
+        ),
+    ];
+    let (live, base) = (words(live)?, words(base)?);
+    let mut overlaps = Vec::new();
+    for (name, pointer) in LISTS {
+        let list = hex
+            .pointer_mut(pointer)
+            .and_then(Value::as_array_mut)
+            .with_context(|| format!("Hex's bundle has no {name}"))?;
+        let written: Vec<_> = list.iter().map(normalized).collect();
+        let bundle = json!({name: written});
+        let base = json!({name: base[name]});
+        let live = json!({name: live[name]});
+        let (local, shared) = (Side::new(&base, &live), Side::new(&base, &bundle));
+        let (winner, other) = if live_wins {
+            (local, shared)
+        } else {
+            (shared, local)
+        };
+        let merged = settings_merge::merge(winner, other, &mut overlaps)
+            .context("merged words are empty")?;
+        let mut merged = merged[name].as_array().cloned().unwrap_or_default();
+        let id = |entry: &Value| entry.get("term").or(entry.get("matched_phrase")).cloned();
+        merged.sort_by_key(|entry| {
+            let known = written.iter().position(|old| id(old) == id(entry));
+            known.unwrap_or(written.len())
+        });
+        *list = merged
+            .into_iter()
+            .map(|entry| {
+                let known = written.iter().position(|old| *old == entry);
+                known.map_or(entry, |index| list[index].clone())
+            })
+            .collect();
+    }
+    Ok(overlaps)
 }
 
 #[cfg(test)]
@@ -613,10 +660,10 @@ mod tests {
             unmerged: vec![],
         };
         assert_eq!(
-            plan(&live, &wanted, &base, || Ok(settings(&[(
-                REPLACEMENTS,
-                merged
-            )]))),
+            plan(&live, &wanted, &base, || Ok((
+                settings(&[(REPLACEMENTS, merged)]),
+                vec![]
+            ))),
             expected
         );
         // Words that cannot be combined stay as they are; the rest still syncs.
@@ -726,7 +773,7 @@ mod tests {
                 {"matched_phrase": "old", "output": "gone"},
             ]}},
         });
-        merge_words(&mut hex, &live, &base)?;
+        merge_words(&mut hex, &live, &base, true)?;
         let expected = json!({
             "vocabulary": ["Nushell", {"sounds_like": ["Blood X"], "term": "Blood Hex"}],
             "dictation_processing": {"default_mode": {"replacements": [
@@ -736,8 +783,31 @@ mod tests {
         });
         assert_eq!(hex, expected);
         // Capturing again before chezmoi keeps the bundle must not duplicate anything.
-        merge_words(&mut hex, &live, &base)?;
+        merge_words(&mut hex, &live, &base, true)?;
         assert_eq!(hex, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_word_edited_on_both_sides_has_one_winner() -> Result<()> {
+        let base = settings(&[(REPLACEMENTS, "a=>base\nkeep=>1")]);
+        let live = settings(&[(REPLACEMENTS, "a=>local\nkeep=>1\nmine=>1")]);
+        let rule = |find: &str, output: &str| json!({"matched_phrase": find, "output": output});
+        for (live_wins, winner) in [(false, "shared"), (true, "local")] {
+            let mut hex = json!({"vocabulary": [], "dictation_processing": {"default_mode": {
+                "replacements": [rule("a", "shared"), rule("keep", "1"), rule("theirs", "1")]}}});
+            let overlaps = merge_words(&mut hex, &live, &base, live_wins)?;
+            assert_eq!(overlaps, ["replacements[a].output"]);
+            assert_eq!(
+                hex["dictation_processing"]["default_mode"]["replacements"],
+                json!([
+                    rule("a", winner),
+                    rule("keep", "1"),
+                    rule("theirs", "1"),
+                    rule("mine", "1")
+                ])
+            );
+        }
         Ok(())
     }
 }

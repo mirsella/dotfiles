@@ -285,11 +285,12 @@ settings combine, and so do vocabulary entries, replacements and T3 projects.
 When both computers changed the same setting:
 
 - `chezmoi apply` and `update` take the shared value, print the setting's name and
-  back up the local one. A word edited on both computers keeps the local version
-  instead.
-- `chezmoi re-add` saves this computer's value. If the other computer pushed first,
-  `scripts/chezmoi-git` rebases and pushes again. `.gitattributes` makes Git
-  combine the files with `host-tools merge-settings`, and the later save wins.
+  back up the local one.
+- `chezmoi re-add` saves this computer's value. It first applies files that only
+  the repository changed, so it cannot save their old content. If the other
+  computer pushed first, `scripts/chezmoi-git` rebases and pushes again.
+  `.gitattributes` makes Git combine the files with `host-tools merge-settings`,
+  and the later save wins.
 
 T3 still stops when its record of the last sync is unreadable, because nothing
 then tells the two sides' edits apart.

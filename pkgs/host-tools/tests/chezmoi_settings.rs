@@ -19,11 +19,15 @@ impl Fixture {
         let fixture = Self {
             root: tempfile::tempdir().unwrap(),
         };
-        for dir in ["source/dot_config/t3code", "home/.config/t3code", "bin"] {
+        for dir in ["source/dot_config/t3code", "source/dot_config/hex", "home/.config/t3code", "bin"] {
             fs::create_dir_all(fixture.path(dir)).unwrap();
         }
         fs::write(fixture.source_bundle(), "repository\n").unwrap();
         fs::write(fixture.path("source/dot_other"), "other\n").unwrap();
+        for bundle in ["portable", "blood"] {
+            let name = format!("source/dot_config/hex/{bundle}-settings.json");
+            fs::write(fixture.path(&name), "{}\n").unwrap();
+        }
         let ignore = option_env!("HOST_TOOLS_TEST_CHEZMOI_IGNORE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -197,8 +201,21 @@ fn re_add_captures_before_saving_to_source() {
     assert_eq!(
         fixture.read("calls.hex"),
         "hex sync --if-present --no-capture\nblood sync --if-present\n\
-         hex capture --if-present\nblood capture --if-present\n"
+         hex capture --if-present\nblood capture --if-present\n\
+         blood sync --if-present\n"
     );
+}
+
+#[test]
+fn re_add_keeps_repository_changes_that_were_never_applied() {
+    let fixture = Fixture::new();
+    fixture.run(&["apply"]);
+    // As after a push that another computer beat, once the commit is rebased.
+    fs::write(fixture.path("source/dot_other"), "other computer\n").unwrap();
+    fixture.run(&["re-add"]);
+    assert_eq!(fixture.read("source/dot_other"), "other computer\n");
+    assert_eq!(fixture.read("home/.other"), "other computer\n");
+    assert_eq!(fixture.read("live"), "captured\n");
 }
 
 #[test]
