@@ -307,10 +307,21 @@ fn apply(executable: &Path, paths: &Paths) -> Result<()> {
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let base = checkpoint(&paths.home)?;
-    let plan = plan_sync(executable, paths, &read_settings(&tx)?, &wanted, &base);
+    let live = read_settings(&tx)?;
+    let plan = plan_sync(executable, paths, &live, &wanted, &base);
+    // Overwriting an unsaved bundle in chezmoi also ends up here, so back up
+    // every value that changes, not only those that both sides edited.
+    let mut previous = plan.replaced.clone();
+    for key in plan.set.keys() {
+        if let Some(value) = live.get(key) {
+            previous.insert(key.clone(), value.clone());
+        }
+    }
+    let backup = paths.home.join("replaced-settings.json");
+    if !previous.is_empty() {
+        write(&backup, &json!(previous))?;
+    }
     if !plan.replaced.is_empty() {
-        let backup = paths.home.join("replaced-settings.json");
-        write(&backup, &json!(plan.replaced))?;
         eprintln!(
             "blood-hex-settings: both sides changed {}; took the shared value. The previous ones are in {}",
             names(plan.replaced.keys()),
@@ -426,13 +437,15 @@ fn ask(socket: &Path, request: &str) -> Result<String> {
     Ok(reply)
 }
 
-/// Leaves the checkpoint alone: until chezmoi keeps the bundles, these are still
-/// local edits. The next sync records them as shared.
+/// Records captured values as shared, even before chezmoi saves the bundles.
+/// Otherwise changing a setting back would look like no local edit at all, and
+/// the captured value would replace it.
 fn capture(executable: &Path, paths: &Paths) -> Result<()> {
     let live = stored(&paths.home)?;
     let base = checkpoint(&paths.home)?;
     let mut blood = blood_bundle(&paths.blood)?;
     let old = blood.clone();
+    let mut shared = base.clone();
     let mut unknown = Vec::new();
     for (key, value) in &live {
         if WORDS.contains(&key.as_str()) || LOCAL.contains(&key.as_str()) {
@@ -443,6 +456,7 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
             unknown.push(key.as_str());
         } else if !same(key, Some(value), base.get(key)) {
             blood.insert(key.clone(), value.clone());
+            shared.insert(key.clone(), value.clone());
         }
     }
     if !unknown.is_empty() {
@@ -456,6 +470,7 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
         eprintln!("blood-hex-settings: Capture");
         write(&paths.blood, &json!(blood))?;
     }
+    save_checkpoint(&paths.home, &base, &shared)?;
     if WORDS
         .iter()
         .all(|key| same(key, live.get(*key), base.get(*key)))
@@ -466,6 +481,13 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
         eprintln!("warning: Blood Hex's vocabulary and replacements stay local: {error:#}");
         return Ok(());
     }
+    let mut with_words = shared.clone();
+    for key in WORDS {
+        if let Some(value) = live.get(key) {
+            with_words.insert(key.to_owned(), value.clone());
+        }
+    }
+    save_checkpoint(&paths.home, &shared, &with_words)?;
     // Otherwise the next Hex capture would restore Hex 3's older words.
     hex_settings::run(portable_settings::Operation::Sync {
         dry_run: false,
@@ -715,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_shares_reviewed_edits_and_stays_local_until_they_are_kept() -> Result<()> {
+    fn capture_shares_reviewed_edits_and_a_later_change_back() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = Paths {
             home: dir.path().to_owned(),
@@ -731,7 +753,6 @@ mod tests {
             &Settings::new(),
             &settings(&[("hud_height", "28"), ("hotkey", "A")]),
         )?;
-        let before = checkpoint(&paths.home)?;
         set(&db, "hud_height", "30")?;
         set(&db, "new_secret", "x")?;
         // Words did not change, so the app must not be asked to convert anything.
@@ -742,7 +763,19 @@ mod tests {
             blood_bundle(&paths.blood)?,
             settings(&[("hud_height", "30")])
         );
-        assert_eq!(checkpoint(&paths.home)?, before);
+        set(&db, "hud_height", "28")?;
+        let kept = plan(
+            &stored(&paths.home)?,
+            &blood_bundle(&paths.blood)?,
+            &checkpoint(&paths.home)?,
+            || unreachable!(),
+        );
+        assert_eq!(kept.set, Settings::new());
+        capture(&unused, &paths)?;
+        assert_eq!(
+            blood_bundle(&paths.blood)?,
+            settings(&[("hud_height", "28")])
+        );
         Ok(())
     }
 

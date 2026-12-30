@@ -268,7 +268,7 @@ Conflicts resolve as described in [Settings edited on two
 computers](#settings-edited-on-two-computers). If syncing fails, the service
 warns in the journal and starts with the local settings.
 `~/.blood-hex/shared-settings.json` keeps the last shared values, and
-`replaced-settings.json` next to it the local values replaced most recently. Each
+`replaced-settings.json` next to it the values that the last sync replaced. Each
 machine keeps its own history, recordings, meetings folder, model path and
 compute device.
 
@@ -293,7 +293,9 @@ When both computers changed the same setting:
   and the later save wins.
 - Every `re-add` updates all the portable files, even if you name only one. If the
   repository then changes an unsaved one, the next `re-add` merges both, using
-  the copy in `~/.local/state/settings-bundles`.
+  the copy in `~/.local/state/settings-bundles`. In that state `chezmoi update`
+  asks about the file; skip it and run a full `chezmoi re-add` first, because
+  "overwrite" also reverts the unsaved edit in the app.
 
 T3 still stops when its record of the last sync is unreadable, because nothing
 then tells the two sides' edits apart.

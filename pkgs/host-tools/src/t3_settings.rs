@@ -2303,6 +2303,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             if skip_when_stopped(if_running, &base_dir, "capture")? {
                 return Ok(());
             }
+            let shared = output.is_none();
             let output = output.unwrap_or(default_bundle);
             let output = capture_destination(&output, &base_dir)?;
             let mut bundle = capture(&policy, &home, &base_dir)?;
@@ -2314,14 +2315,18 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             });
             if let Some(old) = &old {
                 keep_absent_projects(&mut bundle, &old.projects, &home);
+            }
+            let load = load_state(&home);
+            let live = bundle_value(&bundle)?;
+            if let Some(old) = &old {
                 // T3 may have been stopped when Chezmoi wrote this bundle, so
                 // keep its changes that never reached the live settings.
-                if let StateLoad::Present(state) = load_state(&home) {
+                if let StateLoad::Present(state) = &load {
                     let mut overlaps = Vec::new();
                     bundle = merge_sides(
                         Side {
                             base: state.live.as_ref(),
-                            now: Some(&bundle_value(&bundle)?),
+                            now: Some(&live),
                         },
                         Side::new(&state.bundle, &bundle_value(old)?),
                         &mut overlaps,
@@ -2355,6 +2360,18 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
                 );
             } else {
                 println!("Portable bundle already matches live settings; nothing to do");
+            }
+            // Record the live side, not the merge: changing a setting back is then
+            // a live edit, and bundle changes not applied here still count.
+            if shared && !matches!(load, StateLoad::Unusable) {
+                save_state(
+                    &home,
+                    &SyncState {
+                        version: SYNC_STATE_VERSION,
+                        bundle: live.clone(),
+                        live: Some(live),
+                    },
+                )?;
             }
         }
         Operation::Apply { input, dry_run } => {
