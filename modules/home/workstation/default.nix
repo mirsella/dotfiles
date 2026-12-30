@@ -86,6 +86,26 @@
         Restart=always
         RestartSec=1
       '';
+
+      # By default systemd stops the whole app when the kernel OOM-kills any
+      # process in it, so one lost child closed T3 Code. Electron apps move
+      # themselves into a scope, which needs its own drop-in.
+      "systemd/user/app-.service.d/oom-survival.conf".text = ''
+        [Service]
+        OOMPolicy=continue
+      '';
+      "systemd/user/app-.scope.d/oom-survival.conf".text = ''
+        [Scope]
+        OOMPolicy=continue
+      '';
+
+      # Zen's main process holds its GPU buffers, so killing a tab frees none of
+      # them. When Zen loses a process, close all of it: on 2026-12-30 only that
+      # released a leak of about 40 GiB. Same file name, so this replaces the above.
+      "systemd/user/app-zen@.service.d/oom-survival.conf".text = ''
+        [Service]
+        OOMPolicy=stop
+      '';
     }
     // lib.genAttrs [
       "systemd/user/app-org.wezfurlong.wezterm@.service.d/override.conf"

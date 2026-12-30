@@ -452,10 +452,15 @@ Linux inherits OOM scores across fork and exec. The policy resets inherited
 `-900` scores to `+200` when a child runs another executable, so browsers,
 shells and build scripts do not retain their parent's protection. This reserves
 `-900` for the listed interactive executables within this user's processes.
-Home Manager sets
-`OOMPolicy=continue` and `ManagedOOMPreference=avoid` on the Rio/WezTerm
-application templates. An OOM-killed child must not stop the whole terminal;
-oomd prefers other cgroups if monitoring is enabled.
+Home Manager sets `OOMPolicy=continue` on every desktop application, so an
+OOM-killed tab or child process does not close the rest of the app. Rio and
+WezTerm also get `ManagedOOMPreference=avoid`: oomd prefers other cgroups if
+monitoring is enabled.
+
+Zen is the exception and keeps `OOMPolicy=stop`: its main process holds the GPU
+buffers, so a leak there is only freed when the whole browser closes. A memory
+limit on its unit would not help, because the kernel does not count GPU buffers
+against it.
 
 On Arch, the maintenance installer installs the policy. To install just this
 service, without running storage maintenance:
