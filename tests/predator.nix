@@ -317,7 +317,7 @@ assert lib.assertMsg (
   && server.systemd.services.db-backup.requires == [ "postgresql.service" "podman-immich_postgres.service" ]
   && server.systemd.services.ente-db-backup.wants == [ "podman-ente_postgres.service" ]
   && server.systemd.services.ente-db-backup.unitConfig.OnFailure == [ "failure-alert@%n.service" ]
-  && server.systemd.services."failure-alert@".scriptArgs == "%i"
+  && lib.hasSuffix " %i" server.systemd.services."failure-alert@".serviceConfig.ExecStart
   && builtins.elem "ente-db-backup.service" server.systemd.services.sanoid.after
   && server.fileSystems."/srv/backup/recovery".device == "backups/data/recovery"
   && layout.disko.devices.zpool.backups.datasets."data/recovery".mountpoint == "/srv/backup/recovery"
@@ -398,7 +398,7 @@ assert lib.assertMsg (
   && unit.unitConfig.ConditionPathExists == ping.path
   && ping.path == "/run/secrets/healthchecks-nixos-upgrade"
   && ping.key == "nixos-upgrade"
-) "Predator upgrades must wait for idle and report only a successful live switch";
+) "Predator upgrades must wait for idle, email failures and keep their state and ping secret";
 assert lib.assertMsg (
   lib.all (change:
     let updated = (flake.nixosConfigurations.predator.extendModules {

@@ -44,7 +44,7 @@ On boot and each system switch, `camofox-launch-check.service` starts a
 second copy of the installed browser with a private network and a disposable
 profile. It copies the engine cache with symlinks intact so a stale link can
 fail the check. It opens a blank tab, waits for VNC, saves the test profile
-and stops. A failure emails the service log. The live browser stays on demand.
+and stops. A failure emails the reason. The live browser stays on demand.
 
 The nightly upgrade overrides the Hermes inputs and `immich-pins` for one
 build, leaving Git and `flake.lock` alone. A Hermes revision change requires a verified
@@ -89,11 +89,13 @@ must start in an idle slot before 06:00. It usually takes under 30 minutes, but
 large rebuilds have taken over two hours, so a late one can miss activation,
 which waits for an idle slot from 04:00 to 08:00. Each check also needs 30 GiB
 free on root. Without an idle slot, before or after the build, the run skips
-the day. Too little free space skips it before the build and fails it after.
+the day. Too little free space fails it.
 `/nix/var/nix/gcroots/predator-upgrade` keeps a build that wasn't activated,
 so the next run can reuse it. The idle check runs before the build, after the
-build, and again after each pre-switch backup. A failed run, but not a
-skipped one, emails its recent log through `failure-alert@`.
+build, and again after each pre-switch backup. A failed run emails the cause
+through `failure-alert@`. Skipped nights email only every third one since the
+last upgrade, with what kept Predator busy; the count is in
+`/var/lib/predator-upgrade/skipped.json`.
 The upgrade runs `nix store gc` after a successful switch. If the build
 leaves less than 30 GiB free, it also collects before the activation check
 while the result link protects the new system. Only the existing midnight
@@ -105,12 +107,12 @@ the nightly input refresh does not advance this source pin. Check for active
 streams before manual switches too. Caddy can wait for a new listener, but
 cannot resume a partially delivered response. A new kernel or initrd takes
 effect on the next manual boot.
-The upgrade pings its own Healthchecks.io check only after a successful
-switch. Until the dedicated ping URL is installed from the `nixos-upgrade`
+The upgrade pings its own Healthchecks.io check after a successful switch and
+after a skipped night, so that check covers nights when it failed or never ran.
+Until the dedicated ping URL is installed from the `nixos-upgrade`
 key in `secrets/predator-upgrade-healthchecks.yaml` (SOPS-encrypted), the job
 does not run. Set the check to a one-day period with two days and six hours
-of grace. It then emails once after three nights without a successful upgrade,
-when the third night's window has closed. Skipped or failed runs send no ping.
+of grace, so it emails once after three nights without a ping.
 Before a manual Predator deployment, stop `nixos-upgrade.timer` and wait
 for any queued or running `nixos-upgrade.service` to finish. Otherwise a
 build already in progress could switch the server back to its older source.

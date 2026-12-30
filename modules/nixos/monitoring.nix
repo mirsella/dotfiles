@@ -20,22 +20,23 @@ let
     inherit device;
     options = "${flags} -s (S/../.././12|L/../../7/${longHour})";
   };
-  # SMART and ZED share the Cloudflare Email Sending token with Nextcloud, Ente and Beszel.
-  mail = pkgs.writeShellApplication {
-    name = "storage-mail";
-    text = ''
-      exec ${pkgs.host-tools}/bin/host-tools storage-mail \
-        ${lib.escapeShellArg config.sops.secrets.cloudflare-email.path} \
-        ${lib.escapeShellArg recipient} "$@"
-    '';
+  # Alerts share the Cloudflare Email Sending token with Nextcloud, Ente and Beszel.
+  alertArgs = command: [
+    (lib.getExe pkgs.host-tools)
+    command
+    config.sops.secrets.cloudflare-email.path
+    recipient
+  ];
+  zedAlert = pkgs.writeShellApplication {
+    name = "zed-alert";
+    text = ''exec ${lib.escapeShellArgs (alertArgs "zed-alert")} "$@"'';
   };
-  alert = pkgs.writeShellApplication {
-    name = "smartd-mail-alert";
-    text = ''
-      exec ${pkgs.host-tools}/bin/host-tools smart-alert \
-        ${lib.escapeShellArg config.sops.secrets.cloudflare-email.path} \
-        ${lib.escapeShellArg recipient}
-    '';
+  smartAlert = pkgs.writeShellApplication {
+    name = "smart-alert";
+    text = "exec ${lib.escapeShellArgs (
+      alertArgs "smart-alert"
+      ++ lib.mapAttrsToList (name: device: "${name}=${device}") (physical.ssds // physical.hdds)
+    )}";
   };
   capacityConfig = {
     zfs = "${config.boot.zfs.package}/bin/zfs";
@@ -74,7 +75,7 @@ in
     notifications.mail.enable = false;
     # Avoid toggling vendor-specific offline collection.
     # Missing data disks must not stop health monitoring of available disks.
-    defaults.monitored = "-a -d sat -d removable -S on -m <nomailer> -M daily -M exec ${lib.getExe alert}";
+    defaults.monitored = "-a -d sat -d removable -S on -m <nomailer> -M daily -M exec ${lib.getExe smartAlert}";
     devices = [
       # The Hynix raw counters can change while their normalized values stay
       # at 100. Log reserve usage; mail on new errors or retired blocks.
@@ -97,21 +98,16 @@ in
       RestartSec = "1min";
     };
   };
-  # Add "failure-alert@%n.service" to a unit's OnFailure to email its recent log.
+  # Add "failure-alert@%n.service" to a unit's OnFailure to email why it failed.
   systemd.services."failure-alert@" = {
     description = "Email the failure of %i";
     wants = [ "network-online.target" ];
     after = [ "network-online.target" "sops-install-secrets.service" ];
     path = [ config.systemd.package ];
-    serviceConfig.Type = "oneshot";
-    scriptArgs = "%i";
-    script = ''
-      {
-        echo "$1 failed on Predator. Recent log:"
-        echo
-        journalctl --unit="$1" --lines=40 --no-pager --output=short-iso
-      } | ${lib.getExe mail} "Predator: $1 failed"
-    '';
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${lib.escapeShellArgs (alertArgs "failure-alert")} %i";
+    };
   };
   systemd.services.zfs-capacity-alerts = {
     description = "Email root filesystem and ZFS pool capacity warnings";
@@ -145,7 +141,7 @@ in
     enableMail = false;
     settings = {
       ZED_EMAIL_ADDR = [ recipient ];
-      ZED_EMAIL_PROG = lib.getExe mail;
+      ZED_EMAIL_PROG = lib.getExe zedAlert;
       ZED_EMAIL_OPTS = "'@SUBJECT@'";
       ZED_NOTIFY_DATA = true;
       ZED_NOTIFY_INTERVAL_SECS = 3600;

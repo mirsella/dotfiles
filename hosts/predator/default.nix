@@ -192,7 +192,7 @@
     '';
     unitConfig = {
       ConditionPathExists = config.sops.secrets.healthchecks-nixos-upgrade.path;
-      # Finding no idle slot skips the run, so only real failures email.
+      # A night without an idle slot is skipped, not failed.
       OnFailure = [ "failure-alert@%n.service" ];
     };
     serviceConfig = {

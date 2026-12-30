@@ -197,7 +197,6 @@ fn level(usage: Usage, previous: Level, warning: u8, critical: u8) -> Level {
 
 fn check(
     config: &Config,
-    host: &str,
     target: &str,
     usage: Usage,
     previous: Alert,
@@ -229,21 +228,14 @@ fn check(
         }
     });
     if next > previous.level || due {
-        let summary = format!("{host}: {target} capacity {next:?}");
-        let details = if target == ROOT_FILESYSTEM {
-            "Automatic upgrades require at least 30 GiB available on /."
-        } else {
-            "Usage includes all child datasets, snapshots and reservations."
-        };
-        let body = format!(
-            "{}\n\n{}\n\
-             {details} \
-             Alert levels clear five percentage points below their threshold.\n\
-             Free space or review retention before storage fills. \
-             This monitor never deletes data or changes retention.",
-            usage.description(target),
-            thresholds.description(),
+        let summary = format!(
+            "Predator: {target} is {}% full ({next:?})",
+            usage.basis_points() / 100
         );
+        let mut body = format!("{:.0} GB left.", usage.available as f64 / 1e9);
+        if target == ROOT_FILESYSTEM {
+            body.push_str(" Nightly upgrades need 32 GB.");
+        }
         send(&summary, &body)?;
         result.last_sent = Some(now);
     }
@@ -285,7 +277,6 @@ pub fn run(config: &Path, test: bool) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
         Err(error) => return Err(error.into()),
     };
-    let host = util::read("/proc/sys/kernel/hostname")?.trim().to_owned();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut report = Vec::new();
     let targets = config
@@ -318,15 +309,9 @@ pub fn run(config: &Path, test: bool) -> Result<()> {
             return Ok(());
         }
         let previous = state.targets.get(target).copied().unwrap_or_default();
-        let next = check(
-            &config,
-            &host,
-            target,
-            usage,
-            previous,
-            now,
-            |subject, body| monitoring::mail(&config.key_file, &config.recipient, subject, body),
-        )?;
+        let next = check(&config, target, usage, previous, now, |subject, body| {
+            monitoring::mail(&config.key_file, &config.recipient, subject, body)
+        })?;
         if state.targets.get(target) != Some(&next) {
             let mut updated = state.clone();
             updated.targets.insert(target.to_owned(), next);
@@ -339,14 +324,8 @@ pub fn run(config: &Path, test: bool) -> Result<()> {
         monitoring::mail(
             &config.key_file,
             &config.recipient,
-            &format!("{host}: storage capacity alert delivery test"),
-            &format!(
-                "Capacity alert delivery test.\n\n{}\n\n\
-                Checked every five minutes; \
-                persistent alerts repeat every {} hours. Test did not change alert state.",
-                report.join("\n\n"),
-                config.reminder_hours
-            ),
+            "Predator: storage capacity test",
+            &report.join("\n\n"),
         )?;
     }
     Ok(())
@@ -439,42 +418,37 @@ mod tests {
         assert_eq!(root.available, 30 * 4096);
         let warning = check(
             &c,
-            "host",
             ROOT_FILESYSTEM,
             root,
             Alert::default(),
             100,
             |subject, body| {
-                assert!(subject.contains("root filesystem (/) capacity Warning"));
-                assert!(body.contains("Warning threshold: 70%; critical threshold: 90%."));
+                assert_eq!(
+                    subject,
+                    "Predator: root filesystem (/) is 70% full (Warning)"
+                );
+                assert!(body.contains("upgrades need 32 GB"));
                 Ok(())
             },
         )?;
         assert_eq!(warning.level, Level::Warning);
         assert_eq!(
-            check(&c, "host", "tank", root, Alert::default(), 100, |_, _| {
+            check(&c, "tank", root, Alert::default(), 100, |_, _| {
                 panic!("root threshold applied to tank")
             })?
             .level,
             Level::Normal
         );
         assert_eq!(
-            check(
-                &c,
-                "host",
-                ROOT_FILESYSTEM,
-                usage(89),
-                warning,
-                200,
-                |_, _| { panic!("warning escalated before 90%") }
-            )?
+            check(&c, ROOT_FILESYSTEM, usage(89), warning, 200, |_, _| {
+                panic!("warning escalated before 90%")
+            })?
             .level,
             Level::Warning
         );
         assert_eq!(
             check(
                 &c,
-                "host",
                 ROOT_FILESYSTEM,
                 usage(90),
                 warning,
@@ -494,57 +468,33 @@ mod tests {
         let c = config();
         let first = check(
             &c,
-            "host",
             "backups",
             usage(75),
             Alert::default(),
             100,
-            |subject, body| {
+            |subject, _| {
                 assert!(subject.contains("Warning"));
-                assert!(body.contains("snapshots"));
                 Ok(())
             },
         )?;
         assert_eq!(first.last_sent, Some(100));
-        let unchanged = check(&c, "host", "backups", usage(76), first, 200, |_, _| {
+        let unchanged = check(&c, "backups", usage(76), first, 200, |_, _| {
             panic!("duplicate warning")
         })?;
         assert_eq!(unchanged, first);
-        let escalated = check(
-            &c,
-            "host",
-            "backups",
-            usage(80),
-            unchanged,
-            300,
-            |subject, _| {
-                assert!(subject.contains("Critical"));
-                Ok(())
-            },
-        )?;
-        let reminded = check(
-            &c,
-            "host",
-            "backups",
-            usage(81),
-            escalated,
-            300 + 86400,
-            |_, _| Ok(()),
-        )?;
+        let escalated = check(&c, "backups", usage(80), unchanged, 300, |subject, _| {
+            assert!(subject.contains("Critical"));
+            Ok(())
+        })?;
+        let reminded = check(&c, "backups", usage(81), escalated, 300 + 86400, |_, _| {
+            Ok(())
+        })?;
         assert_eq!(reminded.last_sent, Some(86700));
-        let clear = check(&c, "host", "backups", usage(69), reminded, 86800, |_, _| {
+        let clear = check(&c, "backups", usage(69), reminded, 86800, |_, _| {
             panic!("recovery spam")
         })?;
         assert_eq!(clear.level, Level::Normal);
-        check(
-            &c,
-            "host",
-            "backups",
-            usage(75),
-            clear,
-            86900,
-            |_, _| Ok(()),
-        )?;
+        check(&c, "backups", usage(75), clear, 86900, |_, _| Ok(()))?;
         Ok(())
     }
     #[test]
@@ -553,7 +503,6 @@ mod tests {
         assert!(
             check(
                 &config(),
-                "host",
                 "backups",
                 usage(80),
                 previous,
@@ -576,7 +525,6 @@ mod tests {
             ensure!(pool != "backups", "pool unavailable");
             let next = check(
                 &c,
-                "host",
                 pool,
                 usage(80),
                 state.targets.get(pool).copied().unwrap_or_default(),
@@ -595,7 +543,7 @@ mod tests {
                 .to_string()
                 .contains("backups: pool unavailable")
         );
-        assert_eq!(messages, ["host: fast capacity Critical"]);
+        assert_eq!(messages, ["Predator: fast is 80% full (Critical)"]);
         assert!(!state.targets.contains_key("backups"));
         assert_eq!(state.targets["fast"].last_sent, Some(100));
     }
@@ -616,7 +564,6 @@ mod tests {
         };
         let refreshed = check(
             &config(),
-            "host",
             "backups",
             usage(76),
             previous,

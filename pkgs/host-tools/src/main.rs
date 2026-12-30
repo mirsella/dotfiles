@@ -13,6 +13,8 @@ mod claude_hook;
 mod cliproxy;
 mod codex_plugin;
 mod deploy_plan;
+mod disk_mail;
+mod failure_alert;
 mod fan_control;
 mod hardware;
 mod hermes;
@@ -240,14 +242,24 @@ enum Commands {
         smtp_token_file: PathBuf,
         recipient: String,
     },
-    StorageMail {
+    /// Email why a unit failed, from its OnFailure= service.
+    FailureAlert {
+        key_file: PathBuf,
+        recipient: String,
+        unit: String,
+    },
+    /// Email a ZED event. ZED describes it in ZEVENT_* and pipes in a full report.
+    ZedAlert {
         key_file: PathBuf,
         recipient: String,
         subject: String,
     },
+    /// Email a smartd warning, which smartd describes in SMARTD_*.
     SmartAlert {
         key_file: PathBuf,
         recipient: String,
+        /// Monitored disks as NAME=DEVICE.
+        disks: Vec<String>,
     },
     /// Email warning/critical ZFS pool capacity alerts without pruning data.
     ZfsCapacity {
@@ -412,12 +424,16 @@ fn run() -> Result<()> {
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
         Commands::PredatorUpgradeReady { user } => {
-            // The unit's ExecCondition skips the run on a failed exit.
-            anyhow::ensure!(
-                predator_upgrade::wait_until_idle(&user, predator_upgrade::BUILD)?,
-                "the upgrade cannot start today"
-            );
-            Ok(())
+            // The unit's ExecCondition skips the run on 1 and fails it on 255.
+            let code = match predator_upgrade::ready(&user) {
+                Ok(true) => return Ok(()),
+                Ok(false) => 1,
+                Err(error) => {
+                    eprintln!("host-tools: {error:#}");
+                    255
+                }
+            };
+            std::process::exit(code)
         }
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::RetireImages { apply, pins } => retire_images::run(&pins, apply),
@@ -443,25 +459,21 @@ fn run() -> Result<()> {
             smtp_token_file,
             recipient,
         } => setup::beszel(&password_file, &smtp_token_file, &recipient),
-        Commands::StorageMail {
+        Commands::FailureAlert {
+            key_file,
+            recipient,
+            unit,
+        } => failure_alert::run(&key_file, &recipient, &unit),
+        Commands::ZedAlert {
             key_file,
             recipient,
             subject,
-        } => monitoring::mail(
-            &key_file,
-            &recipient,
-            &subject,
-            &std::io::read_to_string(std::io::stdin())?,
-        ),
+        } => disk_mail::zed(&key_file, &recipient, &subject),
         Commands::SmartAlert {
             key_file,
             recipient,
-        } => monitoring::mail(
-            &key_file,
-            &recipient,
-            &std::env::var("SMARTD_SUBJECT")?,
-            &std::env::var("SMARTD_FULLMESSAGE")?,
-        ),
+            disks,
+        } => disk_mail::smart(&key_file, &recipient, &disks),
         Commands::ZfsCapacity { config, test } => zfs_capacity::run(&config, test),
         Commands::Backup { config } => backup::run(&config),
         Commands::Sweep { list, command } => sweep::run(command, list),

@@ -6,12 +6,15 @@ use crate::{
     update_immich::{self, Pins},
     util,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{Local, Timelike};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs,
+    io::{BufRead as _, BufReader},
     path::Path,
+    process::{Command, Stdio},
     thread,
     time::{Duration, SystemTime},
 };
@@ -133,11 +136,7 @@ fn cliproxy_quiet(dir: &Path, now: SystemTime) -> Result<()> {
     if let Some(last) = last {
         // A timestamp in the future counts as current use.
         let age = now.duration_since(last).unwrap_or_default();
-        ensure!(
-            age >= CLIPROXY_QUIET,
-            "CLIProxy served a request {}s ago",
-            age.as_secs()
-        );
+        ensure!(age >= CLIPROXY_QUIET, "last request {}s ago", age.as_secs());
     }
     Ok(())
 }
@@ -152,34 +151,40 @@ fn clients_quiet(output: &str) -> Result<()> {
         let tx = fields.next();
         let local = fields.next().context("missing local socket address")?;
         let (_, port) = local.rsplit_once(':').context("missing local port")?;
-        ensure!(port != "22", "SSH client connected");
-        ensure!(
-            matches!(port, "80" | "443" | "4096" | "14096"),
-            "unexpected client port: {port}"
-        );
-        ensure!(
-            rx == Some("0") && tx == Some("0"),
-            "web traffic queued on port {port}"
-        );
-        for key in ["lastsnd:", "lastrcv:"] {
-            let age = fields
-                .clone()
-                .find_map(|field| field.strip_prefix(key))
-                .context("missing web socket activity time")?
-                .parse::<u64>()?;
-            ensure!(age >= 10_000, "web traffic on port {port} {age}ms ago");
-        }
+        ensure!(port != "22", "an SSH client was connected");
+        let quiet = || -> Result<()> {
+            ensure!(
+                matches!(port, "80" | "443" | "4096" | "14096"),
+                "unexpected client port: {port}"
+            );
+            ensure!(
+                rx == Some("0") && tx == Some("0"),
+                "traffic queued on port {port}"
+            );
+            for key in ["lastsnd:", "lastrcv:"] {
+                let age = fields
+                    .clone()
+                    .find_map(|field| field.strip_prefix(key))
+                    .context("missing web socket activity time")?
+                    .parse::<u64>()?;
+                ensure!(age >= 10_000, "traffic on port {port} {age}ms ago");
+            }
+            Ok(())
+        };
+        quiet().context("a web client was active")?;
     }
     Ok(())
 }
 
+/// Fails while the host is in use. The outermost message names the reason for
+/// the operator's email, so keep numbers and command output in its causes.
 fn check_idle(user: &str) -> Result<()> {
     ensure!(
         !has_login(
             &capture("loginctl", &["list-sessions", "--json=short"])?,
             session_state
         )?,
-        "a user is logged in"
+        "someone was logged in"
     );
     // Direct SSH and public web connections. Remote CLIProxy clients arrive
     // through Caddy on 443, which holds its own idle connections to :8317, so
@@ -194,13 +199,15 @@ fn check_idle(user: &str) -> Result<()> {
         ],
     )?;
     clients_quiet(&connections)?;
-    cliproxy_quiet(Path::new(CLIPROXY_STATE), SystemTime::now())?;
+    cliproxy_quiet(Path::new(CLIPROXY_STATE), SystemTime::now()).context("CLIProxy was in use")?;
     let load: f64 = util::read("/proc/loadavg")?
         .split_whitespace()
         .next()
         .context("missing one-minute load average")?
         .parse()?;
-    ensure!((0.0..=1.0).contains(&load), "host load is {load:.2}");
+    if !(0.0..=1.0).contains(&load) {
+        return Err(anyhow!("load {load:.2}").context("the processor was busy"));
+    }
     let units = capture(
         "systemctl",
         &[
@@ -218,15 +225,15 @@ fn check_idle(user: &str) -> Result<()> {
     )?;
     ensure!(
         units.trim().is_empty(),
-        "backup or maintenance services are active"
+        "a backup or maintenance job was running"
     );
     ensure!(
         capture("zpool", &["status", "-x"])?.trim() == "all pools are healthy",
-        "ZFS pools are not healthy"
+        "a ZFS pool was not healthy"
     );
     ensure!(
         !capture("zpool", &["status"])?.contains(" in progress"),
-        "a ZFS scan or trim is running"
+        "a ZFS scan or trim was running"
     );
     capture(
         "runuser",
@@ -236,13 +243,14 @@ fn check_idle(user: &str) -> Result<()> {
             "--",
             "/run/current-system/sw/bin/hermes-maintenance-idle",
         ],
-    )?;
+    )
+    .context("Hermes was working")?;
     Ok(())
 }
 
 /// Local wall-clock hours in which a phase may start.
 #[derive(Clone, Copy)]
-pub struct Window {
+struct Window {
     phase: &'static str,
     start: u32,
     end: u32,
@@ -250,7 +258,7 @@ pub struct Window {
 
 /// A build usually takes under 30 minutes, but large rebuilds have taken over
 /// two hours. One that starts late may miss the activation window.
-pub const BUILD: Window = Window {
+const BUILD: Window = Window {
     phase: "build",
     start: 1,
     end: 6,
@@ -277,8 +285,17 @@ fn collect_unused() -> Result<()> {
     util::run("nix", &["store", "gc"]).context("collect unused Nix build inputs")
 }
 
-/// Whether the host went idle before `window` closed.
-pub fn wait_until_idle(user: &str, window: Window) -> Result<bool> {
+/// What kept the host busy, with the number of checks that found it.
+type Blockers = BTreeMap<String, u32>;
+
+enum Slot {
+    Idle,
+    Missed(Blockers),
+}
+
+/// Waits for an idle host until `window` closes.
+fn wait_until_idle(user: &str, window: Window) -> Result<Slot> {
+    let mut blockers = Blockers::new();
     while let Some(open) = window.open(Local::now().hour()) {
         if open {
             let bytes = root_free()?;
@@ -288,9 +305,12 @@ pub fn wait_until_idle(user: &str, window: Window) -> Result<bool> {
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             match check_idle(user) {
-                Ok(()) if window.open(Local::now().hour()).is_some() => return Ok(true),
+                Ok(()) if window.open(Local::now().hour()).is_some() => return Ok(Slot::Idle),
                 Ok(()) => break,
-                Err(error) => eprintln!("Predator {} deferred: {error:#}", window.phase),
+                Err(error) => {
+                    eprintln!("Predator {} deferred: {error:#}", window.phase);
+                    *blockers.entry(error.to_string()).or_default() += 1;
+                }
             }
         }
         thread::sleep(RECHECK);
@@ -299,7 +319,95 @@ pub fn wait_until_idle(user: &str, window: Window) -> Result<bool> {
         "No verified idle slot for the {} before {:02}:00; skipping it today",
         window.phase, window.end
     );
-    Ok(false)
+    Ok(Slot::Missed(blockers))
+}
+
+/// Whether tonight's build can start.
+pub fn ready(user: &str) -> Result<bool> {
+    match wait_until_idle(user, BUILD)? {
+        Slot::Idle => Ok(true),
+        Slot::Missed(blockers) => {
+            skip(&blockers)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Ends a night whose host never went idle. The run itself worked, so it still
+/// pings Healthchecks, which only reports nights without a run.
+fn skip(blockers: &Blockers) -> Result<()> {
+    notices::skipped(blockers)?;
+    ping()
+}
+
+fn ping() -> Result<()> {
+    util::run(
+        "systemctl",
+        &[
+            "start",
+            "--no-block",
+            "healthchecks-ping@nixos-upgrade.service",
+        ],
+    )
+}
+
+/// Runs Nix with its log in the journal. The error gives the cause, not the
+/// exit status, because it ends up in an email.
+fn nix(args: &[&str]) -> Result<()> {
+    let mut child = Command::new("nix")
+        .args(args)
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start nix")?;
+    let mut log = Vec::new();
+    for line in BufReader::new(child.stderr.take().context("nix stderr missing")?).split(b'\n') {
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        eprintln!("{line}");
+        log.push(line);
+    }
+    let status = child.wait()?;
+    ensure!(
+        status.success(),
+        "{}",
+        nix_error(&log).unwrap_or_else(|| format!("nix exited {status}"))
+    );
+    Ok(())
+}
+
+/// The first build that failed by itself, with the line of its log that says
+/// why, or else Nix's last error.
+fn nix_error(log: &[String]) -> Option<String> {
+    let broken = log.iter().enumerate().find_map(|(index, line)| {
+        let path = line
+            .strip_prefix("error: Cannot build '")?
+            .strip_suffix(".drv'.")?;
+        let reason = log.get(index + 1)?.trim().strip_prefix("Reason: ")?;
+        // Skip the hash in /nix/store/<hash>-<name>.
+        let (_, name) = path.split_once('-')?;
+        (!reason.contains("dependency failed") && !reason.contains("dependencies failed"))
+            .then_some((index, name, reason))
+    });
+    let Some((index, name, reason)) = broken else {
+        return log
+            .iter()
+            .filter_map(|line| line.trim().strip_prefix("error: "))
+            .next_back()
+            .map(str::to_owned);
+    };
+    let output: Vec<_> = log[index + 1..]
+        .iter()
+        .take_while(|line| !line.starts_with("error: "))
+        .filter_map(|line| line.trim_start().strip_prefix("> "))
+        .collect();
+    let detail = output
+        .iter()
+        .rfind(|line| {
+            let line = line.to_lowercase();
+            line.contains("error") || line.contains("fail")
+        })
+        .or(output.last())
+        .unwrap_or(&reason);
+    Some(format!("{name} did not build: {detail}"))
 }
 
 // A release can pass the notes check but fail to fetch or apply local patches.
@@ -324,9 +432,8 @@ fn build_with_hermes(
     Ok(())
 }
 
-/// Returns without a Healthchecks ping when the host is too busy to activate
-/// the build. The next run reuses it, and Healthchecks emails after three
-/// nights without a ping, so only real failures fail the unit.
+/// A host too busy to activate the build skips the night, and the next run
+/// reuses that build. Only real failures fail the unit.
 pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     let (source, host) = flake
         .rsplit_once('#')
@@ -379,7 +486,7 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
             CANDIDATE,
             &target,
         ]);
-        util::run("nix", &args)
+        nix(&args)
     })?;
     let patch = notices::select(HERMES, &current.tag, hermes);
     let release = patch.as_deref().unwrap_or(&current.tag);
@@ -398,14 +505,14 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         eprintln!("Build crossed the root free-space floor; collecting before the idle check");
         collect_unused()?;
     }
-    if !wait_until_idle(user, ACTIVATION).context("wait to activate the build")? {
-        return Ok(());
+    if let Slot::Missed(blockers) = wait_until_idle(user, ACTIVATION)? {
+        return skip(&blockers);
     }
     if patch.is_some() {
         eprintln!("Hermes revision changed; backing up and verifying its state before activation");
         util::run("systemctl", &["start", "hermes-backup.service"])?;
-        if !wait_until_idle(user, ACTIVATION).context("wait after the Hermes backup")? {
-            return Ok(());
+        if let Slot::Missed(blockers) = wait_until_idle(user, ACTIVATION)? {
+            return skip(&blockers);
         }
     }
     if active != planned {
@@ -414,8 +521,8 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
             planned.version
         );
         update_immich::backup()?;
-        if !wait_until_idle(user, ACTIVATION).context("wait after the database backup")? {
-            return Ok(());
+        if let Slot::Missed(blockers) = wait_until_idle(user, ACTIVATION)? {
+            return skip(&blockers);
         }
         active.verify_live()?;
     }
@@ -433,14 +540,8 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     // The system profile now holds this build.
     fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
     collect_unused()?;
-    util::run(
-        "systemctl",
-        &[
-            "start",
-            "--no-block",
-            "healthchecks-ping@nixos-upgrade.service",
-        ],
-    )
+    notices::upgraded()?;
+    ping()
 }
 
 #[cfg(test)]
@@ -519,6 +620,30 @@ mod tests {
         let renamed = metadata.replace("\"sleev-offline\":", "\"offline\":");
         assert!(refreshed_inputs(&renamed).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn nix_errors_name_the_cause_not_the_cascade() {
+        let error =
+            |log: &str| nix_error(&log.lines().map(str::to_owned).collect::<Vec<_>>()).unwrap();
+        let build = "\
+error: Cannot build '/nix/store/1k4gdxw9vc0ca15c17836lalji8nsnf9-hermes-agent-1.0.6.drv'.
+       Reason: builder failed with exit code 1.
+       Last 3 log lines:
+       > patching file providers/plugin_reload.py
+       > 1 out of 2 hunks FAILED
+       > patching file terminal_backends/local_env_policy.py
+       For full logs, run:
+error: Cannot build '/nix/store/dcgv31c3zdlj062sk2wyx2ckyl59lh1a-hermes-agent-env.drv'.
+       Reason: 1 dependency failed.";
+        assert_eq!(
+            error(build),
+            "hermes-agent-1.0.6 did not build: 1 out of 2 hunks FAILED"
+        );
+        assert_eq!(
+            error("error:\n   … while fetching the input\n   error: cannot read file from tarball"),
+            "cannot read file from tarball"
+        );
     }
 
     #[test]
