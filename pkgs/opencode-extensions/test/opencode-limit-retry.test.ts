@@ -15,7 +15,7 @@ let root: string;
 // T3's data directory, holding its state database.
 let base: string;
 let state: string;
-// Where the fake T3 CLI logs its calls and reads its answers.
+// Where the fake T3 CLI logs its calls and reads how to behave.
 let fake: string;
 // Stand in for `t3 serve` and the process launcher it runs, the parent of the OpenCode server T3 starts.
 let t3: ChildProcess;
@@ -56,9 +56,6 @@ beforeAll(async () => {
     `#!${Bun.which("bash")}
 echo "$*" >> "$FAKE_T3/calls"
 case "$2" in
-  show)
-    if [ -e "$FAKE_T3/show-fail" ]; then rm "$FAKE_T3/show-fail"; exit 1; fi
-    cat "$FAKE_T3/show.json" ;;
   send)
     # Hangs once, with a child in its process group and one that left it, both holding its output open.
     if [ -e "$FAKE_T3/send-hang" ]; then
@@ -73,8 +70,11 @@ esac
   );
   await chmod(cli, 0o755);
   await mkdir(join(base, "userdata"), { recursive: true });
-  const db = new Database(join(base, "userdata/statev2.sqlite"));
+  const db = new Database(database());
   db.run("create table orchestration_v2_projection_provider_threads (provider_thread_id text primary key, thread_id text, payload_json text not null)");
+  db.run("create table orchestration_v2_projection_threads (thread_id text primary key, archived_at text, deleted_at text, payload_json text not null)");
+  db.run("create table orchestration_v2_projection_runs (run_id text primary key, thread_id text not null, ordinal integer not null, status text not null, payload_json text not null)");
+  db.run("create table orchestration_v2_projection_runtime_requests (runtime_request_id text primary key, thread_id text not null, status text not null)");
   const row = db.query("insert into orchestration_v2_projection_provider_threads values (?, ?, ?)");
   // T3 can keep several provider threads for one session, all of the same thread.
   row.run("pt_1", "thread_1", JSON.stringify({ nativeThreadRef: { driver: "opencode", nativeId: "ses_1" } }));
@@ -103,7 +103,7 @@ beforeEach(async () => {
   process.env.HOME = fake;
   process.env.XDG_STATE_HOME = state;
   process.env.FAKE_T3 = fake;
-  await answer({ status: "failed", latestRunId: "run_1", activeRunId: null });
+  thread();
   delete (globalThis as Record<symbol, unknown>)[sharedKey];
   setParent(launcher);
   logs = [];
@@ -119,7 +119,23 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-const answer = (thread: object) => writeFile(join(fake, "show.json"), JSON.stringify({ thread, messages: [], error: null }));
+const database = () => join(base, "userdata/statev2.sqlite");
+type Run = { id: string; status: string; started?: boolean };
+const limited: Run = { id: "run_1", status: "failed" };
+
+// Sets what T3's database says of a thread, with its runs oldest first.
+function thread({ runs = [limited], request = "resolved", archived = false, deleted = false, settled = false } = {}, id = "thread_1") {
+  const db = new Database(database());
+  db.transaction(() => {
+    for (const table of ["threads", "runs", "runtime_requests"]) db.query(`delete from orchestration_v2_projection_${table} where thread_id = ?`).run(id);
+    const at = new Date(now).toISOString();
+    db.query("insert into orchestration_v2_projection_threads values (?, ?, ?, ?)").run(id, archived ? at : null, deleted ? at : null, JSON.stringify({ settledOverride: settled ? "settled" : null }));
+    for (const [i, run] of runs.entries())
+      db.query("insert into orchestration_v2_projection_runs values (?, ?, ?, ?, ?)").run(run.id, id, i + 1, run.status, JSON.stringify({ startedAt: run.started === false ? null : at }));
+    db.query("insert into orchestration_v2_projection_runtime_requests values (?, ?, ?)").run(`request_${id}`, id, request);
+  })();
+  db.close();
+}
 const calls = async () => (await readFile(join(fake, "calls"), "utf8").catch(() => "")).split("\n").filter(Boolean);
 const sends = async () => (await calls()).filter((call) => call.startsWith("thread send"));
 const send = (thread = "thread_1") => `thread send ${thread} Continue where you left off. --base-dir ${base}`;
@@ -193,7 +209,7 @@ test("a Claude usage limit makes T3 continue the thread a minute after the reset
   await fail(message);
   await logged(/Will resume thread thread_1/);
   expect(await pending()).toEqual(entry({ resetAt: Date.parse("2026-12-10T14:20:00.000Z"), failedAt: now }));
-  expect(await calls()).toEqual([`thread show thread_1 --messages 0 --json --base-dir ${base}`]);
+  expect(await calls()).toEqual([]);
 
   await advance(80 * 60_000);
   expect(await sends()).toEqual([]);
@@ -215,7 +231,7 @@ test.each([true, false])("a bare CLIProxy 5h error uses the linked reset; manual
   await fail("API Error: Request rejected (429) · 5-hour limit exceeded.");
   await logged(/Will resume thread thread_1/);
   expect((await pending()).resetAt).toBe(resetAt);
-  if (manual) await answer({ status: "failed", latestRunId: "run_2", activeRunId: null });
+  if (manual) thread({ runs: [limited, { id: "run_2", status: "failed" }] });
   await advance(resetAt - now);
   expect(await sends()).toEqual([]);
   await advance(60_000);
@@ -282,29 +298,44 @@ test("a resume due while the machine slept runs soon after it wakes", async () =
   dispose();
 });
 
-test("a thread continued, archived, settled or waiting on a question since its limit is not resumed", async () => {
-  for (const thread of [
+test("a thread continued, archived, deleted, settled or waiting on a question since its limit is not resumed", async () => {
+  for (const state of [
     // Someone continued it, or T3 recovered it itself, and the new run is still going or done.
-    { status: "running", latestRunId: "run_2", activeRunId: "run_2" },
-    { status: "completed", latestRunId: "run_2", activeRunId: null },
+    { runs: [limited, { id: "run_2", status: "running" }] },
+    { runs: [limited, { id: "run_2", status: "completed" }] },
     // The new run hit the limit again; its own failure schedules its own resume.
-    { status: "failed", latestRunId: "run_2", activeRunId: null },
-    { status: "failed", latestRunId: "run_1", activeRunId: null, archived: true },
-    { status: "failed", latestRunId: "run_1", activeRunId: null, settled: true },
+    { runs: [limited, { id: "run_2", status: "failed" }] },
+    { archived: true },
+    { deleted: true },
+    { settled: true },
     // T3 would take the message as the answer.
-    { status: "failed", latestRunId: "run_1", activeRunId: null, pendingRequestCount: 1 },
+    { request: "pending" },
   ]) {
     logs = [];
-    await answer({ status: "failed", latestRunId: "run_1", activeRunId: null });
     await save("ses_1.json", entry());
     const { dispose } = await fixture();
-    await answer(thread);
+    thread(state);
     await advance(30_000);
     await logged(/Skipped resuming thread thread_1/);
     expect(await sends()).toEqual([]);
     expect(await files()).toEqual([]);
     dispose();
   }
+});
+
+test.each(["queued", "cancelled"])("a message queued behind the limit and %s when it resets does not stop the resume", async (status) => {
+  const { fail, dispose } = await fixture();
+  // T3 may still show the limited run as running when OpenCode reports its failure.
+  thread({ runs: [{ id: "run_1", status: "running" }, { id: "run_2", status: "queued", started: false }] });
+  await fail(message);
+  await logged(/Will resume thread thread_1/);
+  expect((await pending()).run).toBe("run_1");
+
+  thread({ runs: [limited, { id: "run_2", status, started: false }] });
+  await advance(81 * 60_000);
+  await logged(/Resumed thread thread_1/);
+  expect(await sends()).toEqual([send()]);
+  dispose();
 });
 
 test("other failures, subagents, other providers and sessions no thread shows are ignored", async () => {
@@ -337,7 +368,7 @@ test("a failure seen by several OpenCode instances is resumed once", async () =>
   await advance(81 * 60_000);
   await logged(/Resumed thread thread_1/);
   await settle();
-  expect(await calls()).toEqual([`thread show thread_1 --messages 0 --json --base-dir ${base}`, `thread show thread_1 --messages 0 --json --base-dir ${base}`, send()]);
+  expect(await calls()).toEqual([send()]);
   a.dispose();
   b.dispose();
 });
@@ -357,9 +388,10 @@ test("another instance resumes a failure after the instance that saw it is dispo
 test("a later OpenCode server resumes what earlier ones saved or left half done", async () => {
   // A dead server's claim goes back and is resumed; its partial write is removed.
   const dead = `${process.pid}-1`;
+  thread({ runs: [{ id: "run_3", status: "failed" }] }, "thread_3");
   await save("ses_1.json", entry());
-  await save(`ses_3.json.${dead}.0123abcd.claim`, entry({ thread: "thread_3" }));
-  await save(`ses_3.json.${dead}.0123abcd.tmp`, entry({ thread: "thread_3" }));
+  await save(`ses_3.json.${dead}.0123abcd.claim`, entry({ thread: "thread_3", run: "run_3" }));
+  await save(`ses_3.json.${dead}.0123abcd.tmp`, entry({ thread: "thread_3", run: "run_3" }));
   const a = await fixture();
   const b = await fixture();
   await advance(29_000);
@@ -429,10 +461,12 @@ test("a T3 CLI call that hangs is stopped with what it started, then retried", a
 });
 
 test("finding the thread of a limited session is retried", async () => {
-  await writeFile(join(fake, "show-fail"), "");
+  spyOn(Database.prototype, "query").mockImplementationOnce(() => {
+    throw new Error("database is locked");
+  });
   const { fail, dispose } = await fixture();
   await fail(message);
-  // The retry's timer starts once the failed call returns; step the clock until it has run.
+  // The retry's timer starts once the failed read throws; step the clock until it has run.
   await until(() => {
     jest.advanceTimersByTime(1_000);
     return logs.some((line) => /Will resume thread thread_1/.test(line));
@@ -467,7 +501,7 @@ test("a resume replaced by a later failure waits for the later reset", async () 
   expect(await sends()).toEqual([]);
   expect((await pending()).resetAt).toBe(later);
 
-  await answer({ status: "failed", latestRunId: "run_2", activeRunId: null });
+  thread({ runs: [limited, { id: "run_2", status: "failed" }] });
   setSystemTime(new Date(later + 60_000));
   await advance(60_000);
   await logged(/Resumed thread thread_1/);

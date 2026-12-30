@@ -46,7 +46,7 @@ const minimumDelayMs = 30_000;
 // Timers run on a clock that stops while the machine sleeps, so a long wait is checked against the wall
 // clock at least this often.
 const checkMs = 60_000;
-// A T3 CLI call that fails is retried this often, this many times, before the resume is dropped.
+// A resume that fails is retried this often, this many times, before it is dropped.
 const retryMs = 5 * 60_000;
 const maxAttempts = 12;
 const cliTimeoutMs = 60_000;
@@ -102,21 +102,53 @@ async function t3Server() {
   return { cli: t3.args[0], baseDir };
 }
 
-// T3 keeps which OpenCode session backs which thread only in its own state database.
-function threadOf(baseDir: string, sessionID: string) {
+function readT3<T>(baseDir: string, read: (db: Database) => T) {
   const db = new Database(join(baseDir, "userdata/statev2.sqlite"), { readonly: true });
   try {
     // T3 writes the database meanwhile.
     db.run("PRAGMA busy_timeout = 5000");
-    const rows = db
-      .query(
-        "select distinct thread_id from orchestration_v2_projection_provider_threads where json_extract(payload_json, '$.nativeThreadRef.driver') = 'opencode' and json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? and thread_id is not null",
-      )
-      .all(sessionID) as { thread_id: string }[];
-    return rows.length === 1 ? rows[0].thread_id : undefined;
+    return read(db);
   } finally {
     db.close();
   }
+}
+
+// T3 keeps which OpenCode session backs which thread only in its own state database.
+function threadOf(db: Database, sessionID: string) {
+  const rows = db
+    .query(
+      "select distinct thread_id from orchestration_v2_projection_provider_threads where json_extract(payload_json, '$.nativeThreadRef.driver') = 'opencode' and json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? and thread_id is not null",
+    )
+    .all(sessionID) as { thread_id: string }[];
+  return rows.length === 1 ? rows[0].thread_id : undefined;
+}
+
+// `run` is the thread's active run, else its newest that started, and `status` that run's. A message queued behind a
+// usage limit does not count: T3 starts it only once the limited thread is continued.
+type ThreadState = { run: string | null; status: string | null; pending: number; archived: number; settled: number };
+
+// Read from the database because `t3 thread show` pages through a failed thread's whole history to find its
+// error: about 1,500 requests and a minute for a thread of 6,300 items.
+function threadState(db: Database, thread: string) {
+  const state = db
+    .query(
+      `select r.run_id as run, r.status as status,
+        exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending') as pending,
+        t.archived_at is not null or t.deleted_at is not null as archived,
+        json_extract(t.payload_json, '$.settledOverride') is 'settled' as settled
+      from orchestration_v2_projection_threads t
+      left join orchestration_v2_projection_runs r on r.run_id = (
+        select run_id from orchestration_v2_projection_runs
+        where thread_id = t.thread_id
+          and status <> 'queued'
+          and not (status = 'cancelled' and json_extract(payload_json, '$.startedAt') is null)
+        order by status in ('preparing', 'starting', 'running', 'waiting') desc, ordinal desc limit 1
+      )
+      where t.thread_id = ?`,
+    )
+    .get(thread) as ThreadState | null;
+  if (state === null) throw new Error(`T3 has no thread ${thread}`);
+  return state;
 }
 
 async function t3Cli(cli: string, baseDir: string, ...args: string[]) {
@@ -139,17 +171,6 @@ async function t3Cli(cli: string, baseDir: string, ...args: string[]) {
   if (code !== 0) throw new Error(`t3 ${args.slice(0, 2).join(" ")} exited with ${code}: ${(err || out).trim().slice(0, 500)}`);
   return out;
 }
-
-type ThreadState = {
-  status: string;
-  latestRunId: string | null;
-  activeRunId: string | null;
-  pendingRequestCount?: number;
-  archived?: boolean;
-  settled?: boolean;
-};
-const showThread = async (cli: string, baseDir: string, thread: string) =>
-  (JSON.parse(await t3Cli(cli, baseDir, "thread", "show", thread, "--messages", "0", "--json")) as { thread: ThreadState }).thread;
 
 function validDelay(delay: number | undefined) {
   return delay !== undefined && delay > 0 && delay <= maxResetDelayMs ? delay : 0;
@@ -311,12 +332,12 @@ export default Plugin.define({
       if (!due(entry) || entry.baseDir !== t3.baseDir) return release(claim, sessionID);
       let resumed: boolean;
       try {
-        const thread = await showThread(t3.cli, t3.baseDir, entry.thread);
+        const thread = readT3(t3.baseDir, (db) => threadState(db, entry.thread));
         resumed =
           thread.status === "failed" &&
-          thread.latestRunId === entry.run &&
+          thread.run === entry.run &&
           // T3 would take the message as the answer to a question the thread is waiting on.
-          !thread.pendingRequestCount &&
+          !thread.pending &&
           !thread.archived &&
           !thread.settled;
         // A send that timed out after T3 took it started a new run, so its retry finds the thread continued.
@@ -355,12 +376,14 @@ export default Plugin.define({
       wait();
     };
 
-    // T3 may be busy writing its database or slow to answer; a lookup that keeps failing loses the resume.
-    const lookup = async (t3: { cli: string; baseDir: string }, sessionID: string) => {
+    // T3 may be busy writing its database; a lookup that keeps failing loses the resume.
+    const lookup = async (baseDir: string, sessionID: string) => {
       for (let attempt = 1; ; attempt++) {
         try {
-          const thread = threadOf(t3.baseDir, sessionID);
-          return thread === undefined ? undefined : { thread, state: await showThread(t3.cli, t3.baseDir, thread) };
+          return readT3(baseDir, (db) => {
+            const thread = threadOf(db, sessionID);
+            return thread === undefined ? undefined : { thread, run: threadState(db, thread).run };
+          });
         } catch (error) {
           if (attempt === lookupAttempts) throw error;
           await new Promise((resolve) => setTimeout(resolve, lookupRetryMs));
@@ -381,17 +404,17 @@ export default Plugin.define({
       const t3 = await t3Server();
       if (t3 === undefined) return;
       // T3 also runs OpenCode sessions of its own, such as for titles, that no thread shows.
-      const found = await lookup(t3, sessionID);
+      const found = await lookup(t3.baseDir, sessionID);
       if (found === undefined) return;
-      const run = found.state.activeRunId ?? found.state.latestRunId;
-      if (run === null) throw new Error(`thread ${found.thread} has no run`);
+      const { thread, run } = found;
+      if (run === null) throw new Error(`thread ${thread} has no run`);
       const resetAt = reported ?? await gatewayReset();
-      const entry = { thread: found.thread, run, baseDir: t3.baseDir, resetAt, failedAt };
+      const entry = { thread, run, baseDir: t3.baseDir, resetAt, failedAt };
       await mkdir(dir, { recursive: true });
       await write(sessionID, path(sessionID), entry);
       // Any surviving instance can resume it if OpenCode disposes this one.
       armAll(sessionID, entry);
-      console.warn(`[limit-retry] Will resume thread ${found.thread} after ${new Date(resetAt).toISOString()}`);
+      console.warn(`[limit-retry] Will resume thread ${thread} after ${new Date(resetAt).toISOString()}`);
     };
 
     // Once per failure across instances, and one failure of a session at a time, so the newest is saved last.
@@ -443,7 +466,7 @@ export default Plugin.define({
         if (error.status === 402) continue;
         const gatewayLimit = (error.status === 429 || /\b429\b/.test(error.message)) && sessionLimit.test(error.message);
         if (error.type !== "provider.quota" && !claudeUsageLimit.test(error.message) && !gatewayLimit) continue;
-        // Not awaited: the T3 CLI call would hold up every later event.
+        // Not awaited: a retried lookup would hold up every later event.
         trackOnce(event.data.sessionID, error, event.created);
       }
     })().catch((error) => {
