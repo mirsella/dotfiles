@@ -5,6 +5,7 @@
   "clipboard_phrase_enabled": "1",
   "dictation_modes": "global\tGlobal\t1\t\t\tpolished\t1\t1\t0\t\\e\t\\e\t\\e",
   "filler_words_enabled": "1",
+  "hex_microphone": "1",
   "hide_menu_bar_icon": "0",
   "history_retention": "7d",
   "hud_height": "28",

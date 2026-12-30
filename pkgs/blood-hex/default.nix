@@ -3,6 +3,7 @@
 # for a 41 s clip instead of 1.6 s. Build from source with Vulkan until it ships one.
 {
   lib,
+  applyPatches,
   llvmPackages,
   autoPatchelfHook,
   cmake,
@@ -46,11 +47,15 @@ let
   pins = lib.importJSON ./pins.json;
   inherit (pins) bloodVersion bloodRev transcribeRev wgpuVersion;
 
-  src = fetchFromGitHub {
+  upstream = fetchFromGitHub {
     owner = "anomalyco";
     repo = "hex";
     inherit (pins) rev;
     hash = pins.hashes.src;
+  };
+  src = applyPatches {
+    src = upstream;
+    patches = [ ./hex-microphone.patch ];
   };
 
   compiler = fetchurl {
@@ -85,7 +90,7 @@ stdenv.mkDerivation {
   inherit (pins) version;
   inherit src;
   # The updater builds each one to learn its hash.
-  passthru.sources = { inherit src bloodPackages transcribe wgpu; };
+  passthru.sources = { src = upstream; inherit bloodPackages transcribe wgpu; };
 
   nativeBuildInputs = [ autoPatchelfHook cmake makeWrapper ninja shaderc ];
   buildInputs = [

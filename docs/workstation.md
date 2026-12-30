@@ -246,6 +246,12 @@ Every main or laptop deploy moves it to the newest published beta through
 toolchain to `pkgs/blood-hex/pins.json`. Upstream doesn't publish a beta's commit,
 so it takes the newest one on the branch at release time.
 
+`hex-microphone.patch` adds Hex Microphone, an input that call apps can select. It
+carries the microphone, and silence while you dictate. While its Labs toggle is on,
+Hex keeps the microphone open and follows a new default input only once it reopens
+it, for example after a restart. An update that does not build with the patch is held
+back: rebase the patch, or drop it once upstream has the feature.
+
 On first start, `blood-hex.service` imports Hex 3's settings and history into
 `~/.blood-hex` and selects the Cohere model already in `~/.local/share/hex`.
 

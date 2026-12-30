@@ -1,0 +1,817 @@
+diff --git a/libs/hex_host/host.blood b/libs/hex_host/host.blood
+index 2d04d55..c63f497 100644
+--- a/libs/hex_host/host.blood
++++ b/libs/hex_host/host.blood
+@@ -82,6 +82,7 @@ pub extern service AudioHost {
+     fn muffle_start() -> u64 = "hex_mac_muffle_start"
+     fn muffle_stop() -> u64 = "hex_mac_muffle_stop"
+     fn muffle_teardown() -> u64 = "hex_mac_muffle_teardown"
++    fn virtual_mic_set(enabled: u64, muted: u64) -> u64 = "hex_mac_virtual_mic_set"
+     fn output_set_muted(muted: u64) -> u64 = "hex_mac_output_set_muted"
+     fn output_is_running_somewhere() -> u64 = "hex_mac_output_is_running_somewhere"
+     fn media_pause() -> u64 = "hex_mac_media_pause"
+diff --git a/libs/hex_host/linux/audio_linux.c b/libs/hex_host/linux/audio_linux.c
+index e42a037..6c107c3 100644
+--- a/libs/hex_host/linux/audio_linux.c
++++ b/libs/hex_host/linux/audio_linux.c
+@@ -185,7 +185,7 @@ typedef struct {
+     atomic_bool stop, exited, route_dirty;
+     atomic_uint refs;
+     pthread_t   thread;
+-    bool        started;
++    bool        started, is_monitor;
+ } HexLinuxAudio;
+ 
+ static atomic_uint_fast64_t g_route_gen = 1u;
+@@ -204,6 +204,7 @@ static void *capture_thread(void *arg) {
+     float buf[960]; // 20 ms @ 48 kHz
+     bool got_pipe_frames = false;
+     while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
++        uint64_t frames = 0;
+         if (a->kind == CAP_PA) {
+             int err = 0;
+             if (g_pa.pa_read(a->pa, buf, sizeof(buf), &err) < 0) {
+@@ -211,7 +212,7 @@ static void *capture_thread(void *arg) {
+                 (void)atomic_fetch_add_explicit(&g_route_gen, 1u, memory_order_relaxed);
+                 break;
+             }
+-            hx_ring_push(&a->ring, buf, 960u);
++            frames = 960u;
+         } else if (a->kind == CAP_ALSA) {
+             long n = g_alsa.readi(a->alsa, buf, 960uL);
+             if (n < 0) {
+@@ -220,7 +221,7 @@ static void *capture_thread(void *arg) {
+                 (void)atomic_fetch_add_explicit(&g_route_gen, 1u, memory_order_relaxed);
+                 break;
+             }
+-            if (n > 0) hx_ring_push(&a->ring, buf, (uint64_t)n);
++            frames = (uint64_t)n;
+         } else {
+             struct pollfd pf = { .fd = a->pipe_fd, .events = POLLIN };
+             int pr = poll(&pf, 1, 50);
+@@ -230,14 +231,17 @@ static void *capture_thread(void *arg) {
+             if (n > 0) {
+                 got_pipe_frames = true;
+                 atomic_store_explicit(&g_pipe_backoff_ns, 0, memory_order_relaxed);
+-                hx_ring_push(&a->ring, buf, (uint64_t)n / sizeof(float));
++                frames = (uint64_t)n / sizeof(float);
+             } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                 if (!got_pipe_frames) hx_bump_backoff(&g_pipe_retry_ns, &g_pipe_backoff_ns);
+                 atomic_store_explicit(&a->route_dirty, true, memory_order_release);
+                 break;
+             }
+         }
++        hx_ring_push(&a->ring, buf, frames);
++        if (!a->is_monitor) hx_virtual_mic_feed(a, buf, frames);
+     }
++    hx_virtual_mic_release(a);
+     if (atomic_load_explicit(&a->route_dirty, memory_order_relaxed)) hex_mac_wake_ui();
+     atomic_store_explicit(&a->exited, true, memory_order_release);
+     audio_release(a);
+@@ -289,17 +293,13 @@ static bool spawn_capture_pipe(const char *dev, bool is_monitor, pid_t *out_pid,
+ }
+ 
+ static uint64_t open_capture(const char *dev, const char *stream_name, bool is_monitor) {
+-    HexLinuxAudio *a = (HexLinuxAudio *)calloc(1, sizeof(*a));
++    HexLinuxAudio *a = (HexLinuxAudio *)malloc(sizeof(*a));
+     if (!a) return 0;
+-    a->pipe_fd = -1;
+-    a->child_pid = -1;
+-    a->sample_rate = 48000u;
+-    a->channels = 1u;
+-    atomic_init(&a->stop, false); atomic_init(&a->exited, false);
+-    atomic_init(&a->route_dirty, false); atomic_init(&a->refs, 1u);
++    *a = (HexLinuxAudio){ .pipe_fd = -1, .child_pid = -1, .sample_rate = 48000u, .channels = 1u, .refs = 1u, .is_monitor = is_monitor };
+     if (!hx_ring_init(&a->ring, HX_AUDIO_RING_CAP)) { free(a); return 0; }
+ 
+     bool opened = false;
++    if (!is_monitor) dev = hx_virtual_mic_exclude_begin(dev);
+     if (have_pa()) {
+         HxPaSampleSpec ss = { HX_PA_SAMPLE_FLOAT32LE, 48000u, 1u };
+         HxPaBufAttr ba = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 960u * sizeof(float) };
+@@ -345,6 +345,7 @@ static uint64_t open_capture(const char *dev, const char *stream_name, bool is_m
+         a->kind = CAP_PIPE;
+         opened = true;
+     }
++    hx_virtual_mic_exclude_end();
+     if (!opened) { hx_ring_free(&a->ring); free(a); return 0; }
+ 
+     if (!hx_audio_spawn_owned(&a->thread, &a->refs, capture_thread, a)) {
+@@ -362,11 +363,9 @@ uint64_t hex_mac_mic_auth_status(void) {
+ }
+ uint64_t hex_mac_mic_request_auth(void) { return 1u; }
+ uint64_t hex_mac_audio_open(void) { return open_capture(NULL, "Dictation", false); }
+-
+ uint64_t hex_mac_audio_open_device(const uint8_t *uid, uint64_t uid_len) {
+-    if (!uid || uid_len == 0) return open_capture(NULL, "Dictation", false);
+-    char dev[256];
+-    if (!hx_copy_cstr(uid, uid_len, dev, sizeof(dev))) return 0;
++    char dev[256] = "";
++    if (uid && uid_len > 0 && !hx_copy_cstr(uid, uid_len, dev, sizeof(dev))) return 0;
+     return open_capture(dev, "Dictation", false);
+ }
+ 
+@@ -376,6 +375,7 @@ uint64_t hex_mac_audio_close(uint64_t handle) {
+     atomic_store_explicit(&a->stop, true, memory_order_release);
+     if (a->kind == CAP_PIPE && a->child_pid > 0) (void)kill(a->child_pid, SIGTERM);
+     if (a->started) hx_audio_stop_thread(a->thread, &a->exited);
++    hx_virtual_mic_release(a);
+     audio_release(a);
+     return 1u;
+ }
+diff --git a/libs/hex_host/linux/linux_util.h b/libs/hex_host/linux/linux_util.h
+index 14aeffd..85981d6 100644
+--- a/libs/hex_host/linux/linux_util.h
++++ b/libs/hex_host/linux/linux_util.h
+@@ -88,4 +88,13 @@ void     hx_ring_free(HxFloatRing *ring);
+ void     hx_ring_push(HxFloatRing *ring, const float *samples, uint64_t count);
+ uint64_t hx_ring_drain(HxFloatRing *ring, float *out, uint64_t out_cap);
+ 
++// Hex Microphone (virtual_mic_linux.c). The first capture stream to feed it is its only source until
++// released. While muted, feeding overwrites `samples` with silence. At most PIPE_BUF bytes per call.
++void hx_virtual_mic_feed(const void *source, float *samples, size_t count);
++void hx_virtual_mic_release(const void *source);
++// Capture streams opened between these two never record Hex Microphone. Begin takes the wanted device
++// (empty for the default) and returns the one to open, valid until its next call.
++const char *hx_virtual_mic_exclude_begin(const char *dev);
++void hx_virtual_mic_exclude_end(void);
++
+ #endif
+diff --git a/libs/hex_host/linux/virtual_mic_linux.c b/libs/hex_host/linux/virtual_mic_linux.c
+new file mode 100644
+index 0000000..35d5261
+--- /dev/null
++++ b/libs/hex_host/linux/virtual_mic_linux.c
+@@ -0,0 +1,201 @@
++// Hex Microphone: a PipeWire input that call apps can select. It carries the microphone Hex listens
++// to, and silence while the user dictates. pw-cat creates it and plays its stdin into it, so the input
++// disappears with that pipe and a crash never leaves one behind.
++#include "linux_util.h"
++#include "audio_close_linux.h"
++#include <fcntl.h>
++#include <spawn.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++
++extern char **environ;
++
++// Audio still waiting for pw-cat. It stops reading while no app listens, so newer audio is dropped
++// past this point instead of delaying the next call.
++#define VMIC_MAX_QUEUED_BYTES (int)(1920u * sizeof(float)) // 40 ms @ 48 kHz
++// The session manager never links two streams of one group, so Hex cannot record its own input, even
++// when that input is the default or the only one left.
++#define VMIC_LINK_GROUP "blood-hex"
++#define VMIC_NODE_NAME "hex_microphone"
++// How often to check that the microphone still delivers audio, and how much silence replaces it.
++#define VMIC_PAD_MS 100u
++#define VMIC_PAD_FRAMES (48u * VMIC_PAD_MS)
++// The time between attempts, and how long pw-cat must run for one to count as a success.
++#define VMIC_RETRY_NS (2000uLL * 1000000uLL)
++
++static pthread_mutex_t g_vmic_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  g_vmic_opened = PTHREAD_COND_INITIALIZER;
++static pid_t       g_vmic_pid = 0;
++static int         g_vmic_fd = -1;
++static uint64_t    g_vmic_tried_ns = 0;
++static bool        g_vmic_failed = false, g_vmic_muted = false;
++static bool        g_vmic_padding = false, g_vmic_fed = false;
++static const void *g_vmic_source = NULL;
++
++// A pw-cat that died must not end Hex with SIGPIPE.
++static void block_sigpipe(void) {
++    sigset_t pipe_set;
++    sigemptyset(&pipe_set);
++    sigaddset(&pipe_set, SIGPIPE);
++    (void)pthread_sigmask(SIG_BLOCK, &pipe_set, NULL);
++}
++
++static void write_samples(const float *samples, size_t count) {
++    int queued = 0;
++    if (ioctl(g_vmic_fd, FIONREAD, &queued) != 0 || queued > VMIC_MAX_QUEUED_BYTES) return;
++    // A full pipe drops this block; hex_mac_virtual_mic_set notices a pw-cat that died.
++    ssize_t written = write(g_vmic_fd, samples, count * sizeof(float));
++    (void)written;
++}
++
++// pw-cat blocks on an empty pipe, and PipeWire then stalls every stream in its group. Hex would freeze
++// while it reopens its microphone, so silence stands in until the microphone delivers audio again.
++static void *pad_thread(void *arg) {
++    (void)arg;
++    static const float silence[VMIC_PAD_FRAMES] = { 0 };
++    const struct timespec pause = { .tv_nsec = VMIC_PAD_MS * 1000000L };
++    block_sigpipe();
++    for (;;) {
++        pthread_mutex_lock(&g_vmic_mu);
++        while (g_vmic_fd < 0) pthread_cond_wait(&g_vmic_opened, &g_vmic_mu);
++        if (!g_vmic_fed) write_samples(silence, VMIC_PAD_FRAMES);
++        g_vmic_fed = false;
++        pthread_mutex_unlock(&g_vmic_mu);
++        (void)nanosleep(&pause, NULL);
++    }
++}
++
++static bool start_padding(void) {
++    if (g_vmic_padding) return true;
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, pad_thread, NULL) != 0) return false;
++    (void)pthread_detach(thread);
++    g_vmic_padding = true;
++    return true;
++}
++
++static bool spawn_source(void) {
++    // The low priority keeps the session manager from making it the default input.
++    char *argv[] = { "pw-cat", "--playback", "--raw", "--format=f32", "--rate=48000", "--channels=1",
++                     "--latency=10ms", "--properties",
++                     "{ media.class = Audio/Source node.name = " VMIC_NODE_NAME " "
++                     "node.description = \"Hex Microphone\" application.name = \"Blood Hex\" "
++                     "node.link-group = " VMIC_LINK_GROUP " priority.session = 1 priority.driver = 1 }", "-", NULL };
++    int pfd[2];
++    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
++    posix_spawn_file_actions_t fa;
++    if (posix_spawn_file_actions_init(&fa) != 0) { close(pfd[0]); close(pfd[1]); return false; }
++    (void)posix_spawn_file_actions_adddup2(&fa, pfd[0], 0);
++    (void)posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
++    // Let pw-cat explain the first failure in Hex's log, but not every retry.
++    if (g_vmic_failed) (void)posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
++    pid_t pid = -1;
++    int rc = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
++    posix_spawn_file_actions_destroy(&fa);
++    close(pfd[0]);
++    if (rc != 0 || fcntl(pfd[1], F_SETFL, O_NONBLOCK) != 0) {
++        hx_audio_close_pipe(pfd[1], rc == 0 ? pid : 0);
++        return false;
++    }
++    g_vmic_pid = pid;
++    g_vmic_fd = pfd[1];
++    g_vmic_fed = true; // silence waits one interval for the microphone
++    (void)pthread_cond_signal(&g_vmic_opened);
++    return true;
++}
++
++static void close_source(void) {
++    hx_audio_close_pipe(g_vmic_fd, g_vmic_pid);
++    g_vmic_fd = -1;
++    g_vmic_pid = 0;
++}
++
++static bool source_exited(void) {
++    siginfo_t info = { 0 };
++    return waitid(P_PID, (id_t)g_vmic_pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 || info.si_pid != 0;
++}
++
++const char *hx_virtual_mic_exclude_begin(const char *dev) {
++    static char def_src[256];
++    pthread_mutex_lock(&g_vmic_mu);
++    bool enabled = g_vmic_tried_ns != 0;
++    pthread_mutex_unlock(&g_vmic_mu);
++    if (!enabled) return dev;
++    if (!dev || !dev[0]) {
++        char *argv[] = { "pactl", "get-default-source", NULL };
++        (void)hx_spawn_capture(argv, def_src, sizeof(def_src), 1000);
++        def_src[strcspn(def_src, "\r\n")] = '\0';
++        // Named, so that a headset that connects later cannot take over the stream. Without a real
++        // microphone the default can also be what the speakers play, which Hex must not record.
++        if (strcmp(def_src, VMIC_NODE_NAME) != 0 && !strstr(def_src, ".monitor")) dev = def_src;
++    }
++    // The environment is the only way to give libpulse-simple and pipewire-alsa stream properties.
++    if (dev && strstr(dev, "bluez")) {
++        // WirePlumber switches a headset to its microphone only for a stream without a group. Such a
++        // stream would follow the default input, even to Hex Microphone, if it could move.
++        (void)setenv("PULSE_PROP_node.dont-move", "true", 1);
++        (void)setenv("PIPEWIRE_PROPS", "{ node.dont-move = true }", 1);
++        return dev;
++    }
++    (void)setenv("PULSE_PROP_node.link-group", VMIC_LINK_GROUP, 1);
++    (void)setenv("PIPEWIRE_PROPS", "{ node.link-group = " VMIC_LINK_GROUP " }", 1);
++    return dev;
++}
++
++void hx_virtual_mic_exclude_end(void) {
++    // A browser that Hex opens later would inherit these and could not use Hex Microphone.
++    (void)unsetenv("PULSE_PROP_node.link-group");
++    (void)unsetenv("PULSE_PROP_node.dont-move");
++    (void)unsetenv("PIPEWIRE_PROPS");
++}
++
++uint64_t hex_mac_virtual_mic_set(uint64_t enabled, uint64_t muted) {
++    uint64_t now = hex_mac_now_ns();
++    pthread_mutex_lock(&g_vmic_mu);
++    g_vmic_muted = muted != 0;
++    bool failed = g_vmic_failed;
++    if (!enabled) {
++        if (g_vmic_pid > 0) close_source();
++        g_vmic_tried_ns = 0;
++        failed = false;
++    } else if (g_vmic_pid > 0) {
++        if (source_exited()) {
++            close_source();
++            failed = true;
++        } else if (now - g_vmic_tried_ns >= VMIC_RETRY_NS) {
++            failed = false;
++        }
++    } else if (g_vmic_tried_ns == 0 || now - g_vmic_tried_ns >= VMIC_RETRY_NS) {
++        g_vmic_tried_ns = now;
++        if (!start_padding() || !spawn_source()) failed = true;
++    }
++    if (failed && !g_vmic_failed) {
++        fprintf(stderr, "blood-hex: warning: Hex Microphone is unavailable: pw-cat could not start or stopped\n");
++    }
++    g_vmic_failed = failed;
++    pthread_mutex_unlock(&g_vmic_mu);
++    return failed ? 0u : 1u;
++}
++
++void hx_virtual_mic_feed(const void *source, float *samples, size_t count) {
++    pthread_mutex_lock(&g_vmic_mu);
++    if (g_vmic_fd >= 0 && count > 0) {
++        if (!g_vmic_source) {
++            g_vmic_source = source;
++            block_sigpipe();
++        }
++        if (g_vmic_source == source) {
++            if (g_vmic_muted) memset(samples, 0, count * sizeof(float));
++            write_samples(samples, count);
++            g_vmic_fed = true;
++        }
++    }
++    pthread_mutex_unlock(&g_vmic_mu);
++}
++
++void hx_virtual_mic_release(const void *source) {
++    pthread_mutex_lock(&g_vmic_mu);
++    if (g_vmic_source == source) g_vmic_source = NULL;
++    pthread_mutex_unlock(&g_vmic_mu);
++}
+diff --git a/libs/hex_host/mac/hex_host.h b/libs/hex_host/mac/hex_host.h
+index a3122ec..2e32a87 100644
+--- a/libs/hex_host/mac/hex_host.h
++++ b/libs/hex_host/mac/hex_host.h
+@@ -92,6 +92,9 @@ int64_t  hex_mac_output_get_muted(void);
+ uint64_t hex_mac_muffle_start(void);
+ uint64_t hex_mac_muffle_stop(void);
+ uint64_t hex_mac_muffle_teardown(void);
++// Creates (or removes) Hex Microphone, a virtual input carrying Hex's microphone, or silence while muted.
++// Call regularly: it restarts a failed input. Returns 0 while the input cannot run. No-op off Linux.
++uint64_t hex_mac_virtual_mic_set(uint64_t enabled, uint64_t muted);
+ uint64_t hex_mac_output_set_muted(uint64_t muted);
+ uint64_t hex_mac_output_is_running_somewhere(void);
+ uint64_t hex_mac_media_send_play_pause(void);
+diff --git a/libs/hex_host/mac/tap_mac.m b/libs/hex_host/mac/tap_mac.m
+index 496bef0..3df5d67 100644
+--- a/libs/hex_host/mac/tap_mac.m
++++ b/libs/hex_host/mac/tap_mac.m
+@@ -615,3 +615,5 @@ uint64_t hex_mac_muffle_teardown(void) {
+     });
+     return 1u;
+ }
++
++uint64_t hex_mac_virtual_mic_set(uint64_t enabled, uint64_t muted) { (void)enabled; (void)muted; return 1u; }
+diff --git a/libs/hex_host/package.blood b/libs/hex_host/package.blood
+index 776befd..c3f55ad 100644
+--- a/libs/hex_host/package.blood
++++ b/libs/hex_host/package.blood
+@@ -220,6 +220,7 @@ Package {
+                 "linux/runtime_linux.c",
+                 "linux/updater_linux.c",
+                 "linux/audio_linux.c",
++                "linux/virtual_mic_linux.c",
+                 "linux/hotkey_linux.c",
+                 "linux/wayland_linux.c",
+                 "linux/kde_linux.c",
+diff --git a/libs/hex_host/windows/playback_win.c b/libs/hex_host/windows/playback_win.c
+index 72349bb..b58d38b 100644
+--- a/libs/hex_host/windows/playback_win.c
++++ b/libs/hex_host/windows/playback_win.c
+@@ -730,3 +730,4 @@ uint64_t hex_mac_media_resume(void) {
+ uint64_t hex_mac_muffle_start(void)    { return 0u; }
+ uint64_t hex_mac_muffle_stop(void)     { return 0u; }
+ uint64_t hex_mac_muffle_teardown(void) { return 0u; }
++uint64_t hex_mac_virtual_mic_set(uint64_t enabled, uint64_t muted) { (void)enabled; (void)muted; return 1u; }
+diff --git a/src/audio_pipe.blood b/src/audio_pipe.blood
+index fa18b2c..e04398d 100644
+--- a/src/audio_pipe.blood
++++ b/src/audio_pipe.blood
+@@ -67,7 +67,11 @@ priv fn audio_next_backoff_ns(cur_ns: u64) -> u64 {
+ 
+ /// True for well-known virtual loopback microphones that should be deprioritized as fallback inputs.
+ priv fn is_virtual_loopback_mic(name: str) -> bool {
+-    name.contains("BlackHole") || name.contains("Loopback") || name.contains("Soundflower") || name.contains("Background Music") || std.text.lower(name).contains("hex microphone")
++    name.contains("BlackHole") || name.contains("Loopback") || name.contains("Soundflower") || name.contains("Background Music") || is_hex_microphone(name)
++}
++
++priv fn is_hex_microphone(name: str) -> bool {
++    std.text.lower(name).contains("hex microphone")
+ }
+ 
+ /// True when the active CoreAudio input is running at narrowband/wideband Bluetooth HFP rates.
+@@ -351,7 +355,7 @@ priv fn audio_open_effective_io(mut ap: AudioPipeline) -> (u64, u32) needs { Aud
+         }
+     }
+     let avoid_bt = ap.avoid_bt_hfp || ap.bt_silence.fallback_active
+-    if avoid_bt || ap.device_uid.len() > 0 {
++    if avoid_bt || ap.device_uid.len() > 0 || pick_hfp_safe_mic_uid(devs.view_of(), false).len() > 0 {
+         loop {
+             let cand = audio_next_fallback_uid(devs.view_of(), ap.device_uid, ap.backup.uid, ap.failed_auto_uids.view_of(), avoid_bt)
+             if cand.len() == 0 { break }
+@@ -428,7 +432,8 @@ priv fn audio_ensure_open_io(mut ap: AudioPipeline, recording: bool, now_ns: u64
+                     let devs = AudioDevIo.list_inputs()
+                     let fb = audio_fallback_uid_excluding(devs.view_of(), "", ap.failed_auto_uids.view_of(), true)
+                     ap.bt_silence.zero_since_ns = 0
+-                    if fb.len() > 0 {
++                    // With Hex Microphone as the default, the fallback can be the silent headset itself.
++                    if fb.len() > 0 && fb != ap.opened_uid {
+                         ap.bt_silence.fallback_active = true
+                         ap.bt_silence.notice = .FellBack
+                         do_reopen = true
+diff --git a/src/find_popover.blood b/src/find_popover.blood
+index 6985a58..681244f 100644
+--- a/src/find_popover.blood
++++ b/src/find_popover.blood
+@@ -168,6 +168,9 @@ priv fn find_build_entries_for(st: HistoryUiState, p: KeycapPlatform) -> Vec<Fin
+     if p is .Windows {
+         fp_push_kw(mut out, q_low, 3u64, "keyboard", "Share dictation shortcut with other apps", "Labs", .SwitchTab { tab: .Labs }, "pass through discord push to mute swallow")
+     }
++    if p is .Linux {
++        fp_push_kw(mut out, q_low, 3u64, "mic", "Hex Microphone", "Labs", .SwitchTab { tab: .Labs }, "virtual input mute call meeting discord zoom dictation")
++    }
+     fp_push_kw(mut out, q_low, 3u64, "waveform", "Waveform", "Appearance", .SwitchTab { tab: .AppIcon }, "pill style motion scope oscilloscope off hide indicator")
+     fp_push_kw(mut out, q_low, 3u64, "app.dashed", "App icon", "Appearance", .OpenAppIcon, if p is .Mac { "dock menu bar" } else { "taskbar system tray" })
+     fp_push_kw(mut out, q_low, 3u64, "number", "Spoken symbols", "Labs", .SwitchTab { tab: .Labs }, "speech text punctuation")
+diff --git a/src/host/ext_mac.blood b/src/host/ext_mac.blood
+index 4b7ed48..19dfc97 100644
+--- a/src/host/ext_mac.blood
++++ b/src/host/ext_mac.blood
+@@ -74,6 +74,11 @@ priv fn host_muffle_teardown() needs { hex_host.AudioHost } {
+     let _ = hex_host.AudioHost.muffle_teardown()
+ }
+ 
++/// Creates or removes Hex Microphone and mutes it. False while the host cannot run it.
++priv fn host_virtual_mic_set(enabled: bool, muted: bool) -> bool needs { hex_host.AudioHost } {
++    hex_host.AudioHost.virtual_mic_set(if enabled { 1 } else { 0 }, if muted { 1 } else { 0 }) != 0
++}
++
+ priv fn host_output_get_muted() -> Option<bool> needs { hex_host.AudioHost } {
+     let m = hex_host.AudioHost.output_get_muted()
+     if m < 0 { .None } else { .Some(m != 0) }
+diff --git a/src/labs/actions.blood b/src/labs/actions.blood
+index 8f9166a..d7fae5e 100644
+--- a/src/labs/actions.blood
++++ b/src/labs/actions.blood
+@@ -37,6 +37,7 @@ priv fn labs_sync_hud_bottom_gap(mut app: LiveRuntime) {
+ priv fn labs_sync_runtime(mut app: LiveRuntime) needs { hex_host.StatusHost } {
+     sync_matcher_flags(mut app.settings)
+     app.machine.cfg.toggle_stop_immediately = app.settings.labs.toggle_stop_immediately
++    app.audio.keep_mic_open = live_keeps_mic_open(app.settings)
+     app.history.labs_ui.sync_from(app.settings.labs_texts)
+     host_thumb_set_confirm_delete(app.settings.labs.confirm_quick_access_delete)
+     sync_captures_panel_mem(mut app)
+@@ -57,6 +58,7 @@ priv fn labs_set_setting_runtime(mut app: LiveRuntime, key: str, canon: str) ->
+         || key == "labs_hud_height"
+         || key == "labs_hud_bottom_gap"
+         || key == "share_dictation_shortcut"
++        || key == "hex_microphone"
+         || key == "confirm_quick_access_delete"
+     {
+         labs_sync_runtime(mut app)
+@@ -81,7 +83,7 @@ priv fn la_toggle_bool(mut l: LabsSettings, mut t: LabsTexts, mut db: bsqlite.Da
+     next
+ }
+ 
+-/// Persists all 25 `labs_key_specs()` entries plus the 3 `LiveSettings` keys rendered in the
++/// Persists all 26 `labs_key_specs()` entries plus the 3 `LiveSettings` keys rendered in the
+ /// Labs tab (`spoken_symbols_enabled`, `stop_phrase_enabled`, `stop_phrase_text`) atomically so
+ /// clicking Reset in the Labs UI restores every control shown on that page.
+ priv fn la_persist_all_tx(mut db: bsqlite.Database, l: LabsSettings, t: LabsTexts, spoken_sym: bool, stop_en: bool, stop_txt: str) -> bool needs { std.sys.Fs } {
+@@ -204,6 +206,7 @@ priv fn apply_labs_action(mut app: LiveRuntime, act: LabsAction, now_ns: u64, mu
+             }
+         }
+         LabsAction.ToggleShareDictationShortcut => { toggle_key = "share_dictation_shortcut" }
++        LabsAction.ToggleHexMicrophone => { toggle_key = "hex_microphone" }
+         LabsAction.ToggleHideMeetingMenuBarTimer => { toggle_key = "hide_meeting_menu_bar_timer" }
+         LabsAction.ToggleConfirmQuickAccessDelete => { toggle_key = "confirm_quick_access_delete" }
+         LabsAction.ResetDefaults => {
+diff --git a/src/labs/state.blood b/src/labs/state.blood
+index a19fbe3..bb97a8b 100644
+--- a/src/labs/state.blood
++++ b/src/labs/state.blood
+@@ -23,6 +23,7 @@ priv struct LabsSettings {
+     hud_height: bool = false
+     hud_bottom_gap: u32 = HUD_BOTTOM_GAP_DEFAULT
+     share_dictation_shortcut: bool = false
++    hex_microphone: bool = false
+ 
+     spoken_formatting_enabled: bool = false
+     filler_words_enabled: bool = false
+@@ -77,6 +78,7 @@ priv enum LabsAction {
+     SetHudBottomGap { gap: u32 }
+     NudgeHudBottomGap { up: bool }
+     ToggleShareDictationShortcut
++    ToggleHexMicrophone
+     ToggleSpokenFormatting
+     ToggleSpokenSymbols
+     ToggleStopPhrase
+@@ -194,6 +196,12 @@ priv fn share_shortcut_lab_supported() -> bool {
+     std.os.windows()
+ }
+ 
++/// True when the host can create Hex Microphone, the virtual input for call apps (Linux, over PipeWire).
++@budget(max_heap_allocs: 0)
++priv fn hex_microphone_lab_supported() -> bool {
++    std.os.linux()
++}
++
+ /// Nudges the HUD bottom gap by 1 pt up or down within `0..=HUD_BOTTOM_GAP_MAX`.
+ @budget(max_heap_allocs: 0)
+ priv fn labs_nudge_hud_bottom_gap(cur: u32, up: bool) -> u32 {
+@@ -210,11 +218,11 @@ priv fn labs_parse_hud_bottom_gap(raw: str) -> Option<u32> {
+     if v <= HUD_BOTTOM_GAP_MAX.to_u64() { .Some(v.to_u32()) } else { .None }
+ }
+ 
+-/// Canonical spec table for all 25 persisted keys owned by `LabsSettings` and `LabsTexts`.
++/// Canonical spec table for all 26 persisted keys owned by `LabsSettings` and `LabsTexts`.
+ /// The order matches the legacy `labs_format_json_fragment` wire order.
+ /// Three additional toggles rendered in the Labs tab (`spoken_symbols_enabled`,
+ /// `stop_phrase_enabled`, `stop_phrase_text`) live on `LiveSettings` and are reset alongside
+-/// these 25 keys in `labs_actions.blood`.
++/// these 26 keys in `labs_actions.blood`.
+ priv fn labs_key_specs() -> Vec<LabsKeySpec> {
+     [
+         LabsKeySpec { key: "keep_on_clipboard", kind: LabsKeyKind.Bool, default_val: "0" },
+@@ -243,6 +251,7 @@ priv fn labs_key_specs() -> Vec<LabsKeySpec> {
+         LabsKeySpec { key: "labs_hud_height", kind: LabsKeyKind.Bool, default_val: "0" },
+         LabsKeySpec { key: "labs_hud_bottom_gap", kind: LabsKeyKind.U32, default_val: "24" },
+         LabsKeySpec { key: "share_dictation_shortcut", kind: LabsKeyKind.Bool, default_val: "0" },
++        LabsKeySpec { key: "hex_microphone", kind: LabsKeyKind.Bool, default_val: "0" },
+     ]
+ }
+ 
+@@ -283,6 +292,7 @@ priv fn labs_get_setting(l: LabsSettings, t: LabsTexts, key: str) -> Option<str>
+     if key == "labs_hud_height" { return .Some(labs_bool_str(l.hud_height)) }
+     if key == "labs_hud_bottom_gap" { return .Some("${clamp_hud_bottom_gap(l.hud_bottom_gap)}") }
+     if key == "share_dictation_shortcut" { return .Some(labs_bool_str(l.share_dictation_shortcut)) }
++    if key == "hex_microphone" { return .Some(labs_bool_str(l.hex_microphone)) }
+     .None
+ }
+ 
+@@ -394,6 +404,10 @@ priv fn labs_set_setting(mut l: LabsSettings, mut t: LabsTexts, key: str, canon:
+         l.share_dictation_shortcut = b
+         return true
+     }
++    if key == "hex_microphone" {
++        l.hex_microphone = b
++        return true
++    }
+     false
+ }
+ 
+diff --git a/src/labs/view.blood b/src/labs/view.blood
+index 2b12631..c6ac4e9 100644
+--- a/src/labs/view.blood
++++ b/src/labs/view.blood
+@@ -33,6 +33,7 @@ priv struct LabsLayout {
+     r_hud_height: i64
+     r_hud_gap: i64
+     r_share_shortcut: i64
++    r_hex_microphone: i64
+     // Row indices inside c2
+     r_stop_phrase: i64
+     r_sig_text: i64
+@@ -50,6 +51,7 @@ priv struct LabsPlatformFlags {
+     hide_menu_bar: bool = false
+     hud_height: bool = false
+     share_shortcut: bool = false
++    hex_microphone: bool = false
+ }
+ 
+ @budget(max_heap_allocs: 0)
+@@ -58,6 +60,7 @@ priv fn lv_platform_flags() -> LabsPlatformFlags {
+         hide_menu_bar: hide_menu_bar_icon_supported(),
+         hud_height: hud_height_lab_supported(),
+         share_shortcut: share_shortcut_lab_supported(),
++        hex_microphone: hex_microphone_lab_supported(),
+     }
+ }
+ 
+@@ -99,6 +102,11 @@ priv fn lv_layout_for(w_pt: f32, scroll_y: f32, snap: SettingsSnap, flags: LabsP
+         r_share_shortcut = n1.to_i64()
+         n1 += 1
+     }
++    let r_hex_microphone: i64 = -1
++    if flags.hex_microphone {
++        r_hex_microphone = n1.to_i64()
++        n1 += 1
++    }
+     let c1 = ui.Rect.new(col_x, y, col_w, n1.to_f32() * lv_row_h)
+     y = c1.y + c1.h + lv_sec_gap
+ 
+@@ -138,7 +146,7 @@ priv fn lv_layout_for(w_pt: f32, scroll_y: f32, snap: SettingsSnap, flags: LabsP
+     let bottom = (c3.y + scroll_y) + c3.h + DS_SPACE_2 + 16.0 + 15.0 + DS_SPACE_4
+     LabsLayout {
+         col_x, col_w, c1, c2, c3, bottom,
+-        r_unload_min, r_hide_menu_bar, r_hud_height, r_hud_gap, r_share_shortcut, r_stop_phrase, r_sig_text, r_sig_same, r_clip_text,
++        r_unload_min, r_hide_menu_bar, r_hud_height, r_hud_gap, r_share_shortcut, r_hex_microphone, r_stop_phrase, r_sig_text, r_sig_same, r_clip_text,
+         r_filler, r_tech, r_period, r_sig, r_clip,
+     }
+ }
+@@ -330,6 +338,9 @@ priv fn labs_pane_click_for(mut st: HistoryUiState, snap: SettingsSnap, x: f32,
+     if lay.r_share_shortcut >= 0 && lv_row_hit_toggle(group_row_rect(lay.c1, lay.r_share_shortcut.to_u64(), lv_row_h), x, y) {
+         return .Some(.ToggleShareDictationShortcut)
+     }
++    if lay.r_hex_microphone >= 0 && lv_row_hit_toggle(group_row_rect(lay.c1, lay.r_hex_microphone.to_u64(), lv_row_h), x, y) {
++        return .Some(.ToggleHexMicrophone)
++    }
+ 
+     // Section 2: Speech & Text
+     if lv_row_hit_toggle(group_row_rect(lay.c2, 0, lv_row_h), x, y) { return .Some(.ToggleSpokenFormatting) }
+@@ -530,6 +541,10 @@ priv fn draw_labs_pane(mut fb: ui.engine.FrameBuffers, mut tb: Vec<u8>, st: Hist
+     if lay.r_share_shortcut >= 0 {
+         lv_draw_toggle(mut fb, mut tb, lay.c1, lay.r_share_shortcut.to_u64(), clip, "keyboard", "Share dictation shortcut with other apps", "Lets apps like Discord see your dictation shortcuts too", l.share_dictation_shortcut, ptr, pal)
+     }
++    if lay.r_hex_microphone >= 0 {
++        let detail = if snap.hex_microphone_failed { "Could not start. It needs PipeWire and pw-cat" } else { "Mic for call apps, silent while you dictate. Keeps your mic open" }
++        lv_draw_toggle(mut fb, mut tb, lay.c1, lay.r_hex_microphone.to_u64(), clip, "mic", "Hex Microphone", detail, l.hex_microphone, ptr, pal)
++    }
+ 
+     // Section 2: Speech & text
+     let n2 = (lay.c2.h / lv_row_h).to_u64()
+diff --git a/src/live/app.blood b/src/live/app.blood
+index f1e7523..1b5cf20 100644
+--- a/src/live/app.blood
++++ b/src/live/app.blood
+@@ -276,8 +276,8 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
+     let audio = AudioPipeline.new()
+     load_live_mic_settings(mut audio, mut db)
+     audio.avoid_bt_hfp = ls.avoid_bt_hfp
+-    audio.keep_mic_open = ls.keep_mic_open
+-    if ls.keep_mic_open { let _ = audio_ensure_open(mut audio) }
++    audio.keep_mic_open = live_keeps_mic_open(ls)
++    if audio.keep_mic_open { let _ = audio_ensure_open(mut audio) }
+ 
+     ls.login_available = host_login_item_available()
+     ls.login_enabled = host_login_item_enabled()
+@@ -446,7 +446,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
+                 has_ui_wake: true,
+             })
+             if app.audio.handle != 0 && app.audio.sample_rate > 192_000u32 && wait_ms > 250 { wait_ms = 250 }
+-            if app.audio.handle == 0 && app.settings.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
++            if app.audio.handle == 0 && app.audio.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
+                 wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, .Some(app.audio.reopen_after_ns))
+             }
+             wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, app.machine.next_deadline_ns())
+@@ -533,7 +533,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
+         let mtg_rec = app.meetings.menu_state is .Recording
+         let annot_rec = app.annot.phase is .Recording
+         let rec_mic_guard = live_mic_active(app)
+-        let want_mic = app.settings.keep_mic_open || rec_mic_guard
++        let want_mic = app.audio.keep_mic_open || rec_mic_guard
+         let mic_auth = if want_mic {
+             audio_ensure_open_at(mut app.audio, rec_mic_guard, now_ns)
+         } else {
+@@ -669,6 +669,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
+             live_step_events(mut app, move events, mic_auth, now_ns, mut db)
+             live_poll_backup_notice(mut app, now_ns)
+         }
++        live_sync_hex_microphone(mut app)
+         live_step_post_paste(mut app, mut loop_st.corr_watch, now_ns, mut db)
+         if std.os.linux() && app.hud.layer_shell {
+             let wl_preview = now_ns < app.hud.preview_until_ns && app.hud.mode is .Hidden
+@@ -732,6 +733,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
+     if dead_draft != 0 { host_asr_free(dead_draft) }
+     media_guard_on_stop(mut app.media, app.settings.silent_gate, host_now_ns())
+     host_muffle_teardown()
++    let _ = host_virtual_mic_set(false, false)
+     host_play_stop()
+     app.hotkey_handle = 0
+     host_hotkey_stop(hk)
+diff --git a/src/live/companion.blood b/src/live/companion.blood
+index ebdf182..c71c237 100644
+--- a/src/live/companion.blood
++++ b/src/live/companion.blood
+@@ -160,6 +160,7 @@ priv fn companion_snap(hs: LiveHudState, ls: LiveSettings, asr: u64, now_ns: u64
+         compute_device: ls.compute_device,
+         avoid_bt_hfp: ls.avoid_bt_hfp,
+         keep_mic_open: ls.keep_mic_open,
++        hex_microphone_failed: ls.hex_microphone_failed,
+         save_audio_enabled: ls.save_audio_enabled,
+         live_preview: ls.live_preview,
+         hud_visible: ls.hud_visible,
+diff --git a/src/live/dispatch.blood b/src/live/dispatch.blood
+index 8215500..4173474 100644
+--- a/src/live/dispatch.blood
++++ b/src/live/dispatch.blood
+@@ -606,6 +606,8 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut
+         onboarding_observe_live_command(mut app, cmd)
+         match cmd {
+             Command.StartCapture { gen, pre_roll_ms } => {
++                // Before the slower start work, so a call hears as little of the dictation as possible.
++                live_sync_hex_microphone(mut app)
+                 if labs_ensure_model_loaded(mut app, now_ns) {
+                     asr = app.models.active_handle
+                     stream_asr = app.models.stream_handle()
+diff --git a/src/live/settings.blood b/src/live/settings.blood
+index 031bed6..fa49505 100644
+--- a/src/live/settings.blood
++++ b/src/live/settings.blood
+@@ -94,6 +94,8 @@ priv struct LiveSettings {
+     save_audio_enabled: bool = false
+     avoid_bt_hfp: bool = true
+     keep_mic_open: bool = true
++    hex_microphone_failed: bool = false
++    hex_microphone_was_on: bool = false
+     hex_import_available: bool = false
+     screen_vocab_enabled: bool = true
+     app_modes_enabled: bool = true
+@@ -483,12 +485,40 @@ priv fn apply_live_avoid_bt_hfp(mut app: LiveRuntime, enabled: bool) needs { hex
+     audio_on_avoid_bt_changed(mut app.audio, app.machine.is_active() || live_mic_active(app))
+ }
+ 
++/// True while the mic must stay open between dictations: the user keeps it ready, or call apps
++/// hear it through Hex Microphone.
++@budget(max_heap_allocs: 0)
++priv fn live_keeps_mic_open(ls: LiveSettings) -> bool {
++    ls.keep_mic_open || live_hex_microphone_on(ls)
++}
++
++@budget(max_heap_allocs: 0)
++priv fn live_hex_microphone_on(ls: LiveSettings) -> bool {
++    ls.labs.hex_microphone && hex_microphone_lab_supported()
++}
++
++/// Keeps Hex Microphone running while it is on, silent for call apps while a dictation records.
++priv fn live_sync_hex_microphone(mut app: LiveRuntime) needs { hex_host.AudioHost } {
++    let dictating = app.machine.phase is .Recording || app.machine.phase is .ReleaseTail
++    let on = live_hex_microphone_on(app.settings)
++    let failed = !host_virtual_mic_set(on, dictating)
++    if failed != app.settings.hex_microphone_failed {
++        app.settings.hex_microphone_failed = failed
++        app.history.dirty = true
++    }
++    // Only a mic opened while Hex Microphone is on is kept from recording it, so reopen on a change.
++    if on != app.settings.hex_microphone_was_on && !live_mic_active(app) {
++        app.settings.hex_microphone_was_on = on
++        audio_close_idle(mut app.audio)
++    }
++}
++
+ /// Updates `keep_mic_open` in settings and audio pipeline, releasing an idle mic immediately
+ /// when disabled (re-opening when enabled is handled by the live tick or next `StartRequested`).
+ priv fn apply_live_keep_mic_open(mut app: LiveRuntime, enabled: bool) needs { hex_host.AudioHost } {
+     app.settings.keep_mic_open = enabled
+-    app.audio.keep_mic_open = enabled
+-    if !enabled && !live_mic_active(app) && app.audio.handle != 0 {
++    app.audio.keep_mic_open = live_keeps_mic_open(app.settings)
++    if !app.audio.keep_mic_open && !live_mic_active(app) && app.audio.handle != 0 {
+         audio_close_idle(mut app.audio)
+     }
+ }
+diff --git a/src/models.blood b/src/models.blood
+index 8597155..d9bb6bb 100644
+--- a/src/models.blood
++++ b/src/models.blood
+@@ -591,24 +591,29 @@ priv fn audio_skip_auto_pick(d: AudioDevice) -> bool {
+ /// When `avoid_bt_hfp` is enabled and the system default input is a Bluetooth headset/AirPods,
+ /// returns the best non-Bluetooth, non-virtual, non-Continuity mic (preferring external/Studio
+ /// mic, then Built-in) so macOS never drops music playback to 8 kHz HFP phone-call audio.
++/// A Hex Microphone default is always replaced, by a Bluetooth mic if there is no other: it carries
++/// Hex's own capture.
+ priv fn pick_hfp_safe_mic_uid(devices: [AudioDevice], avoid_bt_hfp: bool) -> str {
+-    if !avoid_bt_hfp || devices.len() == 0 { return "" }
+     let def_is_bt = false
++    let def_is_hex = false
+     for d in devices {
+         if d.is_default {
+             def_is_bt = d.is_bluetooth
++            def_is_hex = is_hex_microphone(d.name)
+             break
+         }
+     }
+-    if !def_is_bt { return "" }
++    if !def_is_hex && !(avoid_bt_hfp && def_is_bt) { return "" }
+     // Prefer wired/USB/Studio microphones first, then Built-in Microphone, skipping virtual and Continuity inputs.
+     let builtin_uid = ""
++    let bt_uid = ""
+     for d in devices {
++        if d.is_bluetooth && bt_uid.len() == 0 { bt_uid = d.uid.clone() }
+         if d.is_bluetooth || audio_skip_auto_pick(d) { continue }
+         if !d.is_builtin { return d.uid.clone() }
+         if builtin_uid.len() == 0 { builtin_uid = d.uid.clone() }
+     }
+-    builtin_uid
++    if def_is_hex && builtin_uid.len() == 0 { bt_uid } else { builtin_uid }
+ }
+ 
+ /// Friendly label for the selected microphone (`""` -> `"System Default"` or the default's name).
+diff --git a/src/settings/view.blood b/src/settings/view.blood
+index 2d95d88..16d158f 100644
+--- a/src/settings/view.blood
++++ b/src/settings/view.blood
+@@ -143,6 +143,7 @@ priv struct SettingsSnap {
+     compute_device: ComputeDevice = ComputeDevice.Auto
+     avoid_bt_hfp: bool = true
+     keep_mic_open: bool = true
++    hex_microphone_failed: bool = false
+     save_audio_enabled: bool = false
+     live_preview: bool = false
+     hud_visible: bool = true

@@ -3,7 +3,10 @@ use crate::util;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::Path, process::Command};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
 
 const RELEASE: &str = "https://anoma.ly/release/hex/desktop/beta.json";
 
@@ -94,13 +97,17 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<String> {
     Ok(response.body_mut().read_to_string()?)
 }
 
+fn nix_build(attribute: &str) -> Result<Output> {
+    Command::new("nix")
+        .args(["build", "--no-link", "--no-update-lock-file"])
+        .arg(format!(".#{attribute}"))
+        .output()
+        .context("start nix")
+}
+
 /// Nix reports a source's real hash when it builds one that has none.
 fn missing_hash(source: &str) -> Result<String> {
-    let output = Command::new("nix")
-        .args(["build", "--no-link", "--no-update-lock-file"])
-        .arg(format!(".#blood-hex.sources.{source}"))
-        .output()
-        .context("start nix")?;
+    let output = nix_build(&format!("blood-hex.sources.{source}"))?;
     let log = String::from_utf8_lossy(&output.stderr);
     log.lines()
         .find_map(|line| line.trim().strip_prefix("got:"))
@@ -120,7 +127,14 @@ fn fill_hashes(pins: &mut Pins, path: &Path) -> Result<()> {
             *hash = missing_hash(source)?;
         }
     }
-    pins.write(path)
+    pins.write(path)?;
+    let package = nix_build("blood-hex")?;
+    ensure!(
+        package.status.success(),
+        "Blood Hex does not build with the patch in pkgs/blood-hex; drop the patch if upstream merged it: {}",
+        String::from_utf8_lossy(&package.stderr)
+    );
+    Ok(())
 }
 
 /// Run from the repository root: hashes come from the flake's own fetchers.
