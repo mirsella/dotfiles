@@ -26,3 +26,7 @@ UUID="58D9ECF16BCE7A8E"        /run/media/mirsella/data       ntfs-3g    default
 
 # tmpfs for /tmp
 tmpfs	/tmp	tmpfs	defaults,size=32G,mode=1777,nosuid,nodev	0	0
+
+# Keep changing stores out of Timeshift root snapshots
+UUID=18dc205e-4518-49a0-b693-290f81634fef /nix btrfs rw,relatime,compress=zstd:3,ssd,discard=async,space_cache=v2,subvol=/@nix 0 0
+UUID=18dc205e-4518-49a0-b693-290f81634fef /var/lib/docker btrfs rw,relatime,compress=zstd:3,ssd,discard=async,space_cache=v2,subvol=/@docker 0 0
