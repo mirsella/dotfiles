@@ -168,7 +168,7 @@
       # releases. Camoufox renamed its archives to camoucat in 159 prereleases.
       localPackages = [
         "agent-tools"
-        "blood-hex" # The compiler, app and transcription engine move together.
+        "blood-hex" # update-blood-hex moves the app and its toolchain together.
         "camofox-browser"
         "camoufox"
         "context7-account-broker"
@@ -202,12 +202,20 @@
             echo "Run from the dotfiles repository root" >&2
             exit 1
           fi
+          # Deploys skip Immich, which only Predator runs and whose new series need review.
+          immich=1
+          case "''${1-}" in
+            "") ;;
+            --workstation) immich= ;;
+            *) echo "Usage: update-packages [--workstation]" >&2; exit 2 ;;
+          esac
 
           nix flake update
           # One broken package must not hold back the rest; report it at the end.
           failed=()
           ${updateCommands}
-          host-tools update-immich || failed+=(immich)
+          host-tools update-blood-hex || failed+=(blood-hex)
+          if [[ -n $immich ]]; then host-tools update-immich || failed+=(immich); fi
           nix eval .#ci.drvPath --raw --no-update-lock-file >/dev/null || failed+=("CI sources")
           nix flake check --no-build --no-update-lock-file || failed+=("flake check")
           if (( ''${#failed[@]} )); then

@@ -17,6 +17,21 @@ it and move on.
 3. Record `old=$(git rev-parse @{u})`, then `git pull --rebase` and
    `git push`.
 
+### Update packages
+
+When `deploy-plan` lists main or laptop as a target, update everything Nix
+manages before pushing:
+
+1. Note whether `deploy-plan` lists Predator. The update changes the shared
+   lock file, so Predator always differs afterward; apply it only if it was
+   listed before. Otherwise its nightly upgrade picks the update up.
+2. With the other work committed, run `nix run .#update-packages -- --workstation`.
+   It updates the flake inputs, every package and Blood Hex, and skips Immich.
+3. Build both profiles, `.#homeConfigurations.{main,laptop}.activationPackage`.
+4. If a package fails to update or build, `git restore` its files, or its input
+   in `flake.lock`, and build again. Deploy the rest and report what was held back.
+5. Commit the result on its own as `chore(deps): update flake inputs and packages`.
+
 ## 2. Sync the other checkouts
 
 On each other host, in `~/dev/dotfiles`:

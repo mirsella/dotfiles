@@ -41,34 +41,40 @@
 }:
 let
   inherit (llvmPackages) stdenv;
-  # All of these pins come from scripts/install-toolchain.sh; update them together.
-  bloodVersion = "0.0.26";
-  bloodRev = "5e39bf1df33b6f948a10ad29dc8060682bf0233d";
-  transcribeRev = "7e3eca579c05792b37a693c322866ef3a4f097a3";
-  wgpuVersion = "v29.0.1.1";
+  # `host-tools update-blood-hex` writes these together: the app's release and the
+  # toolchain that its scripts/install-toolchain.sh names.
+  pins = lib.importJSON ./pins.json;
+  inherit (pins) bloodVersion bloodRev transcribeRev wgpuVersion;
+
+  src = fetchFromGitHub {
+    owner = "anomalyco";
+    repo = "hex";
+    inherit (pins) rev;
+    hash = pins.hashes.src;
+  };
 
   compiler = fetchurl {
     url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-linux-x86_64.tar.gz";
-    sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+    sha256 = pins.compilerSha256;
   };
   bloodPackages = fetchFromGitHub {
     owner = "anomalyco";
     repo = "blood";
     rev = bloodRev;
     sparseCheckout = [ "pkg" ];
-    hash = "sha256-XK+bGV7r2DRj5/ps/ML+DxtFhPGEptSoxHh8GrVZQco=";
+    hash = pins.hashes.bloodPackages;
   };
   transcribe = fetchFromGitHub {
     owner = "anomalyco";
     repo = "transcribe.cpp";
     rev = transcribeRev;
     fetchSubmodules = true;
-    hash = "sha256-ahUtERsA26QyR2MBcxlU5XB2GQI4Bk7/+HAnLqkwCMk=";
+    hash = pins.hashes.transcribe;
   };
   wgpu = fetchzip {
     url = "https://github.com/gfx-rs/wgpu-native/releases/download/${wgpuVersion}/wgpu-linux-x86_64-release.zip";
     stripRoot = false;
-    hash = "sha256-/EJ6yy1PETqcny5d2ZM2ZJ5VgVTDvqGaSSmIvqamcwM=";
+    hash = pins.hashes.wgpu;
   };
   # Opened with dlopen, so autoPatchelf cannot see them.
   runtimeLibraries = [ alsa-lib dbus libGL libx11 libxext libxi libxrandr libxtst pulseaudio vulkan-loader wayland ];
@@ -76,13 +82,10 @@ let
 in
 stdenv.mkDerivation {
   pname = "blood-hex";
-  version = "4.0.0-beta.23";
-  src = fetchFromGitHub {
-    owner = "anomalyco";
-    repo = "hex";
-    rev = "188db945925da402b59e7ee0ea7814a224d30c00";
-    hash = "sha256-JvcRRb6vtXQNIUgYYNHbSbwBnwnVAUZ3aEuSpBILV3U=";
-  };
+  inherit (pins) version;
+  inherit src;
+  # The updater builds each one to learn its hash.
+  passthru.sources = { inherit src bloodPackages transcribe wgpu; };
 
   nativeBuildInputs = [ autoPatchelfHook cmake makeWrapper ninja shaderc ];
   buildInputs = [

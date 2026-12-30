@@ -46,6 +46,7 @@ mod tests;
 mod theme;
 mod tree_scan;
 mod uki;
+mod update_blood_hex;
 mod update_immich;
 mod util;
 mod worktree_prune;
@@ -346,6 +347,11 @@ Examples:
     BluetoothVolume,
     /// Print the split keyboard's battery levels as JSON, or null when disconnected.
     KeyboardBattery,
+    /// Move Blood Hex and its toolchain pins to the newest published beta.
+    UpdateBloodHex {
+        #[arg(default_value = "pkgs/blood-hex/pins.json")]
+        pins: PathBuf,
+    },
     /// Bump the tracked Immich pins to the newest stable release in their major.
     UpdateImmich {
         #[arg(default_value = "modules/nixos/immich/images.json")]
@@ -504,6 +510,7 @@ fn run() -> Result<()> {
         }
         Commands::BluetoothVolume => bluetooth_volume::run(),
         Commands::KeyboardBattery => keyboard_battery::run(),
+        Commands::UpdateBloodHex { pins } => update_blood_hex::run(&pins),
         Commands::UpdateImmich {
             pins,
             nightly_preview,
