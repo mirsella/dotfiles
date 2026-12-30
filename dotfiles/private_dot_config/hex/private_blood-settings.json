@@ -31,6 +31,6 @@
   "tech_words_enabled": "1",
   "typing_wpm": "40",
   "unload_idle": "1",
-  "unload_idle_minutes": "5",
+  "unload_idle_minutes": "15",
   "while_dictating_media": "mute"
 }
