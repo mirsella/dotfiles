@@ -439,6 +439,8 @@ in
         "services/rio-cargo.desktop".New = "Ctrl+Alt+T";
         "services/org.kde.konsole.desktop"._launch = [ ];
         "services/com.mitchellh.ghostty.desktop"._launch = [ ];
+        # Meta+Esc cancels a Blood Hex dictation, and the app cannot block the keys.
+        "services/org.kde.plasma-systemmonitor.desktop"._launch = [ ];
       };
 
       configFile = {

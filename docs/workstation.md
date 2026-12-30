@@ -272,6 +272,9 @@ warns in the journal and starts with the local settings.
 machine keeps its own history, recordings, meetings folder, model path and
 compute device.
 
+Meta+Escape cancels a dictation: `cancel_hotkey` is `custom:tap:cmd+Key53`, because
+the app has no name for Escape and cannot record it.
+
 Its Wayland shortcuts need the `input` group, which lets every program of that
 user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for
 remote control permission. To go back to Hex 3, disable `workstation.bloodHex.enable`
