@@ -42,76 +42,8 @@
       },
       "replacements": [
         {
-          "matched_phrase": "Tiffy",
-          "output": "T3"
-        },
-        {
-          "matched_phrase": "TFUS",
-          "output": "T3"
-        },
-        {
-          "matched_phrase": "Tfue",
-          "output": "T3"
-        },
-        {
-          "matched_phrase": "Chiffy",
-          "output": "T3"
-        },
-        {
-          "matched_phrase": "voxtrite",
-          "output": "voxride"
-        },
-        {
-          "matched_phrase": "voxrite",
-          "output": "voxride"
-        },
-        {
-          "matched_phrase": "Post-Hug",
-          "output": "PostHog"
-        },
-        {
-          "matched_phrase": "post-organ",
-          "output": "PostHog"
-        },
-        {
-          "matched_phrase": "post-tug",
-          "output": "PostHog"
-        },
-        {
-          "matched_phrase": "ClinkCode",
-          "output": "cleancode"
-        },
-        {
-          "matched_phrase": "CloudCode",
-          "output": "Claude Code"
-        },
-        {
-          "matched_phrase": "Shimua",
-          "output": "chezmoi"
-        },
-        {
-          "matched_phrase": "My T-minions",
-          "output": "Mighty Minions"
-        },
-        {
-          "matched_phrase": "engines.md",
-          "output": "AGENTS.md"
-        },
-        {
-          "matched_phrase": "Parakit",
-          "output": "Parakeet"
-        },
-        {
-          "matched_phrase": "Aconadi",
-          "output": "Akonadi"
-        },
-        {
           "matched_phrase": "comparaison",
           "output": "comparison"
-        },
-        {
-          "matched_phrase": "voxri.com",
-          "output": "voxride.com"
         },
         {
           "matched_phrase": "voxricom",
