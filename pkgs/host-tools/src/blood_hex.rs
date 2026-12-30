@@ -498,16 +498,6 @@ fn capture(executable: &Path, paths: &Paths) -> Result<()> {
 }
 
 fn capture_words(executable: &Path, paths: &Paths, live: &Settings, base: &Settings) -> Result<()> {
-    if let Some(finds) = rule_finds(live) {
-        let vocabulary = live.get(VOCABULARY).map(|raw| terms(raw)).transpose()?;
-        for term in vocabulary.unwrap_or_default().keys() {
-            if !finds.contains(&term.to_lowercase()) {
-                eprintln!(
-                    "warning: Blood Hex will recreate the deleted rule for {term:?}; delete the vocabulary term instead"
-                );
-            }
-        }
-    }
     let original: Value = serde_json::from_str(&util::read(&paths.hex)?)?;
     let mut hex = original.clone();
     let overlaps = merge_words(&mut hex, live, base, true)?;
@@ -540,33 +530,11 @@ fn capture_words(executable: &Path, paths: &Paths, live: &Settings, base: &Setti
     write(&paths.hex, &hex)
 }
 
-/// What each of the app's replacement rules looks for.
-fn rule_finds(settings: &Settings) -> Option<BTreeSet<String>> {
-    let rules = settings.get(REPLACEMENTS)?.lines();
-    Some(
-        rules
-            .filter_map(|line| line.split_once("=>"))
-            .map(|(find, _)| find.trim_start_matches('~').to_lowercase())
-            .collect(),
-    )
-}
-
 /// The app's words in the shape of Hex's bundle.
 fn words(settings: &Settings) -> Result<Value> {
-    let mut terms = settings
+    let terms = settings
         .get(VOCABULARY)
         .map_or_else(|| Ok(Terms::new()), |raw| terms(raw))?;
-    // The app derives a rule from each spelling, so a missing rule was deleted.
-    // Drop its spelling, or the next conversion would derive the rule again.
-    // The app escapes some characters in rules; leave those spellings alone.
-    if let Some(finds) = rule_finds(settings) {
-        for sounds in terms.values_mut() {
-            sounds.retain(|sound| {
-                sound.contains(['\\', ';', '=', '\n', '\r'])
-                    || finds.contains(&sound.to_lowercase())
-            });
-        }
-    }
     // The app stores the rules it derives from vocabulary next to the user's own.
     let derived = |find: &str, output: &str| {
         terms.get(output).is_some_and(|sounds| {
@@ -807,28 +775,6 @@ mod tests {
         assert_eq!(
             blood_bundle(&paths.blood)?,
             settings(&[("hud_height", "28")])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn deleting_a_derived_rule_drops_its_spelling() -> Result<()> {
-        let vocabulary = json!({"terms": [{"term": "Hex", "soundsLike": ["X", "Hecks"]}]});
-        let with = |rules| {
-            settings(&[
-                (VOCABULARY, vocabulary.to_string().as_str()),
-                (REPLACEMENTS, rules),
-            ])
-        };
-        let mut hex = json!({
-            "vocabulary": [{"sounds_like": ["X", "Hecks"], "term": "Hex"}],
-            "dictation_processing": {"default_mode": {"replacements": []}},
-        });
-        let base = with("hex=>Hex\nX=>Hex\nHecks=>Hex");
-        merge_words(&mut hex, &with("hex=>Hex\nHecks=>Hex"), &base, true)?;
-        assert_eq!(
-            hex["vocabulary"],
-            json!([{"sounds_like": ["Hecks"], "term": "Hex"}])
         );
         Ok(())
     }
