@@ -1,0 +1,43 @@
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index cc146376..9f1c4fe6 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -888,6 +888,11 @@ fn event_result_for_store_admission(
+     }
+ }
+ 
++/// Rust outputs above this size are used but not stored. One such entry evicts
++/// many small ones, and a crate this large rarely gets built twice from the
++/// same sources. Incremental compilation still covers its edits.
++const MAX_STORED_OUTPUT_BYTES: u64 = 1536 << 20;
++
+ /// Apply the local admission threshold without suppressing remote publication.
+ /// A publish-capable path with a writable remote needs the local canonical
+ /// entry as its upload source. Callers without remote publication must pass
+@@ -5370,6 +5375,26 @@ fn run_parsed_rustc(
+         let _ = unit.observe_build(&cache_key, fields);
+     }
+ 
++    let output_size = result.artifacts.total_size();
++    if output_size > MAX_STORED_OUTPUT_BYTES {
++        let elapsed = start.elapsed().as_millis() as u64;
++        log_event(
++            config,
++            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
++                .rebuilt_observed(rebuilt.clone())
++                .skip_reason("output-size")
++                .compile_time_ms(compile_time_ms)
++                .size(output_size)
++                .keyed(&entry_key.key, key_ms, key_hash_stats)
++                .lookup_ms(lookup_ms)
++                .key_record(key_record),
++        );
++        print_progress(crate_name, EventResult::Skipped, elapsed, output_size);
++        clean_incremental_dir(config, args);
++        drop(lock);
++        return Ok(result.exit_code);
++    }
++
+     // 5. Store the output files
+     let prepare_start = std::time::Instant::now();
+     let trace_prepare = crate::phase_trace::phase("store_prepare");

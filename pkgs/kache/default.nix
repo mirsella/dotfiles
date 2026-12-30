@@ -27,6 +27,7 @@ rustPlatform.buildRustPackage rec {
     ./uncached-permits.patch
     ./build-script-executables.patch
     ./git-revision-paths.patch
+    ./output-size-limit.patch
   ];
   postPatch = ''
     substituteInPlace crates/kache-ipc/src/execution/unix_client.rs \

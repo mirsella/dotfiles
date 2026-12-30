@@ -69,6 +69,13 @@ declare the files it reads. Only
 crate identity. Compiler messages and backtraces show `any` in place of the
 revision.
 
+`output-size-limit.patch` skips storing rustc outputs above 1.5 GiB. In
+practice that is Mighty Minions' `libgame_client`: from Dec 23 to 30 it took 36%
+of the bytes main stored and gave three hits that saved five minutes. In an LRU
+replay, leaving its large outputs out halved the recompiles of evicted entries.
+Its check and clippy outputs are smaller and stay cached. A skipped compile
+keeps its incremental state and logs `skip_reason` `output-size`.
+
 `build-script-executables.patch` caches build-script binaries even with
 `cache_executables = false`. Cargo runs them and never hands them to the user,
 they are small, and only `build.rs`, build dependencies or the toolchain change
