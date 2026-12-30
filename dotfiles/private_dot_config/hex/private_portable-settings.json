@@ -304,7 +304,10 @@
         "H3 code",
         "G3 Code",
         "GV code",
-        "Tiffcode"
+        "Tiffcode",
+        "TFI code",
+        "TFU code",
+        "HFC code"
       ],
       "term": "T3 Code"
     },
@@ -315,7 +318,9 @@
         "Tiff",
         "Tfue",
         "TFU",
-        "Chiffy"
+        "Chiffy",
+        "TFI",
+        "HFC"
       ],
       "term": "T3"
     },
@@ -323,7 +328,8 @@
       "sounds_like": [
         "Post-Hug",
         "post-organ",
-        "post-tug"
+        "post-tug",
+        "postdoc"
       ],
       "term": "PostHog"
     },
@@ -385,7 +391,12 @@
       ],
       "term": "opus-5.5"
     },
-    "OpenCode",
+    {
+      "sounds_like": [
+        "open code"
+      ],
+      "term": "OpenCode"
+    },
     "Codex",
     {
       "sounds_like": [
@@ -617,6 +628,24 @@
         "X dictation"
       ],
       "term": "Hex dictation"
+    },
+    {
+      "sounds_like": [
+        "subadjuncts"
+      ],
+      "term": "subagents"
+    },
+    {
+      "sounds_like": [
+        "subadjunct"
+      ],
+      "term": "subagent"
+    },
+    {
+      "sounds_like": [
+        "X settings"
+      ],
+      "term": "Hex settings"
     }
   ],
   "vocabulary_boost": "normal"
