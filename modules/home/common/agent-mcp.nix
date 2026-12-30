@@ -96,6 +96,8 @@ let
            export SLACK_MCP_USERS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/users.json"}
            export SLACK_MCP_CHANNELS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/channels.json"}
            export SLACK_MCP_ADD_MESSAGE_TOOL=true
+           export SLACK_MCP_UPDATE_MESSAGE_TOOL=true
+           export SLACK_MCP_DELETE_MESSAGE_TOOL=true
            export SLACK_MCP_REACTION_TOOL=true
            export SLACK_MCP_ATTACHMENT_TOOL=true
            export SLACK_MCP_FILE_UPLOAD_TOOL=true

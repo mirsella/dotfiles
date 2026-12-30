@@ -2,14 +2,15 @@
 
 buildGoModule {
   pname = "slack-mcp-server";
-  version = "1.3.0-fork.1";
+  version = "1.3.0-fork.2";
   src = fetchFromGitHub {
-    # Return to upstream once its release covers uploads, DM search and thread history.
+    # Return to upstream once its release covers uploads, edit and
+    # delete, DM search and thread history.
     # https://github.com/korotovsky/slack-mcp-server/issues/247
     owner = "mirsella";
     repo = "slack-mcp-server";
-    rev = "edff484444adcc8a1d215266cb07897052c25875";
-    hash = "sha256-6oJJG4PegNVTAzBaiKVyTjHFw9cA0BYNJTEgkB4jiAw=";
+    rev = "391c2c1bf98cbff14acd227db32486c37859b0ae";
+    hash = "sha256-uvZTU5eTbX0ZusgOBzRpkeyR7YayPHieZGUVnIlARvs=";
   };
   vendorHash = "sha256-J8v/bn+aLOybBCUZkFAF9LpcYb1m50aMUV7Q0BIiK+o=";
   subPackages = [ "cmd/slack-mcp-server" ];

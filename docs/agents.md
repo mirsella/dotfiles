@@ -474,9 +474,11 @@ OpenCode starts Linear and PostHog with compact guidance. Each exposes
 `dotfiles_mcp_guidance` in Code Mode to read the original startup instructions;
 PostHog also accepts `section: "exec"` for the original command schema.
 
-For Slack attachments, stage the file in `~/.local/share/agent-mcp/slack-uploads/`
-and pass its absolute path to `file_upload`. Set `initial_comment` to send
-the caption and attachment together. The Slack user grant needs `files:write`.
+For Slack attachments, stage the files in `~/.local/share/agent-mcp/slack-uploads/`
+and pass their absolute paths to `file_upload`. Set `initial_comment` to send
+the caption with them; several entries in `files` arrive as one message. The Slack
+user grant needs `files:write`. Fix a sent message with `conversations_update_message`,
+which keeps its files. `conversations_delete_message` leaves them in Slack.
 
 `secrets/agent-mcp.json` supplies the shared SOPS/age credentials for main,
 laptop and Predator. Launchers read private runtime files; credential values
