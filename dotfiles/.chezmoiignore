@@ -101,6 +101,7 @@ update-system-backup.sh
 # Home Manager owns the portable settings helper.
 .local/bin/t3-settings
 .local/bin/hex-settings
+.local/bin/blood-hex-settings
 .local/bin/hex
 .config/autostart/anomaly.hex.desktop
 .local/share/applications/anomaly.hex.desktop
@@ -164,6 +165,7 @@ update-system-backup.sh
 .local/state/hex-settings/**
 {{- if not (or (eq .chezmoi.hostname "main") (eq .chezmoi.hostname "laptop")) }}
 .config/hex/portable-settings.json
+.config/hex/blood-settings.json
 {{- end }}
 
 {{- if eq .chezmoi.hostname "predator" }}

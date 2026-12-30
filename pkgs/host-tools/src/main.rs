@@ -5,6 +5,7 @@ mod arch_eac_repo;
 mod arch_maintenance;
 mod attention;
 mod backup;
+mod blood_hex;
 mod bluetooth_volume;
 mod boot_keys;
 mod browser;
@@ -151,10 +152,13 @@ enum Commands {
         #[command(subcommand)]
         action: portable_settings::Operation,
     },
-    /// Merge shared preferences before starting Blood Hex.
+    /// Capture or merge Blood Hex's shared settings.
     BloodHexSettings {
-        home: PathBuf,
-        preferences: PathBuf,
+        /// The app, which converts Hex's preferences to its own.
+        #[arg(long)]
+        executable: PathBuf,
+        #[command(subcommand)]
+        action: blood_hex::Operation,
     },
     /// Capture or merge Pear Desktop's portable preferences without window state or credentials.
     PearSettings {
@@ -413,9 +417,7 @@ fn run() -> Result<()> {
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),
         Commands::T3AlwaysOn { reset } => t3_always_on::run(reset),
         Commands::HexSettings { action } => hex_settings::run(action),
-        Commands::BloodHexSettings { home, preferences } => {
-            hex_settings::apply_blood(&home, &preferences)
-        }
+        Commands::BloodHexSettings { executable, action } => blood_hex::run(&executable, action),
         Commands::PearSettings { action } => pear_settings::run(action),
         Commands::HexModel { hex } => hex_model::run(&hex),
         Commands::BootstrapAgentTools { package } => agent_tools::bootstrap(&package),

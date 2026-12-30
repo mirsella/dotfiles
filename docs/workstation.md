@@ -248,35 +248,28 @@ so it takes the newest one on the branch at release time.
 
 On first start, `blood-hex.service` imports Hex 3's settings and history into
 `~/.blood-hex` and selects the Cohere model already in `~/.local/share/hex`.
-Home Manager converts the tracked Hex preferences below into Blood Hex settings
-at build time. Deploy the same bundle to share shortcuts, vocabulary and
-replacements. The workstation module sets English transcription, seven days
-of history, spoken symbols and the "stop dictation" command.
-Preferences that only Blood Hex has, such as the HUD, meetings and dictation
-modes, live in `modules/home/workstation/blood-hex-settings.json`, which wins
-over the converted values.
 
-At service start, `host-tools blood-hex-settings` applies changed preferences
-in one SQLite transaction. It keeps the last shared values in
-`~/.blood-hex/shared-settings.json`. Edits in the app stay local. If both sides
-change the same setting, the service stops and names the key in the journal.
-Reconcile that key with the shared value and restart `blood-hex.service`.
-Each machine keeps its own history, recordings, meetings folder, model path and
-compute device.
+Chezmoi tracks two files in `~/.config/hex`. `portable-settings.json`, the Hex
+bundle described below, supplies shortcuts, vocabulary and replacements, because
+T3 reads its dictionary there. `blood-settings.json` holds the other shared
+settings and wins over the converted values.
 
-To share edits made in the app, run this from the checkout on that machine, then
-review the diff and deploy. Change vocabulary and replacements in the Hex bundle
-instead, because T3 reads them there.
+- `chezmoi re-add` runs `blood-hex-settings capture`, which saves edits made in the
+  app. Vocabulary and replacements go to the Hex bundle. Words it cannot
+  represent stay local, with a warning. A setting that was never shared also
+  stays local, because Chezmoi pushes what it saves: add it to
+  `blood-settings.json` once to share it.
+- `chezmoi apply` and `update` run `blood-hex-settings sync`. It merges bundle
+  changes and restarts the app, after waiting up to a minute for a dictation,
+  meeting or screen capture to end. If it stays busy, the changes apply when the
+  service next starts.
 
-```sh
-sqlite3 -readonly ~/.blood-hex/history.sqlite "select json_group_object(key,value) from settings" |
-  jq -S --slurpfile shared ~/.blood-hex/shared-settings.json \
-    --slurpfile tracked modules/home/workstation/blood-hex-settings.json \
-    '$tracked[0] + (with_entries(select(.value != $shared[0][.key]))
-      | del(.model_path, .compute_device, .onboarding_done, .meetings_output_folder))' \
-    > /tmp/blood-hex-settings.json &&
-  cp /tmp/blood-hex-settings.json modules/home/workstation/blood-hex-settings.json
-```
+If both sides changed the same setting, sync stops and names it, and the service
+refuses to start. Run `blood-hex-settings capture` to keep the live value, then
+re-add, or `blood-hex-settings sync --force-apply` to take the bundle's; start
+the service again if it had stopped. `~/.blood-hex/shared-settings.json` keeps the
+last shared values. Each machine keeps its own history, recordings, meetings
+folder, model path and compute device.
 
 Its Wayland shortcuts need the `input` group, which lets every program of that
 user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for

@@ -1,0 +1,607 @@
+//! Sync Blood Hex's settings with the bundles chezmoi tracks.
+//!
+//! Hex's portable bundle supplies shortcuts, vocabulary and replacements, because
+//! T3 reads its dictionary there. `blood-settings.json` holds everything else and
+//! wins over the converted values. `shared-settings.json` in the app's home keeps
+//! the last shared value of each key, which tells a local edit from a shared one.
+use crate::{
+    hex_settings,
+    portable_settings::{self, read_optional, write, xdg},
+    util,
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Subcommand;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Command,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+type Settings = BTreeMap<String, String>;
+type Terms = BTreeMap<String, BTreeSet<String>>;
+
+const SERVICE: &str = "blood-hex.service";
+const VOCABULARY: &str = "vocab_v2_hexwords";
+const REPLACEMENTS: &str = "replacements";
+/// Each machine keeps its own value.
+const LOCAL: [&str; 4] = [
+    "compute_device",
+    "meetings_output_folder",
+    "model_path",
+    "onboarding_done",
+];
+
+#[derive(Subcommand)]
+pub enum Operation {
+    /// Merge the bundles before the service starts.
+    Start,
+    /// Save edits made in the app to the bundles; chezmoi re-add can then keep them.
+    Capture {
+        #[arg(long)]
+        if_present: bool,
+    },
+    /// Apply bundle changes, restarting the app once it is idle.
+    Sync {
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace local edits, including conflicting ones, with the bundles.
+        #[arg(long)]
+        force_apply: bool,
+        #[arg(long)]
+        if_present: bool,
+    },
+}
+
+struct Paths {
+    home: PathBuf,
+    hex: PathBuf,
+    blood: PathBuf,
+}
+
+pub fn run(executable: &Path, action: Operation) -> Result<()> {
+    let config = xdg("XDG_CONFIG_HOME", ".config")?.join("hex");
+    let paths = Paths {
+        home: PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?).join(".blood-hex"),
+        hex: config.join("portable-settings.json"),
+        blood: config.join("blood-settings.json"),
+    };
+    let present = paths.home.join("history.sqlite").exists();
+    match action {
+        Operation::Start => {
+            for bundle in [&paths.hex, &paths.blood] {
+                if !bundle.exists() {
+                    eprintln!(
+                        "warning: {} is missing; starting with local settings. Run chezmoi apply",
+                        bundle.display()
+                    );
+                    return Ok(());
+                }
+            }
+            apply(&paths.home, &wanted(executable, &paths)?)
+        }
+        Operation::Capture { if_present: true }
+        | Operation::Sync {
+            if_present: true, ..
+        } if !present => Ok(()),
+        Operation::Capture { .. } => capture(executable, &paths),
+        Operation::Sync {
+            dry_run,
+            force_apply,
+            ..
+        } => sync(executable, &paths, dry_run, force_apply),
+    }
+}
+
+fn wanted(executable: &Path, paths: &Paths) -> Result<Settings> {
+    // Without it, the app's defaults would replace shared settings.
+    ensure!(
+        paths.blood.exists(),
+        "missing {}; run chezmoi apply",
+        paths.blood.display()
+    );
+    let hex = util::read(&paths.hex)?;
+    let mut settings = convert(executable, &serde_json::from_str(&hex)?)?;
+    settings.extend(blood_bundle(&paths.blood)?);
+    Ok(settings)
+}
+
+fn blood_bundle(path: &Path) -> Result<Settings> {
+    let bundle: Settings = read_optional(path)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .with_context(|| format!("parse {}", path.display()))?
+        .unwrap_or_default();
+    for key in LOCAL.iter().chain(&[VOCABULARY, REPLACEMENTS]) {
+        ensure!(
+            !bundle.contains_key(*key),
+            "{} must not contain {key}",
+            path.display()
+        );
+    }
+    Ok(bundle)
+}
+
+/// Let the app convert Hex's preferences, in a throwaway profile.
+fn convert(executable: &Path, hex: &Value) -> Result<Settings> {
+    let root = tempfile::tempdir()?;
+    let (legacy, profile) = (root.path().join("legacy"), root.path().join("profile"));
+    std::fs::create_dir(&profile)?;
+    write(&legacy.join("settings.json"), hex)?;
+    util::command_output(
+        Command::new(executable)
+            .arg("--import-hex")
+            .arg(&legacy)
+            .env("HOME", root.path())
+            .env("BLOOD_HEX_HOME", &profile),
+    )?;
+    let mut settings = stored(&profile)?;
+    settings.retain(|key, _| !LOCAL.contains(&key.as_str()));
+    Ok(settings)
+}
+
+fn stored(home: &Path) -> Result<Settings> {
+    read_settings(&Connection::open_with_flags(
+        home.join("history.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?)
+}
+
+fn read_settings(db: &Connection) -> Result<Settings> {
+    db.prepare("SELECT key, value FROM settings")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()
+        .context("read Blood Hex settings")
+}
+
+fn checkpoint(home: &Path) -> Result<Settings> {
+    Ok(read_optional(&home.join("shared-settings.json"))?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn save_checkpoint(home: &Path, old: &Settings, new: &Settings) -> Result<()> {
+    if old != new {
+        write(&home.join("shared-settings.json"), &json!(new))?;
+    }
+    Ok(())
+}
+
+fn terms(raw: &str) -> Result<Terms> {
+    let value: Value = serde_json::from_str(raw).context("parse Blood Hex vocabulary")?;
+    value["terms"]
+        .as_array()
+        .context("Blood Hex vocabulary has no terms")?
+        .iter()
+        .map(|entry| {
+            let term = entry["term"]
+                .as_str()
+                .context("vocabulary entry has no term")?;
+            let sounds = entry["soundsLike"].as_array().into_iter().flatten();
+            Ok((
+                term.to_owned(),
+                sounds
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// The app orders vocabulary and rules by when they were added, so compare content.
+fn same(key: &str, left: Option<&String>, right: Option<&String>) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    match key {
+        VOCABULARY => matches!((terms(left), terms(right)), (Ok(l), Ok(r)) if l == r),
+        REPLACEMENTS => {
+            left.lines().collect::<BTreeSet<_>>() == right.lines().collect::<BTreeSet<_>>()
+        }
+        _ => false,
+    }
+}
+
+/// Keys whose shared value changed, after rejecting any that also changed locally.
+fn changes<'a>(live: &Settings, wanted: &'a Settings, base: &Settings) -> Result<Vec<&'a str>> {
+    let (mut apply, mut conflicts) = (Vec::new(), Vec::new());
+    for (key, value) in wanted {
+        let (live, base) = (live.get(key), base.get(key));
+        if same(key, live, Some(value)) || same(key, base, Some(value)) {
+            continue;
+        }
+        if same(key, live, base) {
+            apply.push(key.as_str());
+        } else {
+            conflicts.push(key.as_str());
+        }
+    }
+    ensure!(
+        conflicts.is_empty(),
+        "Blood Hex settings changed both locally and in the bundle: {}; use blood-hex-settings capture for live-wins, or sync --force-apply for bundle-wins",
+        conflicts.join(", ")
+    );
+    Ok(apply)
+}
+
+/// Blood Hex caches its settings while running, so this only runs before it starts.
+/// A conflict leaves every setting as it was.
+fn apply(home: &Path, wanted: &Settings) -> Result<()> {
+    let mut db = Connection::open_with_flags(
+        home.join("history.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let base = checkpoint(home)?;
+    for key in changes(&read_settings(&tx)?, wanted, &base)? {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [key, &wanted[key]],
+        )?;
+    }
+    tx.commit()?;
+    let mut shared = base.clone();
+    shared.extend(wanted.clone());
+    save_checkpoint(home, &base, &shared)
+}
+
+fn sync(executable: &Path, paths: &Paths, dry_run: bool, force: bool) -> Result<()> {
+    let wanted = wanted(executable, paths)?;
+    let live = stored(&paths.home)?;
+    let old = checkpoint(&paths.home)?;
+    let mut base = old.clone();
+    for (key, value) in &wanted {
+        if same(key, live.get(key), Some(value)) {
+            base.insert(key.clone(), value.clone());
+        } else if force {
+            // Treat the live value as the last shared one, so the bundle replaces it.
+            match live.get(key) {
+                Some(value) => base.insert(key.clone(), value.clone()),
+                None => base.remove(key),
+            };
+        }
+    }
+    let pending = changes(&live, &wanted, &base)?;
+    let suffix = if dry_run { " (dry run)" } else { "" };
+    if pending.is_empty() {
+        eprintln!("blood-hex-settings: Equal{suffix}");
+    } else {
+        eprintln!("blood-hex-settings: Apply {}{suffix}", pending.join(", "));
+    }
+    let local: Vec<_> = wanted
+        .iter()
+        .filter(|(key, value)| {
+            !same(key, live.get(*key), Some(value)) && !pending.contains(&key.as_str())
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !local.is_empty() {
+        eprintln!(
+            "blood-hex-settings: keeping local edits until chezmoi re-add: {}",
+            local.join(", ")
+        );
+    }
+    if dry_run {
+        return Ok(());
+    }
+    save_checkpoint(&paths.home, &old, &base)?;
+    if pending.is_empty() || !service_active()? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Some(reason) = busy(&paths.home.join("ctl.sock")) {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "warning: Blood Hex is busy ({reason}); its new settings apply when {SERVICE} next starts"
+            );
+            return Ok(());
+        }
+        sleep(Duration::from_secs(1));
+    }
+    util::run("systemctl", &["--user", "restart", SERVICE])
+}
+
+fn service_active() -> Result<bool> {
+    Ok(Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", SERVICE])
+        .status()?
+        .success())
+}
+
+/// Why a restart would interrupt the user, or `None` when nothing is in progress.
+fn busy(socket: &Path) -> Option<String> {
+    let check = || -> Result<Option<String>> {
+        let state: Value = serde_json::from_str(&ask(socket, "state --json")?)?;
+        let meeting: Value = serde_json::from_str(&ask(socket, "meeting status --json")?)?;
+        let capture = ask(socket, "capture status")?;
+        Ok(if state["mode"] != "hidden" {
+            Some(format!("dictation is {}", state["mode"]))
+        } else if meeting["state"] != "idle" {
+            Some(format!("meeting is {}", meeting["state"]))
+        } else if !capture.starts_with("phase=idle ") {
+            Some(format!("screen capture: {}", capture.trim()))
+        } else {
+            None
+        })
+    };
+    check().unwrap_or_else(|error| Some(format!("cannot read its state: {error:#}")))
+}
+
+fn ask(socket: &Path, request: &str) -> Result<String> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(format!("{request}\n").as_bytes())?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    Ok(reply)
+}
+
+/// Leaves the checkpoint alone: until chezmoi keeps the bundles, these are still
+/// local edits. The next sync records them as shared.
+fn capture(executable: &Path, paths: &Paths) -> Result<()> {
+    let live = stored(&paths.home)?;
+    let base = checkpoint(&paths.home)?;
+    let mut blood = blood_bundle(&paths.blood)?;
+    let old = blood.clone();
+    let words = |key: &str| key == VOCABULARY || key == REPLACEMENTS;
+    let mut unknown = Vec::new();
+    for (key, value) in &live {
+        if words(key) || LOCAL.contains(&key.as_str()) {
+            continue;
+        }
+        // chezmoi pushes what it saves, so a setting is shared only once reviewed.
+        if !base.contains_key(key) && !blood.contains_key(key) {
+            unknown.push(key.as_str());
+        } else if !same(key, Some(value), base.get(key)) {
+            blood.insert(key.clone(), value.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        eprintln!(
+            "warning: Blood Hex settings that are not shared: {}. Add them to {} to share them",
+            unknown.join(", "),
+            paths.blood.display()
+        );
+    }
+    if blood != old {
+        eprintln!("blood-hex-settings: Capture");
+        write(&paths.blood, &json!(blood))?;
+    }
+    if [VOCABULARY, REPLACEMENTS]
+        .iter()
+        .all(|key| same(key, live.get(*key), base.get(*key)))
+    {
+        return Ok(());
+    }
+    if let Err(error) = capture_words(executable, paths, &live, &base) {
+        eprintln!("warning: Blood Hex's vocabulary and replacements stay local: {error:#}");
+        return Ok(());
+    }
+    // Otherwise the next Hex capture would restore Hex 3's older words.
+    hex_settings::run(portable_settings::Operation::Sync {
+        dry_run: false,
+        no_capture: false,
+        force_apply: false,
+        if_present: true,
+    })
+}
+
+fn capture_words(executable: &Path, paths: &Paths, live: &Settings, base: &Settings) -> Result<()> {
+    let original: Value = serde_json::from_str(&util::read(&paths.hex)?)?;
+    let mut hex = original.clone();
+    merge_words(&mut hex, live, base)?;
+    if hex == original {
+        return Ok(());
+    }
+    let converted = convert(executable, &hex)?;
+    for key in [VOCABULARY, REPLACEMENTS] {
+        ensure!(
+            same(key, converted.get(key), live.get(key)),
+            "Hex's bundle cannot represent the edited {key}"
+        );
+    }
+    eprintln!("blood-hex-settings: Capture vocabulary and replacements");
+    write(&paths.hex, &hex)
+}
+
+/// Carry only the edited words over, leaving the bundle's other entries as written.
+fn merge_words(hex: &mut Value, live: &Settings, base: &Settings) -> Result<()> {
+    let parse = |settings: &Settings| match settings.get(VOCABULARY) {
+        Some(raw) => terms(raw),
+        None => Ok(Terms::new()),
+    };
+    let (new, old) = (parse(live)?, parse(base)?);
+    let vocabulary = hex["vocabulary"]
+        .as_array_mut()
+        .context("Hex's bundle has no vocabulary")?;
+    let is =
+        |entry: &Value, term: &str| entry.as_str().or_else(|| entry["term"].as_str()) == Some(term);
+    vocabulary.retain(|entry| {
+        !old.keys()
+            .any(|term| !new.contains_key(term) && is(entry, term))
+    });
+    for (term, sounds) in &new {
+        if old.get(term) == Some(sounds) {
+            continue;
+        }
+        let entry = json!({"sounds_like": sounds, "term": term});
+        match vocabulary.iter_mut().find(|entry| is(entry, term)) {
+            Some(existing) => *existing = entry,
+            None => vocabulary.push(entry),
+        }
+    }
+
+    // The app stores the rules it derives from vocabulary next to the user's own.
+    let derived = |terms: &Terms, find: &str, output: &str| {
+        terms.get(output).is_some_and(|sounds| {
+            let find = find.to_lowercase();
+            find == output.to_lowercase() || sounds.iter().any(|s| s.to_lowercase() == find)
+        })
+    };
+    let rules = |settings: &Settings, terms: &Terms| -> Result<Vec<(String, String)>> {
+        let lines = settings
+            .get(REPLACEMENTS)
+            .map_or("", String::as_str)
+            .lines();
+        let mut rules = Vec::new();
+        for line in lines {
+            let (find, output) = line
+                .split_once("=>")
+                .with_context(|| format!("unexpected replacement rule {line:?}"))?;
+            if !derived(terms, find, output) {
+                rules.push((find.to_owned(), output.to_owned()));
+            }
+        }
+        Ok(rules)
+    };
+    let (new, old) = (rules(live, &new)?, rules(base, &old)?);
+    let replacements = hex
+        .pointer_mut("/dictation_processing/default_mode/replacements")
+        .and_then(Value::as_array_mut)
+        .context("Hex's bundle has no Global replacements")?;
+    for (find, output) in old.iter().filter(|rule| !new.contains(rule)) {
+        replacements.retain(|r| r["matched_phrase"] != **find || r["output"] != **output);
+    }
+    for (find, output) in new.iter().filter(|rule| !old.contains(rule)) {
+        if find.starts_with('~') || find.contains('\\') || output.contains('\\') {
+            bail!("Hex has no equivalent for the replacement rule {find:?}");
+        }
+        let entry = json!({"matched_phrase": find, "output": output});
+        if !replacements.contains(&entry) {
+            replacements.push(entry);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::executable;
+
+    fn settings(pairs: &[(&str, &str)]) -> Settings {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn database(home: &Path, pairs: &[(&str, &str)]) -> Result<Connection> {
+        let db = Connection::open(home.join("history.sqlite"))?;
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        for (key, value) in pairs {
+            set(&db, key, value)?;
+        }
+        Ok(db)
+    }
+
+    fn set(db: &Connection, key: &str, value: &str) -> Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn start_preserves_local_edits_and_rejects_conflicts_atomically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let db = database(home, &[("model_path", "local"), ("hotkey", "A")])?;
+        apply(home, &settings(&[("hotkey", "A"), ("anchor", "top")]))?;
+        set(&db, "hotkey", "B")?;
+        apply(home, &settings(&[("hotkey", "A"), ("anchor", "bottom")]))?;
+        let expected = settings(&[
+            ("model_path", "local"),
+            ("hotkey", "B"),
+            ("anchor", "bottom"),
+        ]);
+        assert_eq!(read_settings(&db)?, expected);
+        assert!(apply(home, &settings(&[("hotkey", "C"), ("anchor", "top")])).is_err());
+        assert_eq!(read_settings(&db)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_shares_reviewed_edits_and_stays_local_until_they_are_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            home: dir.path().to_owned(),
+            hex: dir.path().join("hex.json"),
+            blood: dir.path().join("blood.json"),
+        };
+        let db = database(
+            &paths.home,
+            &[("model_path", "local"), ("hud_height", "28")],
+        )?;
+        apply(
+            &paths.home,
+            &settings(&[("hud_height", "28"), ("hotkey", "A")]),
+        )?;
+        let before = checkpoint(&paths.home)?;
+        set(&db, "hud_height", "30")?;
+        set(&db, "new_secret", "x")?;
+        // Words did not change, so the app must not be asked to convert anything.
+        let unused = dir.path().join("app");
+        executable(&unused, "#!/bin/sh\nexit 1\n");
+        capture(&unused, &paths)?;
+        assert_eq!(
+            blood_bundle(&paths.blood)?,
+            settings(&[("hud_height", "30")])
+        );
+        assert_eq!(checkpoint(&paths.home)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn edited_words_reach_the_hex_bundle_without_derived_rules() -> Result<()> {
+        let vocabulary = |terms: Value| json!({"version": 1, "terms": terms}).to_string();
+        let base = settings(&[
+            (REPLACEMENTS, "Tiffy=>T3\nold=>gone\nbevy=>Bevy\nBVY=>Bevy"),
+            (
+                VOCABULARY,
+                &vocabulary(json!([{"term": "Bevy", "soundsLike": ["BVY"]}])),
+            ),
+        ]);
+        let live = settings(&[
+            (
+                REPLACEMENTS,
+                "Tiffy=>T3\nfoo=>bar\nblood hex=>Blood Hex\nBlood X=>Blood Hex",
+            ),
+            (
+                VOCABULARY,
+                &vocabulary(json!([{"term": "Blood Hex", "soundsLike": ["Blood X"]}])),
+            ),
+        ]);
+        let mut hex = json!({
+            "vocabulary": ["Nushell", {"sounds_like": ["BVY"], "term": "Bevy"}],
+            "dictation_processing": {"default_mode": {"replacements": [
+                {"matched_phrase": "Tiffy", "output": "T3"},
+                {"matched_phrase": "old", "output": "gone"},
+            ]}},
+        });
+        merge_words(&mut hex, &live, &base)?;
+        let expected = json!({
+            "vocabulary": ["Nushell", {"sounds_like": ["Blood X"], "term": "Blood Hex"}],
+            "dictation_processing": {"default_mode": {"replacements": [
+                {"matched_phrase": "Tiffy", "output": "T3"},
+                {"matched_phrase": "foo", "output": "bar"},
+            ]}},
+        });
+        assert_eq!(hex, expected);
+        // Capturing again before chezmoi keeps the bundle must not duplicate anything.
+        merge_words(&mut hex, &live, &base)?;
+        assert_eq!(hex, expected);
+        Ok(())
+    }
+}

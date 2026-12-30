@@ -5,23 +5,9 @@ let
   home = "${config.home.homeDirectory}/.blood-hex";
   hex3 = "${config.xdg.dataHome}/hex";
 
-  # Convert the same portable preferences T3 uses, then add those that only
-  # Blood Hex has, captured from the app. Only the settings rows leave this
-  # isolated build; history and device choices stay on the host.
-  preferences = pkgs.runCommand "blood-hex-settings.json" { } ''
-    export HOME="$PWD" BLOOD_HEX_HOME="$PWD/profile"
-    mkdir profile legacy
-    ln -s ${../../../dotfiles/private_dot_config/hex/private_portable-settings.json} legacy/settings.json
-    ${executable} --import-hex "$PWD/legacy"
-    set_value() { ${executable} --setting "$1" "$2"; }
-    set_value model_lang en
-    set_value history_retention 7d
-    set_value spoken_symbols_enabled true
-    set_value stop_phrase_enabled true
-    set_value stop_phrase_text "stop dictation"
-    ${pkgs.sqlite}/bin/sqlite3 -readonly profile/history.sqlite \
-      "select json_group_object(key,value) from settings where key != 'compute_device'" > converted.json
-    ${lib.getExe pkgs.jq} -s add converted.json ${./blood-hex-settings.json} > "$out"
+  # Merges the bundles chezmoi tracks; the app converts Hex's preferences itself.
+  settings = pkgs.writeShellScript "blood-hex-settings" ''
+    exec ${lib.getExe pkgs.host-tools} blood-hex-settings --executable ${executable} "$@"
   '';
 
   # Import this machine's old history once, without changing Hex 3's files.
@@ -59,6 +45,7 @@ in
 
   config = lib.mkIf config.workstation.bloodHex.enable {
     home.packages = [ pkgs.blood-hex ];
+    home.file.".local/bin/blood-hex-settings".source = settings;
     xdg.dataFile."applications/blood-hex.desktop".source = "${desktop}/share/applications/blood-hex.desktop";
 
     # Keeps the app's Launch at Login toggle from adding a second launcher.
@@ -81,7 +68,7 @@ in
         Type = "exec";
         ExecStartPre = [
           (lib.getExe firstRun)
-          "${lib.getExe pkgs.host-tools} blood-hex-settings ${home} ${preferences}"
+          "${settings} start"
         ];
         # On Wayland it reads shortcuts from /dev/input, which needs the input
         # group. The user manager lingers across logins, so it gains a new group

@@ -611,6 +611,12 @@
         "Blood X"
       ],
       "term": "Blood Hex"
+    },
+    {
+      "sounds_like": [
+        "X dictation"
+      ],
+      "term": "Hex dictation"
     }
   ],
   "vocabulary_boost": "normal"

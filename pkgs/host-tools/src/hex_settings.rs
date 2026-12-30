@@ -1,13 +1,8 @@
 //! Hex reloads settings.json itself. Keep its private/device-local fields in place;
 //! only an explicit, recursively checked preference allowlist crosses machines.
-use crate::{
-    portable_settings::{self, App, Operation, Paths, xdg},
-    util,
-};
+use crate::portable_settings::{self, App, Operation, Paths, xdg};
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
 
 const HEX: App = App {
     name: "Hex",
@@ -26,50 +21,6 @@ pub fn run(action: Operation) -> Result<()> {
         state: xdg("XDG_STATE_HOME", ".local/state")?.join("hex-settings"),
     };
     portable_settings::run(&HEX, &paths, action)
-}
-
-/// Blood Hex caches its settings while running. Only merge at service start.
-/// Compare each key with the last shared value so local edits survive unrelated
-/// updates. A conflict rolls back the whole import, including vocabulary rules.
-pub fn apply_blood(home: &Path, preferences: &Path) -> Result<()> {
-    type Settings = BTreeMap<String, String>;
-    let wanted: Settings = serde_json::from_str(&util::read(preferences)?)?;
-    let checkpoint = home.join("shared-settings.json");
-    let mut db = Connection::open_with_flags(
-        home.join("history.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let base: Settings = portable_settings::read_optional(&checkpoint)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-    for (key, value) in &wanted {
-        if base.get(key) == Some(value) {
-            continue;
-        }
-        let live: Option<String> = tx
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if live.as_ref() == Some(value) {
-            continue;
-        }
-        ensure!(
-            live.as_ref() == base.get(key),
-            "Blood Hex setting {key} differs locally and in the shared configuration; resolve it before restarting"
-        );
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            [key, value],
-        )?;
-    }
-    tx.commit()?;
-    if base != wanted {
-        portable_settings::write(&checkpoint, &json!(wanted))?;
-    }
-    Ok(())
 }
 
 // An unset hotkey is null; vocabulary entries may be bare terms.
@@ -141,36 +92,6 @@ mod tests {
 
     fn read(path: &Path) -> Result<Value> {
         parse(path, &fs::read(path)?)
-    }
-
-    #[test]
-    fn blood_hex_preserves_local_edits_and_rejects_conflicts_atomically() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = dir.path();
-        let db = Connection::open(home.join("history.sqlite"))?;
-        db.execute_batch(
-            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO settings VALUES ('model_path','local'), ('hotkey','A');",
-        )?;
-        let prefs = home.join("preferences.json");
-        let value = |key| {
-            db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
-                r.get::<_, String>(0)
-            })
-        };
-        write(&prefs, &json!({"hotkey":"A", "anchor":"top"}))?;
-        apply_blood(home, &prefs)?;
-        db.execute("UPDATE settings SET value='B' WHERE key='hotkey'", [])?;
-        write(&prefs, &json!({"hotkey":"A", "anchor":"bottom"}))?;
-        apply_blood(home, &prefs)?;
-        assert_eq!(value("hotkey")?, "B");
-        assert_eq!(value("anchor")?, "bottom");
-        assert_eq!(value("model_path")?, "local");
-        write(&prefs, &json!({"hotkey":"C", "anchor":"top"}))?;
-        assert!(apply_blood(home, &prefs).is_err());
-        assert_eq!(value("anchor")?, "bottom");
-        assert_eq!(value("hotkey")?, "B");
-        Ok(())
     }
 
     #[test]

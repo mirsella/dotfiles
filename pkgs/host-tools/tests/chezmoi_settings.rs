@@ -46,7 +46,12 @@ sync)
 esac
 "#,
         );
-        fixture.script("hex-settings", "exit 0\n");
+        fixture.script("hex-settings", "echo \"hex $*\" >> \"$TEST_LOG.hex\"\n");
+        // The words it captures go on top of the bundle that Hex just wrote.
+        fixture.script(
+            "blood-hex-settings",
+            "echo \"blood $*\" >> \"$TEST_LOG.hex\"\n",
+        );
         fixture.script("pear-settings", "exit 0\n");
         let template = option_env!("HOST_TOOLS_TEST_CHEZMOI_TEMPLATE")
             .map(PathBuf::from)
@@ -188,6 +193,11 @@ fn re_add_captures_before_saving_to_source() {
     assert_eq!(
         fixture.read("calls"),
         "sync --if-running --no-capture\ncapture --if-running\nsync --if-running --no-capture\n"
+    );
+    assert_eq!(
+        fixture.read("calls.hex"),
+        "hex sync --if-present --no-capture\nblood sync --if-present\n\
+         hex capture --if-present\nblood capture --if-present\n"
     );
 }
 
