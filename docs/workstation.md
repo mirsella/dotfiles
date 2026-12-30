@@ -291,6 +291,9 @@ When both computers changed the same setting:
   computer pushed first, `scripts/chezmoi-git` rebases and pushes again.
   `.gitattributes` makes Git combine the files with `host-tools merge-settings`,
   and the later save wins.
+- Every `re-add` updates all the portable files, even if you name only one. If the
+  repository then changes an unsaved one, the next `re-add` merges both, using
+  the copy in `~/.local/state/settings-bundles`.
 
 T3 still stops when its record of the last sync is unreadable, because nothing
 then tells the two sides' edits apart.

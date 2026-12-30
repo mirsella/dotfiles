@@ -33,7 +33,9 @@ impl Fixture {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dotfiles/.chezmoiignore")
             });
-        fs::copy(ignore, fixture.path("source/.chezmoiignore")).unwrap();
+        // Only main and laptop manage the Hex bundles; Nix builds run under another name.
+        let ignore = fs::read_to_string(ignore).unwrap().replace(".chezmoi.hostname", "\"main\"");
+        fs::write(fixture.path("source/.chezmoiignore"), ignore).unwrap();
         fs::write(fixture.path("captured"), "captured\n").unwrap();
         fs::write(fixture.path("config.toml"), "").unwrap();
         fixture.script(
@@ -57,6 +59,8 @@ esac
             "echo \"blood $*\" >> \"$TEST_LOG.hex\"\n",
         );
         fixture.script("pear-settings", "exit 0\n");
+        let host_tools = env!("CARGO_BIN_EXE_host-tools");
+        fixture.script("host-tools", &format!("exec {host_tools:?} \"$@\"\n"));
         let template = option_env!("HOST_TOOLS_TEST_CHEZMOI_TEMPLATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -216,6 +220,26 @@ fn re_add_keeps_repository_changes_that_were_never_applied() {
     assert_eq!(fixture.read("source/dot_other"), "other computer\n");
     assert_eq!(fixture.read("home/.other"), "other computer\n");
     assert_eq!(fixture.read("live"), "captured\n");
+}
+
+#[test]
+fn re_add_merges_a_bundle_that_an_earlier_one_left_unsaved() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source/dot_config/hex/blood-settings.json");
+    let other = fixture.path("home/.other");
+    fixture.run(&["apply"]);
+    fixture.run(&["re-add"]);
+    let target = fixture.path("home/.config/hex/blood-settings.json");
+    fs::write(target, "{\"idle\": \"0\"}\n").unwrap();
+    // The other computer changes its setting twice, before and after a merge
+    // whose result this computer does not save.
+    fs::write(&source, "{\"height\": \"40\"}\n").unwrap();
+    fixture.run(&["re-add", other.to_str().unwrap()]);
+    fs::write(&source, "{\"height\": \"41\"}\n").unwrap();
+    fixture.run(&["re-add"]);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(source).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"height": "41", "idle": "0"}));
 }
 
 #[test]
