@@ -605,6 +605,12 @@
         "native badge"
       ],
       "term": "notif badge"
+    },
+    {
+      "sounds_like": [
+        "Blood X"
+      ],
+      "term": "Blood Hex"
     }
   ],
   "vocabulary_boost": "normal"

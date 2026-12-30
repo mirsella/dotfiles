@@ -49,7 +49,9 @@ is missing, the combined balance stays blank.
 The shaded area under the Claude forecast shows how much each plan
 contributes to the balance: peach for Ultra, mint for Max. In the open
 applet, **New chats** shows which plan would take a session at each point.
-Red means neither plan is available. The compact previews omit this strip.
+Red means neither plan is available. The compact previews show the same
+shading and an unlabeled strip. Each small block there goes to the plan with
+the most time still to show, so quick switches appear as alternating colors.
 Changing modes can move work between plans without changing
 the total. If Max is empty, every mode uses Ultra until Max refills.
 
@@ -238,9 +240,11 @@ host-tools cliproxy pace
 
 Main and laptop run Blood Hex, the Hex 4 beta. `pkgs/blood-hex` builds it
 from upstream's `blood` branch with
-Vulkan, because the official Linux build recognizes speech on the CPU only. To
-update it, change `rev`, `version` and the toolchain pins together; upstream's
-`scripts/install-toolchain.sh` lists the matching pins.
+Vulkan, because the official Linux build recognizes speech on the CPU only.
+Every main or laptop deploy moves it to the newest published beta through
+`host-tools update-blood-hex`, which writes the release's commit and matching
+toolchain to `pkgs/blood-hex/pins.json`. Upstream doesn't publish a beta's commit,
+so it takes the newest one on the branch at release time.
 
 On first start, `blood-hex.service` imports Hex 3's settings and history into
 `~/.blood-hex` and selects the Cohere model already in `~/.local/share/hex`.
@@ -248,13 +252,31 @@ Home Manager converts the tracked Hex preferences below into Blood Hex settings
 at build time. Deploy the same bundle to share shortcuts, vocabulary and
 replacements. The workstation module sets English transcription, seven days
 of history, spoken symbols and the "stop dictation" command.
+Preferences that only Blood Hex has, such as the HUD, meetings and dictation
+modes, live in `modules/home/workstation/blood-hex-settings.json`, which wins
+over the converted values.
 
 At service start, `host-tools blood-hex-settings` applies changed preferences
 in one SQLite transaction. It keeps the last shared values in
 `~/.blood-hex/shared-settings.json`. Edits in the app stay local. If both sides
 change the same setting, the service stops and names the key in the journal.
 Reconcile that key with the shared value and restart `blood-hex.service`.
-Each machine keeps its own history, recordings, model path and compute device.
+Each machine keeps its own history, recordings, meetings folder, model path and
+compute device.
+
+To share edits made in the app, run this from the checkout on that machine, then
+review the diff and deploy. Change vocabulary and replacements in the Hex bundle
+instead, because T3 reads them there.
+
+```sh
+sqlite3 -readonly ~/.blood-hex/history.sqlite "select json_group_object(key,value) from settings" |
+  jq -S --slurpfile shared ~/.blood-hex/shared-settings.json \
+    --slurpfile tracked modules/home/workstation/blood-hex-settings.json \
+    '$tracked[0] + (with_entries(select(.value != $shared[0][.key]))
+      | del(.model_path, .compute_device, .onboarding_done, .meetings_output_folder))' \
+    > /tmp/blood-hex-settings.json &&
+  cp /tmp/blood-hex-settings.json modules/home/workstation/blood-hex-settings.json
+```
 
 Its Wayland shortcuts need the `input` group, which lets every program of that
 user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for

@@ -5,8 +5,9 @@ let
   home = "${config.home.homeDirectory}/.blood-hex";
   hex3 = "${config.xdg.dataHome}/hex";
 
-  # Convert the same portable preferences T3 uses. Only the settings rows
-  # leave this isolated build; history and device choices stay on the host.
+  # Convert the same portable preferences T3 uses, then add those that only
+  # Blood Hex has, captured from the app. Only the settings rows leave this
+  # isolated build; history and device choices stay on the host.
   preferences = pkgs.runCommand "blood-hex-settings.json" { } ''
     export HOME="$PWD" BLOOD_HEX_HOME="$PWD/profile"
     mkdir profile legacy
@@ -19,7 +20,8 @@ let
     set_value stop_phrase_enabled true
     set_value stop_phrase_text "stop dictation"
     ${pkgs.sqlite}/bin/sqlite3 -readonly profile/history.sqlite \
-      "select json_group_object(key,value) from settings where key != 'compute_device'" > "$out"
+      "select json_group_object(key,value) from settings where key != 'compute_device'" > converted.json
+    ${lib.getExe pkgs.jq} -s add converted.json ${./blood-hex-settings.json} > "$out"
   '';
 
   # Import this machine's old history once, without changing Hex 3's files.
