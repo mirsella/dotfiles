@@ -42,6 +42,8 @@ const MAINTENANCE: &[&str] = &[
     "fstrim.service",
     "nix-gc.service",
     "podman-retire-images.service",
+    // Sent by this upgrade just before it may reboot.
+    "healthchecks-ping@nixos-upgrade.service",
 ];
 
 /// Flake inputs the nightly upgrade keeps at their locked revisions.
@@ -267,6 +269,10 @@ const ACTIVATION: Window = Window {
     phase: "activation",
     start: 4,
     end: 8,
+};
+const REBOOT: Window = Window {
+    phase: "reboot",
+    ..ACTIVATION
 };
 
 impl Window {
@@ -529,7 +535,7 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     match predator_boot::switch(&system)? {
         predator_boot::SwitchOutcome::Activated => {}
         predator_boot::SwitchOutcome::RebootRequired => {
-            eprintln!("Predator's new system is installed and will take effect after reboot");
+            eprintln!("Predator's new system takes full effect after a reboot");
         }
     }
     if active != planned {
@@ -541,7 +547,35 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
     collect_unused()?;
     notices::upgraded()?;
-    ping()
+    ping()?;
+    reboot_for_new_boot_files(&system, user)
+}
+
+/// Reboots an idle host once its new system boots another kernel or initrd. A
+/// night that stays busy leaves this to the next one. Comparing with the booted
+/// system also covers manual deploys.
+fn reboot_for_new_boot_files(system: &Path, user: &str) -> Result<()> {
+    if !boots_differently(Path::new("/run/booted-system"), system)? {
+        return Ok(());
+    }
+    eprintln!("The new system has another kernel or initrd; rebooting once Predator is idle");
+    if let Slot::Idle = wait_until_idle(user, REBOOT)? {
+        util::run("systemctl", &["reboot"])?;
+    }
+    Ok(())
+}
+
+fn boots_differently(booted: &Path, system: &Path) -> Result<bool> {
+    for file in ["kernel", "initrd", "kernel-modules"] {
+        let target = |root: &Path| {
+            let path = root.join(file);
+            fs::canonicalize(&path).with_context(|| format!("resolve {}", path.display()))
+        };
+        if target(booted)? != target(system)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -658,6 +692,29 @@ error: Cannot build '/nix/store/dcgv31c3zdlj062sk2wyx2ckyl59lh1a-hermes-agent-en
             [Some(false), Some(true), Some(true)]
         );
         assert_eq!(ACTIVATION.open(8), None);
+    }
+
+    #[test]
+    fn only_new_boot_files_need_a_reboot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let system = |name: &str, kernel: &str| -> Result<std::path::PathBuf> {
+            let root = dir.path().join(name);
+            fs::create_dir(&root)?;
+            for (file, target) in [
+                ("kernel", kernel),
+                ("initrd", "initrd-1"),
+                ("kernel-modules", "modules-1"),
+            ] {
+                fs::write(dir.path().join(target), "")?;
+                std::os::unix::fs::symlink(dir.path().join(target), root.join(file))?;
+            }
+            Ok(root)
+        };
+        let booted = system("booted", "kernel-1")?;
+        assert!(!boots_differently(&booted, &system("same", "kernel-1")?)?);
+        assert!(boots_differently(&booted, &system("newer", "kernel-2")?)?);
+        assert!(boots_differently(&booted, dir.path()).is_err());
+        Ok(())
     }
 
     #[test]

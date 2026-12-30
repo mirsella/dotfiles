@@ -110,8 +110,9 @@ Hosts with no target are skipped. Say which ones and why.
      `/etc/hermes-release-revision`, run
      `sudo systemctl start hermes-backup.service` and confirm it succeeded.
   4. On Predator, `sudo predator-boot switch "$toplevel"`. A `RebootRequired` outcome
-     means the new kernel or initrd waits for a manual reboot. Report it, and
-     don't reboot unless asked.
+     means the new system needs a reboot. The nightly upgrade reboots for a new
+     kernel or initrd once Predator is idle. Report it, and don't reboot
+     unless asked.
   5. Restart the timer if it was active before.
 
 ## 5. Verify

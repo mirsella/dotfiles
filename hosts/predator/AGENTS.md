@@ -14,11 +14,12 @@
   and needs 30 GiB free on root. It refreshes every flake input except
   `HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`
   and selects only eligible stable patches for Hermes and Immich
-  without writing `flake.lock` or rebooting. It rechecks idleness after
-  building and after each backup. A changed Hermes revision or Immich version
-  requires a verified backup before activation. Check the running
-  `/etc/hermes-release-tag` and `/etc/immich-images.json` before deploying:
-  the checkout can be behind.
+  without writing `flake.lock`. It rechecks idleness after building and after
+  each backup. If the activated system has another kernel or initrd than the
+  booted one, it reboots in an idle slot before 08:00, or on a later night.
+  A changed Hermes revision or Immich version requires a verified backup
+  before activation. Check the running `/etc/hermes-release-tag` and
+  `/etc/immich-images.json` before deploying: the checkout can be behind.
 - Activation does not run Chezmoi. Apply relevant files and check
   `chezmoi status` for drift. Hermes workspace instructions are re-seeded
   from [`hermes/agent-AGENTS.md`](hermes/agent-AGENTS.md) on activation.

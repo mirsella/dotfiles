@@ -100,13 +100,13 @@ The upgrade runs `nix store gc` after a successful switch. If the build
 leaves less than 30 GiB free, it also collects before the activation check
 while the result link protects the new system. Only the existing midnight
 job prunes generations under the signed boot policy.
-A successful switch restarts affected services without rebooting. NixOS
-keeps CLIProxy running until the restart step when its unit or executable
-changes. `nix run .#update-packages` on a workstation tracks stable releases;
+A successful switch restarts affected services. NixOS keeps CLIProxy running
+until the restart step when its unit or executable changes. `nix run .#update-packages` on a workstation tracks stable releases;
 the nightly input refresh does not advance this source pin. Check for active
 streams before manual switches too. Caddy can wait for a new listener, but
-cannot resume a partially delivered response. A new kernel or initrd takes
-effect on the next manual boot.
+cannot resume a partially delivered response. If the booted kernel or initrd
+is not the activated system's, the upgrade then reboots in an idle slot before
+08:00. A night that stays busy leaves the reboot to a later one.
 The upgrade pings its own Healthchecks.io check after a successful switch and
 after a skipped night, so that check covers nights when it failed or never ran.
 Until the dedicated ping URL is installed from the `nixos-upgrade`
