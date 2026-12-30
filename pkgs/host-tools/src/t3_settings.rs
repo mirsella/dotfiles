@@ -1596,14 +1596,21 @@ struct SyncState {
     bundle: Value,
     live: Option<Value>,
     /// Workspace roots T3 had here. Records from before this field lack it.
-    #[serde(default)]
     registered: Option<BTreeSet<String>>,
 }
 
 impl SyncState {
     /// `now` lists the projects T3 has. A project it had before stays listed while
-    /// the record still contains it, so its deletion counts until it is shared.
-    fn new(load: &StateLoad, bundle: Value, live: Option<Value>, now: BTreeSet<String>) -> Self {
+    /// the record contains it and its checkout exists, so its deletion counts until
+    /// it is shared. Without a checkout it is forgotten, and cloning it again
+    /// registers it.
+    fn new(
+        load: &StateLoad,
+        bundle: Value,
+        live: Option<Value>,
+        now: BTreeSet<String>,
+        home: &Path,
+    ) -> Self {
         let mut registered = now;
         for root in load.registered().into_iter().flatten() {
             let recorded = live.as_ref().unwrap_or(&bundle)["projects"].as_array();
@@ -1611,6 +1618,7 @@ impl SyncState {
                 .into_iter()
                 .flatten()
                 .any(|p| p["workspace_root"] == root)
+                && expand_path(&root, home).is_dir()
             {
                 registered.insert(root);
             }
@@ -1991,7 +1999,10 @@ fn sync_apply_and_snapshot(
         print_diff(&diff);
         record_history(home, direction, forced, diff, &before, after)?;
     }
-    save_state(home, &SyncState::new(load, bundle_val, live, registered))?;
+    save_state(
+        home,
+        &SyncState::new(load, bundle_val, live, registered, home),
+    )?;
     println!("t3-settings sync: applied the portable bundle to live T3 settings");
     Ok(())
 }
@@ -2133,7 +2144,7 @@ fn sync(
             if stale {
                 save_state(
                     home,
-                    &SyncState::new(&load, bundle_val, live_val, registered),
+                    &SyncState::new(&load, bundle_val, live_val, registered, home),
                 )?;
                 println!(
                     "t3-settings sync: live settings and portable bundle match; recorded sync state"
@@ -2197,7 +2208,7 @@ fn sync(
             }
             save_state(
                 home,
-                &SyncState::new(&load, live_v.clone(), Some(live_v), registered),
+                &SyncState::new(&load, live_v.clone(), Some(live_v), registered, home),
             )?;
             println!(
                 "t3-settings sync: captured live T3 settings into {}",
@@ -2294,7 +2305,13 @@ fn sync(
             // changes until re-add saves them.
             save_state(
                 home,
-                &SyncState::new(&load, bundle_val.clone(), Some(bundle_val), registered),
+                &SyncState::new(
+                    &load,
+                    bundle_val.clone(),
+                    Some(bundle_val),
+                    registered,
+                    home,
+                ),
             )?;
             println!(
                 "t3-settings sync: kept other live changes; run `chezmoi re-add ~/.config/t3code/portable-settings.json` to share them"
@@ -2419,7 +2436,7 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             if shared && !matches!(load, StateLoad::Unusable) {
                 save_state(
                     &home,
-                    &SyncState::new(&load, live.clone(), Some(live), registered),
+                    &SyncState::new(&load, live.clone(), Some(live), registered, &home),
                 )?;
             }
         }
@@ -3162,6 +3179,7 @@ mod tests {
             project("~/dev/dropped", "dropped"),
             project("~/dev/elsewhere", "elsewhere"),
             project("~/dev/here", "stale title"),
+            project("~/dev/recloned", "deleted with its checkout, then cloned"),
         ]);
         let mut live = bundle(vec![project("~/dev/here", "here")]);
         let shared_val = bundle_value(&shared).unwrap();
@@ -3171,14 +3189,17 @@ mod tests {
             &StateLoad::Absent,
             shared_val.clone(),
             None,
-            BTreeSet::from(["~/dev/dropped".into(), "~/dev/here".into()]),
+            BTreeSet::from(["~/dev/dropped", "~/dev/here", "~/dev/recloned"].map(String::from)),
+            home.path(),
         );
         let load = StateLoad::Present(SyncState::new(
             &StateLoad::Present(before),
             shared_val.clone(),
             Some(shared_val),
             roots(&live.projects),
+            home.path(),
         ));
+        fs::create_dir(home.path().join("dev/recloned")).unwrap();
         keep_absent_projects(&mut live, &shared.projects, home.path(), &load);
         let kept: Vec<_> = live
             .projects
@@ -3195,7 +3216,8 @@ mod tests {
             [
                 ("~/dev/cloned", "never registered"),
                 ("~/dev/elsewhere", "elsewhere"),
-                ("~/dev/here", "here")
+                ("~/dev/here", "here"),
+                ("~/dev/recloned", "deleted with its checkout, then cloned")
             ]
         );
     }
