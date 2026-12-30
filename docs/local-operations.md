@@ -35,8 +35,9 @@
   installs Hex and matching `kache` client/daemon builds from this flake.
 - T3 portable settings live at `~/.config/t3code/portable-settings.json`.
   `chezmoi re-add` captures live settings when T3 is running; `apply` applies
-  repo changes without capturing live-only edits. Resolve conflicts with
-  the documented force flags. `t3 update` updates the CLI and service;
+  repo changes without capturing live-only edits. Edits on both sides
+  [merge](workstation.md#settings-edited-on-two-computers).
+  `t3 update` updates the CLI and service;
   desktop updates do not update `~/.local/bin/t3`. `t3-settings` uses the
   server runtime CLI without a watcher. It refuses a known version mismatch
   to avoid migrating the newer database; an unreadable version only warns.
@@ -52,8 +53,9 @@
   Locale changes take effect after a fresh login.
 - On Arch, `host-tools arch-maintenance` installs root-owned Nix GC/cache
   settings, Timeshift retention, storage timers, the SSH fail2ban jail, the I/O
-  scheduler udev rule, memory policy, the `/usr/local/bin/pass-cli` file-key
-  wrapper and `/etc/security/pam_env.conf`, which gives every session, including
+  scheduler udev rule, memory policy, a drop-in that clears timed-out crash
+  reports, the `/usr/local/bin/pass-cli` file-key wrapper and
+  `/etc/security/pam_env.conf`, which gives every session, including
   `ssh <host> <command>`, its `CARGO_HOME` and `RUSTUP_HOME`. The Nix daemon
   ignores cache settings from an untrusted Home Manager config. System Caddy
   (`/etc/caddy/Caddyfile`, `caddy.service`) and pacman hooks remain manual.

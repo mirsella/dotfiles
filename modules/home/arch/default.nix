@@ -5,6 +5,7 @@
   imports = [
     ./btrfs-reclaim.nix
     ./disk-alerts.nix
+    ./drkonqi.nix
     ./package-cache.nix
   ];
 

@@ -233,6 +233,14 @@ pub fn apply(source: &Path, oom_only: bool) -> Result<()> {
         }
         timers.push(format!("{name}.timer"));
     }
+    if Path::new("/usr/lib/drkonqi-coredump-processor").exists() {
+        install(
+            source,
+            "drkonqi-coredump-processor.conf",
+            Path::new(SYSTEMD).join("drkonqi-coredump-processor@.service.d/collect.conf"),
+        )?;
+    }
+    // Also reloads systemd for the units above.
     install_oom_protection(source)?;
     let sysctl = "/etc/sysctl.d/99-swappiness.conf";
     if install(source, "99-swappiness.conf", sysctl)? {
