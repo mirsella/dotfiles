@@ -870,6 +870,9 @@ OpenCode's `compact-skill-catalog` plugin shortens the bundled `opencode` and
 `report` descriptions. It leaves skill bodies, explicit `@skill-id` loading,
 and project overrides intact.
 
+OpenCode tells every agent to prefer `/tmp/opencode`, which is in RAM and
+contradicts `AGENTS.md`. The `no-temp-dir-advice` plugin removes that line.
+
 The old commands have migrated to skills; `commitdiff` and `autocommit` are
 retired. Home Manager owns the shared link, and chezmoi ignores it. Codex's
 built-in skills remain managed by Codex.

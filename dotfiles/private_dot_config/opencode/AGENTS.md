@@ -17,5 +17,5 @@
 ## Files and directories
 
 - If a worktree is missing, run `sweep wip` on the original host to check for saved work and restore instructions before recreating it.
-- Keep projects in `~/dev`. `/tmp` is RAM-backed, so ignore OpenCode's advice to prefer its own temporary directory. Put helper scripts, screenshots, builds, downloads, generated files, extra clones and Cargo targets in checkout-root `.scratch/`, in the working directory for a projectless T3 thread, or in `~/dev/scratch/<task>/` otherwise.
+- Keep projects in `~/dev`. `/tmp` is RAM-backed; put helper scripts, screenshots, builds, downloads, generated files, extra clones and Cargo targets in checkout-root `.scratch/`, in the working directory for a projectless T3 thread, or in `~/dev/scratch/<task>/` otherwise.
 - Do not set `TMPDIR` to a scratch directory, and never remove a temporary root while processes still use it.

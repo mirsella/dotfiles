@@ -396,9 +396,7 @@ Files under `dotfiles/system/main/` are captured system backups, not the policy
 source.
 
 `/tmp` is a tmpfs, so files left there use RAM and zram.
-`modules/home/workstation/agent-tmp.nix` deletes anything unused for three days
-and, from the next boot, links `/tmp/opencode` to `/var/tmp/opencode` on disk.
-OpenCode tells agents to prefer that folder, whatever `AGENTS.md` says.
+`modules/home/workstation/agent-tmp.nix` deletes anything unused for three days.
 
 Jobs that agents start with `systemd-run --user` stop after two days unless the
 caller sets `RuntimeMaxSec` or names a slice

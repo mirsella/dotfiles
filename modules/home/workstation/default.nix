@@ -66,7 +66,7 @@
   });
 
   xdg.configFile =
-    lib.genAttrs [ "anthropic-grant-fallback" "claude-chat-continuity" "compact-skill-catalog" "limit-retry" "local-models" "mcp-on-demand" ] (name: {
+    lib.genAttrs [ "anthropic-grant-fallback" "claude-chat-continuity" "compact-skill-catalog" "limit-retry" "local-models" "mcp-on-demand" "no-temp-dir-advice" ] (name: {
       target = "opencode/${name}.path";
       text = "${pkgs.opencode-extensions}/share/opencode/${name}";
     })

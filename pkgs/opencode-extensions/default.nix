@@ -61,6 +61,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     installPlugin compact-skill-catalog compact-skill-catalog
     installPlugin local-models local-models
     installPlugin mcp-on-demand mcp-on-demand
+    installPlugin no-temp-dir-advice no-temp-dir-advice
     installPlugin opencode-limit-retry limit-retry
     installPlugin t3-review-reuse t3-review-reuse
     installPlugin t3-tool-filter t3-tool-filter

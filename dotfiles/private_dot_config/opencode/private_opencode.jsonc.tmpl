@@ -69,7 +69,8 @@
         "pluginServers": ["browser", "computer_use", "context7-broker"]
       }
     }{{ end }}{{ if stat (joinPath .chezmoi.homeDir ".config/opencode/claude-chat-continuity.path") }},
-    { "package": "{file:~/.config/opencode/claude-chat-continuity.path}" }{{ end }}{{ end }}
+    { "package": "{file:~/.config/opencode/claude-chat-continuity.path}" }{{ end }}{{ if stat (joinPath .chezmoi.homeDir ".config/opencode/no-temp-dir-advice.path") }},
+    { "package": "{file:~/.config/opencode/no-temp-dir-advice.path}" }{{ end }}{{ end }}
   ],
   "update": "disable",
   "formatter": {},
