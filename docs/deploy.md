@@ -88,9 +88,9 @@ Hosts with no target are skipped. Say which ones and why.
   `systemctl --user restart llama-server`. If
   `curl -s 127.0.0.1:8080/models | jq -r '.data[] | select(.status.value == "loaded" or .status.value == "loading") | .id'`
   prints a model, a local session may be using it; ask before restarting.
-- **Chezmoi:** `chezmoi apply`. Its hooks sync T3, Hex and Blood Hex settings; a
-  settings conflict stops the hook. Report it rather than forcing a side. The
-  hooks skip tools missing from `PATH`, as in `ssh laptop "bash -c '...'"`, so
+- **Chezmoi:** `chezmoi apply`. Its hooks sync T3, Hex and Blood Hex settings
+  and merge edits made on both sides. Report any setting they name as changed on
+  both, and any error that stops them. They skip tools missing from `PATH`, as in `ssh laptop "bash -c '...'"`, so
   start with `export PATH="$HOME/.nix-profile/bin:$HOME/.local/bin:$PATH"` and
   check that `blood-hex-settings` and `t3-settings` report. When `chezmoi.toml`
   itself changed, apply again to run its new hooks.

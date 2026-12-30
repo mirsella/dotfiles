@@ -1,7 +1,10 @@
 //! Three-way sync of an app's JSON settings file with a portable bundle that
 //! chezmoi tracks. Private and device-local fields stay in place; only an
 //! explicit, recursively checked allowlist crosses machines.
-use crate::util;
+use crate::{
+    settings_merge::{self, Side},
+    util,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -17,14 +20,14 @@ pub enum Operation {
         #[arg(long)]
         if_present: bool,
     },
-    /// Three-way sync. Conflicting live and repository edits require a choice.
+    /// Three-way sync. Where both sides changed the same setting, the bundle wins.
     Sync {
         #[arg(long)]
         dry_run: bool,
         /// Do not capture live-only edits (used by chezmoi apply and login).
         #[arg(long)]
         no_capture: bool,
-        /// Resolve conflicts in favor of the portable bundle; back up live data.
+        /// Replace local edits with the portable bundle; back up live data.
         #[arg(long)]
         force_apply: bool,
         #[arg(long)]
@@ -39,7 +42,7 @@ pub enum Operation {
 pub struct App {
     /// Display name in messages.
     pub name: &'static str,
-    /// The command users run to resolve conflicts.
+    /// The command that syncs this app, for messages.
     pub command: &'static str,
     pub allowlist: &'static str,
     /// Accept a value for a named definition before its structure is checked.
@@ -167,32 +170,28 @@ impl App {
         base: Option<&Value>,
         no_capture: bool,
         force: bool,
-    ) -> Result<Plan> {
+    ) -> Plan {
         if same_managed(live, wanted, wanted) {
-            return Ok(Plan::Equal);
+            return Plan::Equal;
         }
         if force || base.is_none_or(|base| same_managed(base, live, wanted)) {
-            return Ok(Plan::Apply);
+            return Plan::Apply;
         }
         if base.is_some_and(|base| same_managed(base, wanted, wanted)) {
-            return Ok(if no_capture {
+            return if no_capture {
                 Plan::Preserve
             } else {
                 Plan::Capture
-            });
+            };
         }
-        bail!(
-            "{} preferences changed both locally and in the bundle; use {} capture for live-wins, or sync --force-apply for bundle-wins",
-            self.name,
-            self.command
-        )
+        Plan::Merge
     }
 }
 
-fn merge(target: &mut Value, source: &Value) {
+fn overlay(target: &mut Value, source: &Value) {
     if let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) {
         for (key, value) in source {
-            merge(target.entry(key).or_insert(Value::Null), value);
+            overlay(target.entry(key).or_insert(Value::Null), value);
         }
     } else {
         *target = source.clone();
@@ -205,6 +204,20 @@ pub(crate) enum Plan {
     Capture,
     Preserve,
     Apply,
+    /// Both sides changed since the last sync.
+    Merge,
+}
+
+/// The part of `value` that `template` manages. A bundle leaves out settings it
+/// does not manage, which must not look like a deletion.
+fn managed(value: &Value, template: &Value) -> Value {
+    match (value, template) {
+        (Value::Object(value), Value::Object(template)) => template
+            .iter()
+            .filter_map(|(key, rule)| Some((key.clone(), managed(value.get(key)?, rule))))
+            .collect(),
+        _ => value.clone(),
+    }
 }
 
 // Compare only managed keys, without allocating filtered copies of either tree.
@@ -219,6 +232,47 @@ pub(crate) fn same_managed(left: &Value, right: &Value, template: &Value) -> boo
             }),
         _ => left == right,
     }
+}
+
+/// Live preferences on top of a bundle that may hold changes never applied here.
+fn capture_over(app: &App, paths: &Paths, live: &Value) -> Value {
+    let load = |path: &Path| -> Result<Option<Value>> {
+        read_optional(path)?
+            .map(|bytes| app.live_preferences(&parse(path, &bytes)?))
+            .transpose()
+    };
+    let (base, bundle) = match (
+        load(&paths.state.join("baseline.json")),
+        load(&paths.bundle),
+    ) {
+        (Ok(Some(base)), Ok(Some(bundle))) => (base, bundle),
+        (Ok(_), Ok(_)) => return live.clone(),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!(
+                "warning: {}: replacing the whole bundle, because it cannot be merged: {error:#}",
+                app.command
+            );
+            return live.clone();
+        }
+    };
+    let mut overlaps = Vec::new();
+    let merged = settings_merge::merge(
+        Side::new(&managed(&base, &bundle), &managed(live, &bundle)),
+        Side::new(&managed(&base, &bundle), &bundle),
+        &mut overlaps,
+    );
+    if !overlaps.is_empty() {
+        eprintln!(
+            "{}: both sides changed {}; took this computer's value",
+            app.command,
+            overlaps.join(", ")
+        );
+    }
+    let mut result = live.clone();
+    if let Some(merged) = merged {
+        overlay(&mut result, &merged);
+    }
+    result
 }
 
 pub(crate) fn execute(app: &App, paths: &Paths, action: Operation) -> Result<()> {
@@ -241,7 +295,7 @@ pub(crate) fn execute(app: &App, paths: &Paths, action: Operation) -> Result<()>
         Operation::Capture { .. } => {
             let live = app.live_preferences(&input)?;
             eprintln!("{command}: Capture");
-            write(&paths.bundle, &live)?;
+            write(&paths.bundle, &capture_over(app, paths, &live))?;
             write(&checkpoint, &live)
         }
         Operation::Sync {
@@ -266,7 +320,7 @@ pub(crate) fn execute(app: &App, paths: &Paths, action: Operation) -> Result<()>
             let base = read_optional(&checkpoint)?
                 .map(|bytes| app.live_preferences(&parse(&checkpoint, &bytes)?))
                 .transpose()?;
-            let decision = app.plan(&live, &wanted, base.as_ref(), no_capture, force_apply)?;
+            let decision = app.plan(&live, &wanted, base.as_ref(), no_capture, force_apply);
             eprintln!(
                 "{command}: {decision:?}{}",
                 if dry_run { " (dry run)" } else { "" }
@@ -275,8 +329,26 @@ pub(crate) fn execute(app: &App, paths: &Paths, action: Operation) -> Result<()>
                 return Ok(());
             }
             match decision {
-                Plan::Apply => {
-                    merge(&mut raw, &wanted);
+                Plan::Apply | Plan::Merge => {
+                    let mut result = wanted.clone();
+                    if decision == Plan::Merge {
+                        let base = base.as_ref().context("a merge needs a baseline")?;
+                        let mut overlaps = Vec::new();
+                        result = settings_merge::merge(
+                            Side::new(&managed(base, &wanted), &wanted),
+                            Side::new(&managed(base, &wanted), &managed(&live, &wanted)),
+                            &mut overlaps,
+                        )
+                        .context("merged settings are empty")?;
+                        if !overlaps.is_empty() {
+                            eprintln!(
+                                "{command}: both sides changed {}; took the shared value. The previous settings are in {}",
+                                overlaps.join(", "),
+                                paths.state.join("before-apply.json").display()
+                            );
+                        }
+                    }
+                    overlay(&mut raw, &result);
                     // The app also saves settings: reject a stale snapshot before writing.
                     ensure!(
                         read_optional(&paths.live)? == original,
@@ -286,7 +358,8 @@ pub(crate) fn execute(app: &App, paths: &Paths, action: Operation) -> Result<()>
                         util::atomic_write(&paths.state.join("before-apply.json"), &bytes)?;
                     }
                     write(&paths.live, &raw)?;
-                    merge(&mut live, &wanted);
+                    // Not the merged result: local edits must stay visible to re-add.
+                    overlay(&mut live, &wanted);
                 }
                 Plan::Capture => write(&paths.bundle, &live)?,
                 Plan::Equal => {}

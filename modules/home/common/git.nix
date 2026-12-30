@@ -33,6 +33,11 @@
         name = "mergiraf";
         driver = "mergiraf merge --timeout 30000 --git %O %A %B -s %S -x %X -y %Y -p %P -l %L";
       };
+      # .gitattributes in the dotfiles selects this for Chezmoi's app settings.
+      "merge \"settings\"" = {
+        name = "three-way merge of JSON settings";
+        driver = "host-tools merge-settings %O %A %B";
+      };
       diff.external = "difft";
       delta = {
         navigate = true;

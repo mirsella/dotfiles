@@ -35,6 +35,7 @@ mod predator_boot;
 mod predator_upgrade;
 mod retire_images;
 mod salvage;
+mod settings_merge;
 mod setup;
 mod sweep;
 mod t3_always_on;
@@ -164,6 +165,12 @@ enum Commands {
     PearSettings {
         #[command(subcommand)]
         action: portable_settings::Operation,
+    },
+    /// Git merge driver for the settings bundles that Chezmoi tracks.
+    MergeSettings {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
     },
     /// Install the selected Hex model; exit unsuccessfully until it is ready.
     HexModel {
@@ -416,6 +423,9 @@ fn run() -> Result<()> {
         Commands::CodexPluginHash { root } => codex_plugin::run(&root),
         Commands::T3Settings { base_dir, action } => t3_settings::run(base_dir, action),
         Commands::T3AlwaysOn { reset } => t3_always_on::run(reset),
+        Commands::MergeSettings { base, ours, theirs } => {
+            settings_merge::git_driver(&base, &ours, &theirs)
+        }
         Commands::HexSettings { action } => hex_settings::run(action),
         Commands::BloodHexSettings { executable, action } => blood_hex::run(&executable, action),
         Commands::PearSettings { action } => pear_settings::run(action),

@@ -134,12 +134,12 @@ Preferences changed in the app are captured into the portable bundle when
 `chezmoi re-add` runs. Repository changes reach T3 when `chezmoi apply` (or
 `chezmoi update`) runs its post-hook: `t3-settings sync --if-running
 --no-capture` applies bundle changes but never writes live-only changes back
-into the chezmoi-managed bundle. When both sides changed, sync stops with both
-diffs and leaves settings unchanged. Resolve a conflict with
-`t3-settings sync --force-capture` (live wins) or `--force-apply` (bundle wins);
-after a live-wins capture, run `chezmoi re-add` to save it to the source. The
-hook skips when no T3 server is running and passes `--dry-run` when chezmoi is
-previewing. There is no background watcher. Every overwrite, adoption, and
+into the chezmoi-managed bundle. When both sides changed, sync [merges
+them](workstation.md#settings-edited-on-two-computers). It stops only when its
+record of the last sync is unreadable: choose with `t3-settings sync
+--force-capture` (live wins) or `--force-apply` (bundle wins), and run
+`chezmoi re-add` after a live-wins capture. The hook skips when no T3 server is
+running and passes `--dry-run` when chezmoi is previewing. There is no background watcher. Every overwrite, adoption, merge and
 conflict is archived with before/after snapshots under
 `~/.local/state/agent-tools/t3-settings-history/` for recovery. If apply reports
 live-only changes, run `re-add` to save them.
@@ -164,14 +164,14 @@ The `apply` and `update` post-hooks run
 `t3-settings sync --if-running --no-capture` after chezmoi writes managed files,
 so a normal `chezmoi apply` or `chezmoi update`
 applies repository changes without modifying the portable bundle. Live-only
-changes are reported and left for `chezmoi re-add`; a conflict stops the hook
-and leaves both sides unchanged. Resolve it with the force flags, then run
-`re-add` if live settings won. Chezmoi's usual automatic commit and push apply.
+changes are reported and left for `chezmoi re-add`. Chezmoi's usual automatic
+commit and push apply.
 Review other repository changes before `re-add`; automatic commits can include
 unrelated staged changes, and the captured bundle includes project script
 commands and URLs. On each receiving machine, `chezmoi update` must first pull
-the repository successfully; it does not resolve Git conflicts or divergent work
-for you. `chezmoi update --apply=false` only pulls and does not sync settings.
+the repository successfully; Git combines only the settings bundles for you, not
+other conflicting files. `chezmoi update --apply=false` only pulls and does not
+sync settings.
 Do not `chezmoi add` the live T3 settings files.
 
 Completed migration backups under `~/dev/opencode-v1-backups` can be enrolled

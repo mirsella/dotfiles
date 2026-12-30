@@ -1,4 +1,7 @@
-use crate::util;
+use crate::{
+    settings_merge::{self, Side},
+    util,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -32,10 +35,12 @@ pub enum Operation {
     /// Reconcile live T3 settings with the portable bundle in either direction.
     ///
     /// When only one side changed since the last sync, that side wins. When
-    /// both changed, sync does nothing and exits nonzero; resolve it with
-    /// --force-apply (bundle wins) or --force-capture (live wins). With
-    /// --no-capture, live-only changes are reported and left for `chezmoi
-    /// re-add`. Every overwrite and conflict is archived under
+    /// both changed, their edits are combined, and the bundle wins where they
+    /// changed the same setting. With --no-capture, live-only changes are
+    /// reported and left for `chezmoi re-add`. Without a usable record of the
+    /// last sync there is nothing to compare against, so sync stops; choose
+    /// with --force-apply (bundle wins) or --force-capture (live wins).
+    /// Every overwrite, merge and conflict is archived under
     /// ~/.local/state/agent-tools/t3-settings-history/ for recovery.
     Sync {
         #[arg(long)]
@@ -1601,6 +1606,9 @@ enum Decision {
     /// not a conflict: the live side is backed up to history, then the bundle
     /// is applied.
     AdoptBundle,
+    /// Both sides changed since the last sync.
+    Merge,
+    /// The sync record is unusable, so neither side's edits can be told apart.
     Conflict,
 }
 
@@ -1631,7 +1639,7 @@ fn decide(load: &StateLoad, live: Option<&Value>, bundle: &Value) -> Decision {
                 // gains), taking the other side loses nothing.
                 (true, true) if carries(state.live.as_ref(), live, bundle) => Decision::ApplyBundle,
                 (true, true) if carries(Some(&state.bundle), bundle, live) => Decision::CaptureLive,
-                (true, true) => Decision::Conflict,
+                (true, true) => Decision::Merge,
             }
         }
     }
@@ -1860,6 +1868,12 @@ fn bundle_value(bundle: &Bundle) -> Result<Value> {
     serde_json::to_value(bundle).context("Serializing portable bundle")
 }
 
+fn merge_sides(winner: Side, other: Side, overlaps: &mut Vec<String>) -> Result<Bundle> {
+    let merged =
+        settings_merge::merge(winner, other, overlaps).context("merged T3 settings are empty")?;
+    serde_json::from_value(merged).context("Merging T3 settings")
+}
+
 fn write_bundle_file(path: &Path, base_dir: &Path, bundle: &Bundle) -> Result<bool> {
     let output = capture_destination(path, base_dir)?;
     let bytes = json_bytes(bundle)?;
@@ -1978,10 +1992,10 @@ fn sync(
         _ => false,
     };
     let mut decision = decide(&load, live_val.as_ref(), &bundle_val);
-    // The force flags resolve a conflict, not a decided direction: a flag
+    // The force flags pick a side when both changed, not otherwise: a flag
     // aimed at the side that did not change would silently destroy the side
     // that did, so outside a conflict the natural decision stands.
-    if decision == Decision::Conflict {
+    if matches!(decision, Decision::Conflict | Decision::Merge) {
         if force_capture {
             ensure!(
                 live_bundle.is_some(),
@@ -2180,34 +2194,72 @@ fn sync(
                 direction,
             )
         }
+        Decision::Merge => {
+            let live_v = live_val.context("t3-settings sync: live T3 settings vanished")?;
+            let StateLoad::Present(state) = &load else {
+                bail!("t3-settings sync: a merge needs a sync record");
+            };
+            let mut overlaps = Vec::new();
+            let merged = merge_sides(
+                Side::new(&state.bundle, &bundle_val),
+                Side {
+                    base: state.live.as_ref(),
+                    now: Some(&live_v),
+                },
+                &mut overlaps,
+            )?;
+            validate_bundle(policy, &merged)?;
+            let merged_val = bundle_value(&merged)?;
+            if !overlaps.is_empty() {
+                eprintln!(
+                    "t3-settings sync: live settings and the bundle both changed {}; the bundle wins, and the live values are archived under {}",
+                    overlaps.join(", "),
+                    history_dir(home).display()
+                );
+            }
+            if dry_run {
+                println!("t3-settings sync: would merge live and bundle changes (dry run)");
+                print_diff(&diff_summary(&live_v, &merged_val));
+                return Ok(());
+            }
+            sync_apply_and_snapshot(
+                &SyncTarget {
+                    policy,
+                    home,
+                    base_dir,
+                },
+                merged,
+                merged_val,
+                Some(live_v),
+                false,
+                "merge",
+            )?;
+            // Record the bundle alone, so local edits still count as live
+            // changes until re-add saves them.
+            save_state(
+                home,
+                &SyncState {
+                    version: SYNC_STATE_VERSION,
+                    bundle: bundle_val.clone(),
+                    live: Some(bundle_val),
+                },
+            )?;
+            println!(
+                "t3-settings sync: kept other live changes; run `chezmoi re-add ~/.config/t3code/portable-settings.json` to share them"
+            );
+            Ok(())
+        }
         Decision::Conflict => {
             let live_v = live_val.context("t3-settings sync: live T3 settings vanished")?;
-            // decide() only reports a conflict against a previous sync record
-            // or an unusable one; without a record there is no baseline, so
-            // the full sides render instead of changes.
-            let (live_base, bundle_base) = match &load {
-                StateLoad::Present(state) => (state.live.as_ref(), Some(&state.bundle)),
-                _ => {
-                    eprintln!(
-                        "warning: T3 sync record is missing or unusable; stopping instead of picking a winner"
-                    );
-                    (None, None)
-                }
-            };
-            let mut combined = vec!["live changes since last sync:".to_owned()];
-            combined.extend(diff_summary(live_base.unwrap_or(&Value::Null), &live_v));
-            combined.push("bundle changes since last sync:".to_owned());
-            combined.extend(diff_summary(
-                bundle_base.unwrap_or(&Value::Null),
-                &bundle_val,
-            ));
+            eprintln!("warning: T3 sync record is unusable; stopping instead of picking a winner");
+            let combined = diff_summary(&live_v, &bundle_val);
             if dry_run {
                 println!("t3-settings sync: would stop on conflicting changes (dry run)");
                 print_diff(&combined);
                 return Ok(());
             }
             eprintln!(
-                "t3-settings sync: CONFLICT — live settings and the portable bundle both changed; doing nothing"
+                "t3-settings sync: CONFLICT — live settings and the portable bundle differ; doing nothing"
             );
             print_diff(&combined);
             let duplicate = last_history_entry(home)
@@ -2262,6 +2314,25 @@ pub fn run(base_dir: Option<PathBuf>, operation: Operation) -> Result<()> {
             });
             if let Some(old) = &old {
                 keep_absent_projects(&mut bundle, &old.projects, &home);
+                // T3 may have been stopped when Chezmoi wrote this bundle, so
+                // keep its changes that never reached the live settings.
+                if let StateLoad::Present(state) = load_state(&home) {
+                    let mut overlaps = Vec::new();
+                    bundle = merge_sides(
+                        Side {
+                            base: state.live.as_ref(),
+                            now: Some(&bundle_value(&bundle)?),
+                        },
+                        Side::new(&state.bundle, &bundle_value(old)?),
+                        &mut overlaps,
+                    )?;
+                    if !overlaps.is_empty() {
+                        println!(
+                            "Both live settings and the bundle changed {}; captured the live values",
+                            overlaps.join(", ")
+                        );
+                    }
+                }
             }
             validate_bundle(&policy, &bundle)?;
             let new_val = bundle_value(&bundle)?;
@@ -3282,10 +3353,10 @@ mod tests {
             decide(&load, Some(&base), &bundle_changed),
             Decision::ApplyBundle
         );
-        // Both changed: conflict.
+        // Both changed: merge.
         assert_eq!(
             decide(&load, Some(&live_changed), &bundle_changed),
-            Decision::Conflict
+            Decision::Merge
         );
         // Both changed, but one side already carries the other's edits.
         let both = sync_bundle(json!({"client": {"a": 2, "b": true}}));
@@ -3301,7 +3372,7 @@ mod tests {
         let live_removed = sync_bundle(json!({"server": {}}));
         assert_eq!(
             decide(&load, Some(&live_removed), &bundle_changed),
-            Decision::Conflict
+            Decision::Merge
         );
         // Live reappeared after a provisioning that could not snapshot it: the
         // sides agree, so this is in sync and the record is refreshed.

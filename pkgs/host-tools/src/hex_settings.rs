@@ -132,36 +132,36 @@ mod tests {
     }
 
     #[test]
-    fn decisions_preserve_local_edits_and_require_conflict_resolution() -> Result<()> {
+    fn decisions_preserve_local_edits() -> Result<()> {
         let base = json!({"sound_effects":true});
         let local = json!({"sound_effects":false});
         let remote = json!({"sound_effects":true,"ui_language":"en"});
         assert_eq!(
-            HEX.plan(&local, &base, Some(&base), true, false)?,
+            HEX.plan(&local, &base, Some(&base), true, false),
             Plan::Preserve
         );
         assert_eq!(
-            HEX.plan(&local, &base, Some(&base), false, false)?,
+            HEX.plan(&local, &base, Some(&base), false, false),
             Plan::Capture
         );
         assert_eq!(
-            HEX.plan(&base, &remote, Some(&base), true, false)?,
-            Plan::Apply
-        );
-        assert!(
-            HEX.plan(&local, &remote, Some(&base), false, false)
-                .is_err()
-        );
-        assert_eq!(
-            HEX.plan(&local, &remote, Some(&base), true, true)?,
+            HEX.plan(&base, &remote, Some(&base), true, false),
             Plan::Apply
         );
         assert_eq!(
-            HEX.plan(&local, &local, Some(&base), true, false)?,
+            HEX.plan(&local, &remote, Some(&base), false, false),
+            Plan::Merge
+        );
+        assert_eq!(
+            HEX.plan(&local, &remote, Some(&base), true, true),
+            Plan::Apply
+        );
+        assert_eq!(
+            HEX.plan(&local, &local, Some(&base), true, false),
             Plan::Equal
         );
         assert_eq!(
-            HEX.plan(&remote, &base, Some(&remote), true, false)?,
+            HEX.plan(&remote, &base, Some(&remote), true, false),
             Plan::Equal
         );
         let template = json!({"labs":{"live_text":true},"vocabulary":["Hex"]});
@@ -174,6 +174,58 @@ mod tests {
             &template,
             &template
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_on_two_machines_merge_and_stay_capturable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths {
+            live: root.path().join("settings.json"),
+            bundle: root.path().join("portable.json"),
+            state: root.path().to_path_buf(),
+        };
+        let sync = || Operation::Sync {
+            dry_run: false,
+            no_capture: true,
+            force_apply: false,
+            if_present: false,
+        };
+        let capture = || Operation::Capture { if_present: false };
+        let settings = |language, sound, words| json!({"ui_language":language, "sound_effects":sound, "vocabulary":words});
+        write(&paths.live, &settings("en", true, json!(["shared"])))?;
+        execute(&paths, capture())?;
+        write(
+            &paths.live,
+            &settings("fr", false, json!(["shared", "local"])),
+        )?;
+        write(
+            &paths.bundle,
+            &settings("de", true, json!(["shared", "remote"])),
+        )?;
+        execute(&paths, sync())?;
+        let merged = settings("de", false, json!(["shared", "remote", "local"]));
+        assert_eq!(read(&paths.live)?, merged);
+        // Another sync changes nothing, and re-add still shares the local edits.
+        execute(&paths, sync())?;
+        assert_eq!(read(&paths.live)?, merged);
+        execute(&paths, capture())?;
+        assert_eq!(read(&paths.bundle)?, merged);
+
+        // A capture keeps bundle changes that were never applied here.
+        write(
+            &paths.bundle,
+            &settings("it", false, json!(["shared", "remote"])),
+        )?;
+        write(
+            &paths.live,
+            &settings("de", true, merged["vocabulary"].clone()),
+        )?;
+        execute(&paths, capture())?;
+        assert_eq!(
+            read(&paths.bundle)?,
+            settings("it", true, json!(["shared", "remote"]))
+        );
         Ok(())
     }
 

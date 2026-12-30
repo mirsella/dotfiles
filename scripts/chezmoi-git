@@ -12,6 +12,19 @@ case "$1" in
 	status)
 		exec git status "$@" -- .
 		;;
+	push)
+		git "$@" && exit
+		# Another computer may have saved settings first. Take its commits, let
+		# the settings merge driver combine the bundles, and push once more.
+		git fetch --quiet || exit
+		[ -n "$(git rev-list 'HEAD..@{upstream}')" ] || exit 1
+		if ! git pull --rebase --autostash; then
+			git rebase --abort 2>/dev/null
+			echo "chezmoi-git: cannot combine this commit with the remote; it stays local" >&2
+			exit 1
+		fi
+		exec git "$@"
+		;;
 	*)
 		exec git "$@"
 		;;

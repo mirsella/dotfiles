@@ -1,0 +1,5 @@
+# Combine settings that two computers saved separately; modules/home/common/git.nix
+# defines the driver.
+dotfiles/private_dot_config/hex/*.json merge=settings
+dotfiles/private_dot_config/pear-desktop/*.json merge=settings
+dotfiles/private_dot_config/t3code/*.json merge=settings

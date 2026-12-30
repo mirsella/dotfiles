@@ -264,18 +264,35 @@ settings and wins over the converted values.
   meeting or screen capture to end. If it stays busy, the changes apply when the
   service next starts.
 
-If both sides changed the same setting, sync stops and names it, and the service
-refuses to start. Run `blood-hex-settings capture` to keep the live value, then
-re-add, or `blood-hex-settings sync --force-apply` to take the bundle's; start
-the service again if it had stopped. `~/.blood-hex/shared-settings.json` keeps the
-last shared values. Each machine keeps its own history, recordings, meetings
-folder, model path and compute device.
+Conflicts resolve as described in [Settings edited on two
+computers](#settings-edited-on-two-computers). If syncing fails, the service
+warns in the journal and starts with the local settings.
+`~/.blood-hex/shared-settings.json` keeps the last shared values, and
+`replaced-settings.json` next to it the local values replaced most recently. Each
+machine keeps its own history, recordings, meetings folder, model path and
+compute device.
 
 Its Wayland shortcuts need the `input` group, which lets every program of that
 user read all keystrokes: `sudo usermod -aG input "$USER"`. Pasting asks once for
 remote control permission. To go back to Hex 3, disable `workstation.bloodHex.enable`
 in the shared module, update the host assertion and activate;
 its settings and history are untouched.
+
+## Settings edited on two computers
+
+T3, Hex, Blood Hex and Pear settings merge without asking. Edits to different
+settings combine, and so do vocabulary entries, replacements and T3 projects.
+When both computers changed the same setting:
+
+- `chezmoi apply` and `update` take the shared value, print the setting's name and
+  back up the local one. A word edited on both computers keeps the local version
+  instead.
+- `chezmoi re-add` saves this computer's value. If the other computer pushed first,
+  `scripts/chezmoi-git` rebases and pushes again. `.gitattributes` makes Git
+  combine the files with `host-tools merge-settings`, and the later save wins.
+
+T3 still stops when its record of the last sync is unreadable, because nothing
+then tells the two sides' edits apart.
 
 ## Hex 3 and shared preferences
 
@@ -314,11 +331,9 @@ the bundle. Do not add `~/.local/share/hex` to chezmoi.
 
 `chezmoi re-add` captures preferences before saving the portable file. Apply
 merges bundle changes without replacing private fields; Hex reloads the file
-while idle. Local-only edits remain untouched until capture. Conflicting edits
-stop sync: choose `hex-settings capture` for live settings or
-`hex-settings sync --force-apply` for the bundle, then re-add after capture.
-The helper keeps a baseline and the last overwritten settings file, mode 0600,
-under `~/.local/state/hex-settings`. It has no background watcher.
+while idle. Local-only edits remain untouched until capture. The helper keeps a
+baseline and the last overwritten settings file, mode 0600, under
+`~/.local/state/hex-settings`. It has no background watcher.
 
 ```sh
 chezmoi re-add ~/.config/hex/portable-settings.json
@@ -345,9 +360,7 @@ output devices, picture-in-picture state, API server secrets and scrobbler
 tokens stay on each device.
 
 The hooks match Hex: `re-add` captures, `apply` and `update` sync without
-capturing, and conflicting edits need `pear-settings capture` or
-`pear-settings sync --force-apply`. Pear rereads the file on every access, so
-sync works while it runs; plugin switches take effect after a restart. Keep
+capturing. Pear rereads the file on every access, so sync works while it runs; plugin switches take effect after a restart. Keep
 Override user agent off: it reports Chrome 130 on a newer engine, and YouTube
 then stops streams after about 40 seconds
 ([pear-desktop#4799](https://github.com/pear-devs/pear-desktop/issues/4799)).

@@ -50,7 +50,7 @@ pub enum Operation {
     Sync {
         #[arg(long)]
         dry_run: bool,
-        /// Replace local edits, including conflicting ones, with the bundles.
+        /// Replace local edits with the bundles.
         #[arg(long)]
         force_apply: bool,
         #[arg(long)]
@@ -83,7 +83,13 @@ pub fn run(executable: &Path, action: Operation) -> Result<()> {
                     return Ok(());
                 }
             }
-            apply(&paths.home, &wanted(executable, &paths)?)
+            // Dictation matters more than fresh settings, so never block the app.
+            if let Err(error) = apply(executable, &paths) {
+                eprintln!(
+                    "warning: starting with local settings, because syncing failed: {error:#}"
+                );
+            }
+            Ok(())
         }
         Operation::Capture { if_present: true }
         | Operation::Sync {
@@ -212,47 +218,115 @@ fn same(key: &str, left: Option<&String>, right: Option<&String>) -> bool {
     }
 }
 
-/// Keys whose shared value changed, after rejecting any that also changed locally.
-fn changes<'a>(live: &Settings, wanted: &'a Settings, base: &Settings) -> Result<Vec<&'a str>> {
-    let (mut apply, mut conflicts) = (Vec::new(), Vec::new());
+/// What a sync does to the live settings.
+#[derive(Debug, Default, PartialEq)]
+struct Plan {
+    /// New live values.
+    set: Settings,
+    /// Local edits that wait for re-add.
+    kept: Vec<String>,
+    /// Settings that both sides changed, where the shared value replaces this one.
+    replaced: Settings,
+    /// Words that both sides changed but could not be combined.
+    unmerged: Vec<String>,
+}
+
+/// `merge_words` returns the settings for the bundle's words plus this machine's
+/// edits. It runs only when both sides changed their words.
+fn plan(
+    live: &Settings,
+    wanted: &Settings,
+    base: &Settings,
+    merge_words: impl Fn() -> Result<Settings>,
+) -> Plan {
+    let mut plan = Plan::default();
+    let mut words = None;
     for (key, value) in wanted {
-        let (live, base) = (live.get(key), base.get(key));
-        if same(key, live, Some(value)) || same(key, base, Some(value)) {
+        let (now, base) = (live.get(key), base.get(key));
+        if same(key, now, Some(value)) {
             continue;
         }
-        if same(key, live, base) {
-            apply.push(key.as_str());
-        } else {
-            conflicts.push(key.as_str());
+        if same(key, base, Some(value)) {
+            plan.kept.push(key.clone());
+            continue;
+        }
+        let mut value = value;
+        if !same(key, now, base) {
+            if key == VOCABULARY || key == REPLACEMENTS {
+                match words.get_or_insert_with(&merge_words) {
+                    Ok(words) => value = words.get(key).unwrap_or(value),
+                    Err(error) => {
+                        eprintln!(
+                            "warning: keeping local {key}, because it cannot be merged: {error:#}"
+                        );
+                        plan.unmerged.push(key.clone());
+                        continue;
+                    }
+                }
+            } else if let Some(old) = now {
+                plan.replaced.insert(key.clone(), old.clone());
+            }
+        }
+        if !same(key, now, Some(value)) {
+            plan.set.insert(key.clone(), value.clone());
         }
     }
-    ensure!(
-        conflicts.is_empty(),
-        "Blood Hex settings changed both locally and in the bundle: {}; use blood-hex-settings capture for live-wins, or sync --force-apply for bundle-wins",
-        conflicts.join(", ")
-    );
-    Ok(apply)
+    plan
+}
+
+fn plan_sync(
+    executable: &Path,
+    paths: &Paths,
+    live: &Settings,
+    wanted: &Settings,
+    base: &Settings,
+) -> Plan {
+    plan(live, wanted, base, || {
+        let mut hex = serde_json::from_str(&util::read(&paths.hex)?)?;
+        merge_words(&mut hex, live, base)?;
+        convert(executable, &hex)
+    })
 }
 
 /// Blood Hex caches its settings while running, so this only runs before it starts.
-/// A conflict leaves every setting as it was.
-fn apply(home: &Path, wanted: &Settings) -> Result<()> {
+fn apply(executable: &Path, paths: &Paths) -> Result<()> {
+    let wanted = wanted(executable, paths)?;
     let mut db = Connection::open_with_flags(
-        home.join("history.sqlite"),
+        paths.home.join("history.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let base = checkpoint(home)?;
-    for key in changes(&read_settings(&tx)?, wanted, &base)? {
+    let base = checkpoint(&paths.home)?;
+    let plan = plan_sync(executable, paths, &read_settings(&tx)?, &wanted, &base);
+    if !plan.replaced.is_empty() {
+        let backup = paths.home.join("replaced-settings.json");
+        write(&backup, &json!(plan.replaced))?;
+        eprintln!(
+            "blood-hex-settings: both sides changed {}; took the shared value. The previous ones are in {}",
+            names(plan.replaced.keys()),
+            backup.display()
+        );
+    }
+    for (key, value) in &plan.set {
         tx.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            [key, &wanted[key]],
+            [key, value],
         )?;
     }
     tx.commit()?;
     let mut shared = base.clone();
-    shared.extend(wanted.clone());
-    save_checkpoint(home, &base, &shared)
+    // Merged words differ from the shared ones, so they still count as local edits.
+    shared.extend(
+        wanted
+            .into_iter()
+            .filter(|(key, _)| !plan.unmerged.contains(key)),
+    );
+    save_checkpoint(&paths.home, &base, &shared)
+}
+
+fn names<'a>(keys: impl IntoIterator<Item = &'a String>) -> String {
+    let keys: Vec<_> = keys.into_iter().map(String::as_str).collect();
+    keys.join(", ")
 }
 
 fn sync(executable: &Path, paths: &Paths, dry_run: bool, force: bool) -> Result<()> {
@@ -271,31 +345,33 @@ fn sync(executable: &Path, paths: &Paths, dry_run: bool, force: bool) -> Result<
             };
         }
     }
-    let pending = changes(&live, &wanted, &base)?;
+    let plan = plan_sync(executable, paths, &live, &wanted, &base);
     let suffix = if dry_run { " (dry run)" } else { "" };
-    if pending.is_empty() {
+    if plan.set.is_empty() {
         eprintln!("blood-hex-settings: Equal{suffix}");
     } else {
-        eprintln!("blood-hex-settings: Apply {}{suffix}", pending.join(", "));
+        eprintln!(
+            "blood-hex-settings: Apply {}{suffix}",
+            names(plan.set.keys())
+        );
     }
-    let local: Vec<_> = wanted
-        .iter()
-        .filter(|(key, value)| {
-            !same(key, live.get(*key), Some(value)) && !pending.contains(&key.as_str())
-        })
-        .map(|(key, _)| key.as_str())
-        .collect();
-    if !local.is_empty() {
+    if !plan.replaced.is_empty() {
+        eprintln!(
+            "blood-hex-settings: both sides changed {}; the shared value wins",
+            names(plan.replaced.keys())
+        );
+    }
+    if !plan.kept.is_empty() {
         eprintln!(
             "blood-hex-settings: keeping local edits until chezmoi re-add: {}",
-            local.join(", ")
+            names(&plan.kept)
         );
     }
     if dry_run {
         return Ok(());
     }
     save_checkpoint(&paths.home, &old, &base)?;
-    if pending.is_empty() || !service_active()? {
+    if plan.set.is_empty() || !service_active()? {
         return Ok(());
     }
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -514,21 +590,79 @@ mod tests {
     }
 
     #[test]
-    fn start_preserves_local_edits_and_rejects_conflicts_atomically() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = dir.path();
-        let db = database(home, &[("model_path", "local"), ("hotkey", "A")])?;
-        apply(home, &settings(&[("hotkey", "A"), ("anchor", "top")]))?;
-        set(&db, "hotkey", "B")?;
-        apply(home, &settings(&[("hotkey", "A"), ("anchor", "bottom")]))?;
-        let expected = settings(&[
+    fn edits_on_two_machines_merge() -> Result<()> {
+        let base = settings(&[("hotkey", "A"), ("anchor", "top"), (REPLACEMENTS, "a=>b")]);
+        let live = settings(&[
             ("model_path", "local"),
             ("hotkey", "B"),
-            ("anchor", "bottom"),
+            ("anchor", "left"),
+            (REPLACEMENTS, "a=>b\nlocal=>1"),
         ]);
-        assert_eq!(read_settings(&db)?, expected);
-        assert!(apply(home, &settings(&[("hotkey", "C"), ("anchor", "top")])).is_err());
-        assert_eq!(read_settings(&db)?, expected);
+        let wanted = settings(&[
+            ("hotkey", "A"),
+            ("anchor", "bottom"),
+            ("added", "1"),
+            (REPLACEMENTS, "a=>b\nshared=>1"),
+        ]);
+        let merged = "a=>b\nshared=>1\nlocal=>1";
+        let mut expected = Plan {
+            set: settings(&[("anchor", "bottom"), ("added", "1"), (REPLACEMENTS, merged)]),
+            kept: vec!["hotkey".into()],
+            replaced: settings(&[("anchor", "left")]),
+            unmerged: vec![],
+        };
+        assert_eq!(
+            plan(&live, &wanted, &base, || Ok(settings(&[(
+                REPLACEMENTS,
+                merged
+            )]))),
+            expected
+        );
+        // Words that cannot be combined stay as they are; the rest still syncs.
+        expected.set.remove(REPLACEMENTS);
+        expected.unmerged.push(REPLACEMENTS.into());
+        assert_eq!(plan(&live, &wanted, &base, || bail!("no")), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn start_replaces_a_conflicting_edit_and_backs_it_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            home: dir.path().to_owned(),
+            hex: dir.path().join("hex.json"),
+            blood: dir.path().join("blood.json"),
+        };
+        let db = database(&paths.home, &[("model_path", "local"), ("anchor", "left")])?;
+        save_checkpoint(
+            &paths.home,
+            &Settings::new(),
+            &settings(&[("anchor", "top")]),
+        )?;
+        write(&paths.hex, &json!({}))?;
+        write(&paths.blood, &json!({"anchor": "bottom"}))?;
+        // Stands in for the app, which creates an empty profile here.
+        let app = dir.path().join("app");
+        executable(
+            &app,
+            "#!/bin/sh\ncp \"$0.sqlite\" \"$BLOOD_HEX_HOME/history.sqlite\"\n",
+        );
+        let template = tempfile::tempdir()?;
+        drop(database(template.path(), &[])?);
+        std::fs::copy(
+            template.path().join("history.sqlite"),
+            dir.path().join("app.sqlite"),
+        )?;
+        apply(&app, &paths)?;
+        assert_eq!(
+            read_settings(&db)?,
+            settings(&[("model_path", "local"), ("anchor", "bottom")])
+        );
+        assert_eq!(checkpoint(&paths.home)?, settings(&[("anchor", "bottom")]));
+        assert_eq!(
+            util::read(&paths.home.join("replaced-settings.json"))?.trim(),
+            "{\n  \"anchor\": \"left\"\n}"
+        );
         Ok(())
     }
 
@@ -544,8 +678,9 @@ mod tests {
             &paths.home,
             &[("model_path", "local"), ("hud_height", "28")],
         )?;
-        apply(
+        save_checkpoint(
             &paths.home,
+            &Settings::new(),
             &settings(&[("hud_height", "28"), ("hotkey", "A")]),
         )?;
         let before = checkpoint(&paths.home)?;
