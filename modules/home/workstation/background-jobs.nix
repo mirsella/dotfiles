@@ -7,6 +7,10 @@
 # when it is not set. An empty RUSTC_WRAPPER makes Cargo skip Kache, so leave
 # such variables out. Arguments after -- belong to the job and stay as they are;
 # without -- the job's own --setenv=NAME looks the same and is dropped too.
+#
+# Nothing stops these jobs when their session ends: a preview server ran for a
+# week after its last use. Unless the caller sets RuntimeMaxSec, end them after
+# two days. Callers that name a slice, like T3 for its servers, get no limit.
 { pkgs, ... }:
 {
   home.file.".local/bin/systemd-run".source = pkgs.writeShellScript "systemd-run" ''
@@ -20,14 +24,17 @@
       esac
       set -- "$@" "$arg"
     done
-    slice=
+    slice= limit=--property=RuntimeMaxSec=2d
     for arg; do
       case $arg in
         --) break ;;
         --user) slice=--slice=background.slice ;;
+        RuntimeMaxSec=* | -pRuntimeMaxSec=* | --property=RuntimeMaxSec=*) limit= ;;
         --slice* | Slice=* | -pSlice=* | --property=Slice=*) exec /usr/bin/systemd-run "$@" ;;
       esac
     done
-    exec /usr/bin/systemd-run $slice "$@"
+    [ "$slice" ] || limit=
+    [ -z "$limit" ] || echo "systemd-run wrapper: this job will be stopped after 2 days. To change that, pass -p RuntimeMaxSec=<time or infinity>." >&2
+    exec /usr/bin/systemd-run $slice $limit "$@"
   '';
 }

@@ -11,6 +11,7 @@
   imports = [
     inputs.sleev-offline.homeManagerModules.default
     ./adb-wireless.nix
+    ./agent-tmp.nix
     ./background-jobs.nix
     ./blood-hex.nix
     ./bluetooth-volume.nix
