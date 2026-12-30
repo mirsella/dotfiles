@@ -237,11 +237,11 @@
     "hex": {
       "flake": false,
       "locked": {
-        "lastModified": 1798644177,
-        "narHash": "sha256-4pkqSudg3qlaHoiRKySSQrwbgpZhweG26CEk9/dYhiY=",
+        "lastModified": 1798651348,
+        "narHash": "sha256-uzLCj+CaVTPfqe/MM1I4DgcO+JS2Q02HszOm0KYhrIg=",
         "owner": "anomalyco",
         "repo": "hex",
-        "rev": "1f4ce3902b54fc64c08b58db31eb393e54b8a7f7",
+        "rev": "421dd08c7b7ecb4c3ff3ed0fd815e7a25d5e32cc",
         "type": "github"
       },
       "original": {
