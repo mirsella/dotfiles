@@ -2,7 +2,6 @@
 {
   imports = [
     ../../modules/home/workstation
-    ./bad-memory.nix
   ];
   programs.git.settings.user.signingkey = "E53202A06B2614A4";
   # At 150 GiB, Dec 8-11 builds recompiled 27k compiler-seconds of evicted
