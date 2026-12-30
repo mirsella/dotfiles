@@ -393,7 +393,8 @@ assert lib.assertMsg (
   && (builtins.fromJSON server.environment.etc."immich-images.json".text)
     == builtins.fromJSON (builtins.readFile "${flake.inputs.immich-pins}/images.json")
   && lib.hasInfix "predator-upgrade-ready mirsella" unit.serviceConfig.ExecCondition
-  && lib.hasSuffix "start healthchecks-ping@nixos-upgrade.service" unit.serviceConfig.ExecStartPost
+  && !(unit.serviceConfig ? ExecStartPost)
+  && unit.unitConfig.OnSuccess or [ ] == [ ]
   && unit.unitConfig.ConditionPathExists == ping.path
   && ping.path == "/run/secrets/healthchecks-nixos-upgrade"
   && ping.key == "nixos-upgrade"

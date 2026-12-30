@@ -192,13 +192,11 @@
     '';
     unitConfig = {
       ConditionPathExists = config.sops.secrets.healthchecks-nixos-upgrade.path;
-      # A skipped ExecCondition is not a failure, so only real failures email.
+      # Finding no idle slot skips the run, so only real failures email.
       OnFailure = [ "failure-alert@%n.service" ];
     };
     serviceConfig = {
       ExecCondition = "${lib.getExe pkgs.host-tools} predator-upgrade-ready mirsella";
-      # A skipped ExecCondition must not ping Healthchecks as a success.
-      ExecStartPost = "${config.systemd.package}/bin/systemctl --no-block start healthchecks-ping@nixos-upgrade.service";
     };
   };
   services.fstrim = {

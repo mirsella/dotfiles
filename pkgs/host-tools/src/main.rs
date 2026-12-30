@@ -412,7 +412,12 @@ fn run() -> Result<()> {
         Commands::ArchUki { config } => uki::run(&config),
         Commands::PredatorBoot { config, action } => predator_boot::run(&config, action),
         Commands::PredatorUpgradeReady { user } => {
-            predator_upgrade::wait_until_idle(&user, predator_upgrade::BUILD)
+            // The unit's ExecCondition skips the run on a failed exit.
+            anyhow::ensure!(
+                predator_upgrade::wait_until_idle(&user, predator_upgrade::BUILD)?,
+                "the upgrade cannot start today"
+            );
+            Ok(())
         }
         Commands::PredatorUpgrade { flake, user } => predator_upgrade::upgrade(&flake, &user),
         Commands::RetireImages { apply, pins } => retire_images::run(&pins, apply),

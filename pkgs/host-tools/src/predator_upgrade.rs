@@ -249,7 +249,7 @@ pub struct Window {
 }
 
 /// A build usually takes under 30 minutes, but large rebuilds have taken over
-/// two hours. One that starts late may miss the activation window and fail.
+/// two hours. One that starts late may miss the activation window.
 pub const BUILD: Window = Window {
     phase: "build",
     start: 1,
@@ -262,15 +262,9 @@ const ACTIVATION: Window = Window {
 };
 
 impl Window {
-    /// Whether the window has opened; an error once it has closed.
-    fn open(self, hour: u32) -> Result<bool> {
-        ensure!(
-            hour < self.end,
-            "no verified idle slot for the {} before {:02}:00",
-            self.phase,
-            self.end
-        );
-        Ok(hour >= self.start)
+    /// Whether the window has opened; `None` once it has closed.
+    fn open(self, hour: u32) -> Option<bool> {
+        (hour < self.end).then_some(hour >= self.start)
     }
 }
 
@@ -283,9 +277,10 @@ fn collect_unused() -> Result<()> {
     util::run("nix", &["store", "gc"]).context("collect unused Nix build inputs")
 }
 
-pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
-    loop {
-        if window.open(Local::now().hour())? {
+/// Whether the host went idle before `window` closed.
+pub fn wait_until_idle(user: &str, window: Window) -> Result<bool> {
+    while let Some(open) = window.open(Local::now().hour()) {
+        if open {
             let bytes = root_free()?;
             ensure!(
                 bytes >= MIN_FREE,
@@ -293,15 +288,18 @@ pub fn wait_until_idle(user: &str, window: Window) -> Result<()> {
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             match check_idle(user) {
-                Ok(()) => {
-                    window.open(Local::now().hour())?;
-                    return Ok(());
-                }
+                Ok(()) if window.open(Local::now().hour()).is_some() => return Ok(true),
+                Ok(()) => break,
                 Err(error) => eprintln!("Predator {} deferred: {error:#}", window.phase),
             }
         }
         thread::sleep(RECHECK);
     }
+    eprintln!(
+        "No verified idle slot for the {} before {:02}:00; skipping it today",
+        window.phase, window.end
+    );
+    Ok(false)
 }
 
 // A release can pass the notes check but fail to fetch or apply local patches.
@@ -326,6 +324,9 @@ fn build_with_hermes(
     Ok(())
 }
 
+/// Returns without a Healthchecks ping when the host is too busy to activate
+/// the build. The next run reuses it, and Healthchecks emails after three
+/// nights without a ping, so only real failures fail the unit.
 pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     let (source, host) = flake
         .rsplit_once('#')
@@ -397,11 +398,15 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
         eprintln!("Build crossed the root free-space floor; collecting before the idle check");
         collect_unused()?;
     }
-    wait_until_idle(user, ACTIVATION).context("defer activation after the build")?;
+    if !wait_until_idle(user, ACTIVATION).context("wait to activate the build")? {
+        return Ok(());
+    }
     if patch.is_some() {
         eprintln!("Hermes revision changed; backing up and verifying its state before activation");
         util::run("systemctl", &["start", "hermes-backup.service"])?;
-        wait_until_idle(user, ACTIVATION).context("defer activation after the Hermes backup")?;
+        if !wait_until_idle(user, ACTIVATION).context("wait after the Hermes backup")? {
+            return Ok(());
+        }
     }
     if active != planned {
         eprintln!(
@@ -409,7 +414,9 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
             planned.version
         );
         update_immich::backup()?;
-        wait_until_idle(user, ACTIVATION).context("defer activation after the database backup")?;
+        if !wait_until_idle(user, ACTIVATION).context("wait after the database backup")? {
+            return Ok(());
+        }
         active.verify_live()?;
     }
     match predator_boot::switch(&system)? {
@@ -425,7 +432,15 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     }
     // The system profile now holds this build.
     fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
-    collect_unused()
+    collect_unused()?;
+    util::run(
+        "systemctl",
+        &[
+            "start",
+            "--no-block",
+            "healthchecks-ping@nixos-upgrade.service",
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -507,14 +522,17 @@ mod tests {
     }
 
     #[test]
-    fn build_opens_at_one_and_activation_closes_at_eight() -> Result<()> {
-        assert!(!BUILD.open(0)?);
-        assert!(BUILD.open(1)? && BUILD.open(5)?);
-        assert!(BUILD.open(6).is_err() && BUILD.open(23).is_err());
-        assert!(!ACTIVATION.open(3)?);
-        assert!(ACTIVATION.open(4)? && ACTIVATION.open(7)?);
-        assert!(ACTIVATION.open(8).is_err());
-        Ok(())
+    fn build_opens_at_one_and_activation_closes_at_eight() {
+        assert_eq!(
+            [0, 1, 5].map(|h| BUILD.open(h)),
+            [Some(false), Some(true), Some(true)]
+        );
+        assert_eq!([6, 23].map(|h| BUILD.open(h)), [None, None]);
+        assert_eq!(
+            [3, 4, 7].map(|h| ACTIVATION.open(h)),
+            [Some(false), Some(true), Some(true)]
+        );
+        assert_eq!(ACTIVATION.open(8), None);
     }
 
     #[test]

@@ -88,8 +88,8 @@ not from sockets: Caddy keeps idle upstream connections to `:8317`. The build
 must start in an idle slot before 06:00. It usually takes under 30 minutes, but
 large rebuilds have taken over two hours, so a late one can miss activation,
 which waits for an idle slot from 04:00 to 08:00. Each check also needs 30 GiB
-free on root. Without an idle slot or free space before the build, the run
-skips the day; after the build, it fails.
+free on root. Without an idle slot, before or after the build, the run skips
+the day. Too little free space skips it before the build and fails it after.
 `/nix/var/nix/gcroots/predator-upgrade` keeps a build that wasn't activated,
 so the next run can reuse it. The idle check runs before the build, after the
 build, and again after each pre-switch backup. A failed run, but not a
@@ -108,10 +108,9 @@ effect on the next manual boot.
 The upgrade pings its own Healthchecks.io check only after a successful
 switch. Until the dedicated ping URL is installed from the `nixos-upgrade`
 key in `secrets/predator-upgrade-healthchecks.yaml` (SOPS-encrypted), the job
-does not run. Set the check to a one-day period with three days and
-six hours of grace. It then alerts after four nights without a successful
-upgrade, once the fourth night's window has closed. Skipped or failed runs
-send no ping.
+does not run. Set the check to a one-day period with two days and six hours
+of grace. It then emails once after three nights without a successful upgrade,
+when the third night's window has closed. Skipped or failed runs send no ping.
 Before a manual Predator deployment, stop `nixos-upgrade.timer` and wait
 for any queued or running `nixos-upgrade.service` to finish. Otherwise a
 build already in progress could switch the server back to its older source.
