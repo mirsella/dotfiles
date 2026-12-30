@@ -10,6 +10,7 @@ import plugin from "../plugins/opencode-limit-retry";
 const now = Date.parse("2026-12-10T13:00:00.000Z");
 const realParent = process.ppid;
 const realHome = process.env.HOME;
+const realPath = process.env.PATH;
 const sharedKey = Symbol.for("local.opencode-limit-retry.resume.v3");
 let root: string;
 // T3's data directory, holding its state database.
@@ -26,7 +27,6 @@ let otherLauncher: number;
 let impostor: ChildProcess;
 let impostorLauncher: number;
 let orphan: ChildProcess;
-let logs: string[];
 
 const setParent = (pid: number) => Object.defineProperty(process, "ppid", { value: pid, configurable: true });
 
@@ -64,11 +64,14 @@ case "$2" in
       rm "$FAKE_T3/send-hang"
       exec sleep 600
     fi
+    [ ! -e "$FAKE_T3/send-loses-state" ] || rm -r "$XDG_STATE_HOME/opencode/limit-resume"
     exit "$(cat "$FAKE_T3/send-status" 2>/dev/null || echo 0)" ;;
 esac
 `,
   );
   await chmod(cli, 0o755);
+  await writeFile(join(root, "bin/notify-send"), `#!${Bun.which("bash")}\nprintf '%s\\n' "$@" >> "$FAKE_T3/notified"\n`, { mode: 0o755 });
+  process.env.PATH = `${join(root, "bin")}:${realPath}`;
   await mkdir(join(base, "userdata"), { recursive: true });
   const db = new Database(database());
   db.run("create table orchestration_v2_projection_provider_threads (provider_thread_id text primary key, thread_id text, payload_json text not null)");
@@ -94,6 +97,7 @@ esac
 afterAll(async () => {
   for (const group of [t3, impostor, orphan]) process.kill(-group.pid!);
   setParent(realParent);
+  process.env.PATH = realPath;
   await rm(root, { recursive: true, force: true });
 });
 
@@ -106,8 +110,6 @@ beforeEach(async () => {
   thread();
   delete (globalThis as Record<symbol, unknown>)[sharedKey];
   setParent(launcher);
-  logs = [];
-  for (const level of ["warn", "error"] as const) spyOn(console, level).mockImplementation((...args) => void logs.push(args.join(" ")));
   jest.useFakeTimers({ now });
 });
 
@@ -129,7 +131,7 @@ function thread({ runs = [limited], request = "resolved", archived = false, dele
   db.transaction(() => {
     for (const table of ["threads", "runs", "runtime_requests"]) db.query(`delete from orchestration_v2_projection_${table} where thread_id = ?`).run(id);
     const at = new Date(now).toISOString();
-    db.query("insert into orchestration_v2_projection_threads values (?, ?, ?, ?)").run(id, archived ? at : null, deleted ? at : null, JSON.stringify({ settledOverride: settled ? "settled" : null }));
+    db.query("insert into orchestration_v2_projection_threads values (?, ?, ?, ?)").run(id, archived ? at : null, deleted ? at : null, JSON.stringify({ title: "Arena art", settledOverride: settled ? "settled" : null }));
     for (const [i, run] of runs.entries())
       db.query("insert into orchestration_v2_projection_runs values (?, ?, ?, ?, ?)").run(run.id, id, i + 1, run.status, JSON.stringify({ startedAt: run.started === false ? null : at }));
     db.query("insert into orchestration_v2_projection_runtime_requests values (?, ?, ?)").run(`request_${id}`, id, request);
@@ -138,12 +140,13 @@ function thread({ runs = [limited], request = "resolved", archived = false, dele
 }
 const calls = async () => (await readFile(join(fake, "calls"), "utf8").catch(() => "")).split("\n").filter(Boolean);
 const sends = async () => (await calls()).filter((call) => call.startsWith("thread send"));
+const notified = async () => (await readFile(join(fake, "notified"), "utf8").catch(() => "")).split("\n").filter(Boolean);
 const send = (thread = "thread_1") => `thread send ${thread} Continue where you left off. --base-dir ${base}`;
 
 async function fixture(session: Record<string, any> = {}) {
   const events: any[] = [];
   let wake = () => {};
-  const info = { id: "ses_1", model: { providerID: "claude-agent", id: "opus" }, ...session };
+  const info = { id: "ses_1", title: "Session title", model: { providerID: "claude-agent", id: "opus" }, ...session };
   const ctx = {
     session: { hook: async () => {}, get: async () => info },
     event: {
@@ -175,10 +178,12 @@ async function until(check: () => boolean | Promise<boolean>) {
     if (await check()) return;
     await Bun.spawn(["true"]).exited;
   }
-  throw new Error(`timed out; logs: ${logs.join("\n")}`);
+  throw new Error(`timed out; logs: ${logs().join("\n")}`);
 }
 
-const logged = (pattern: RegExp) => until(() => logs.some((line) => pattern.test(line)));
+const logFile = () => join(state, "opencode/limit-retry.log");
+const logs = () => (existsSync(logFile()) ? readFileSync(logFile(), "utf8").split("\n") : []);
+const logged = (pattern: RegExp) => until(() => logs().some((line) => pattern.test(line)));
 
 async function advance(ms: number) {
   jest.advanceTimersByTime(ms);
@@ -258,12 +263,15 @@ test("the reset comes from Claude's zoned text, then its locale-formatted one, a
   ] as [string, string | undefined, string?][]) {
     setSystemTime(new Date(clock ?? now));
     delete (globalThis as Record<symbol, unknown>)[sharedKey];
-    logs = [];
+    await rm(logFile(), { force: true });
     await rm(stateFile(), { force: true });
     const { fail, dispose } = await fixture();
     await fail(text);
     await logged(/Will resume|No usable reset/);
     expect((await pending().catch(() => ({}))).resetAt).toBe(resetAt && Date.parse(resetAt));
+    // Only a limit without a usable reset is never resumed.
+    if (resetAt === undefined) await until(async () => (await notified()).includes("Thread not resumed: Arena art"));
+    else expect(await notified()).toEqual([]);
     dispose();
   }
 });
@@ -277,7 +285,7 @@ test("a typed quota failure resumes at its retryAfterMs, whatever its text says"
     [message, undefined, Date.parse("2026-12-10T14:20:00.000Z")],
   ] as const) {
     delete (globalThis as Record<symbol, unknown>)[sharedKey];
-    logs = [];
+    await rm(logFile(), { force: true });
     const { fail, dispose } = await fixture();
     await fail(text, now, { type: "provider.quota", status: 429, ...(retryAfterMs && { retryAfterMs }) });
     await logged(/Will resume/);
@@ -311,7 +319,7 @@ test("a thread continued, archived, deleted, settled or waiting on a question si
     // T3 would take the message as the answer.
     { request: "pending" },
   ]) {
-    logs = [];
+    await rm(logFile(), { force: true });
     await save("ses_1.json", entry());
     const { dispose } = await fixture();
     thread(state);
@@ -357,7 +365,9 @@ test("other failures, subagents, other providers and sessions no thread shows ar
     expect(await calls()).toEqual([]);
     dispose();
   }
-  expect(logs).toEqual([]);
+  // Two threads show ses_4, and none shows ses_2.
+  expect(logs().filter(Boolean).map((line) => line.replace(/^\S+ /, ""))).toEqual(["ses_2", "ses_4"].map((id) => `No single T3 thread shows ${id}; not resuming it`));
+  expect(await notified()).toEqual([]);
 });
 
 test("a failure seen by several OpenCode instances is resumed once", async () => {
@@ -398,7 +408,7 @@ test("a later OpenCode server resumes what earlier ones saved or left half done"
   expect(await sends()).toEqual([]);
   await advance(1_000);
   // The fake CLI records a send before the plugin removes its claim, so wait for the plugin's own word.
-  await until(async () => logs.filter((line) => /Resumed thread/.test(line)).length === 2);
+  await until(async () => logs().filter((line) => /Resumed thread/.test(line)).length === 2);
   await settle();
   expect((await sends()).sort()).toEqual([send(), send("thread_3")]);
   expect(await files()).toEqual([]);
@@ -423,6 +433,7 @@ test("a failed T3 CLI call is retried, then dropped", async () => {
   await advance(30_000);
   await logged(/Could not resume thread thread_1; retrying in 5 minutes/);
   expect((await pending()).attempts).toBe(1);
+  expect(await notified()).toEqual([]);
 
   await writeFile(join(fake, "send-status"), "0");
   await advance(5 * 60_000);
@@ -430,13 +441,15 @@ test("a failed T3 CLI call is retried, then dropped", async () => {
   expect(await files()).toEqual([]);
   dispose();
 
-  logs = [];
+  await rm(logFile(), { force: true });
   await writeFile(join(fake, "send-status"), "1");
   await save("ses_1.json", entry({ attempts: 11 }));
   const again = await fixture();
   await advance(30_000);
   await logged(/Dropped the resume for thread thread_1 after 12 failed attempts/);
   expect(await files()).toEqual([]);
+  await until(async () => (await notified()).includes("Thread not resumed: Arena art"));
+  expect(await notified()).toContain("--expire-time=0");
   again.dispose();
 });
 
@@ -460,6 +473,16 @@ test("a T3 CLI call that hangs is stopped with what it started, then retried", a
   dispose();
 });
 
+test("a failed resume whose retry cannot be saved is reported", async () => {
+  await writeFile(join(fake, "send-status"), "1");
+  await writeFile(join(fake, "send-loses-state"), "");
+  await save("ses_1.json", entry());
+  const { dispose } = await fixture();
+  await advance(30_000);
+  await until(async () => (await notified()).includes("Thread not resumed: Arena art"));
+  dispose();
+});
+
 test("finding the thread of a limited session is retried", async () => {
   spyOn(Database.prototype, "query").mockImplementationOnce(() => {
     throw new Error("database is locked");
@@ -469,10 +492,25 @@ test("finding the thread of a limited session is retried", async () => {
   // The retry's timer starts once the failed read throws; step the clock until it has run.
   await until(() => {
     jest.advanceTimersByTime(1_000);
-    return logs.some((line) => /Will resume thread thread_1/.test(line));
+    return logs().some((line) => /Will resume thread thread_1/.test(line));
   });
   expect(Date.now() - now).toBeGreaterThanOrEqual(10_000);
   expect((await pending()).run).toBe("run_1");
+  dispose();
+});
+
+test("a limited thread that cannot be found in T3's database is reported", async () => {
+  // As when a T3 update changes the tables.
+  spyOn(Database.prototype, "query").mockImplementation(() => {
+    throw new Error("no such table");
+  });
+  const { fail, dispose } = await fixture();
+  await fail(message);
+  await until(async () => {
+    jest.advanceTimersByTime(1_000);
+    return (await notified()).includes("Thread not resumed: Session title");
+  });
+  expect(logs().join("\n")).toContain("Could not schedule a resume for ses_1: Error: no such table");
   dispose();
 });
 

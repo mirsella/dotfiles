@@ -779,6 +779,8 @@ five-hour window on a Claude account, confirmed by CLIProxy or Claude's
 usage endpoint. It returns the earliest one. A later turn
 supersedes the scheduled run. The resume follows normal routing, including
 any binding still live at that time. Standalone clients need a resend.
+The plugin logs to `~/.local/state/opencode/limit-retry.log`. When it gives up
+on a thread, a desktop notification names it and stays until closed.
 
 The shipped gateway exposes `GET` and `PUT` on
 `/__sleev_local/settings/experimental/cache-warming` with the local management

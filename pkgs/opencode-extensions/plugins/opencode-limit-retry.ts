@@ -1,9 +1,26 @@
 import { Plugin } from "@opencode/plugin";
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { link, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { inspect, promisify } from "node:util";
+
+const exec = promisify(execFile);
+const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode");
+
+// T3 keeps nothing OpenCode prints. A limit adds only a few lines, so the file is never trimmed.
+function log(message: string, error?: unknown) {
+  const file = join(stateDir(), "limit-retry.log");
+  try {
+    mkdirSync(stateDir(), { recursive: true });
+    appendFileSync(file, `${new Date().toISOString()} ${message}${error === undefined ? "" : `: ${inspect(error)}`}\n`);
+  } catch (failure) {
+    // A full disk must not stop a resume.
+    console.error(`[limit-retry] Could not write ${file}`, failure, message, error);
+  }
+}
 
 // Match the OpenCode TUI's upper bound for a plausible Retry-After.
 const maxResetDelayMs = 45 * 24 * 60 * 60 * 1_000;
@@ -28,15 +45,15 @@ const gatewayEnabled = () => existsSync(join(gatewayHome(), ".cliproxy-rs/gatewa
 // Keep the management key and the other accounts' data out of the plugin.
 async function gatewayReset() {
   const child = Bun.spawn([join(gatewayHome(), ".nix-profile/bin/host-tools"), "cliproxy", "claude-reset"], {
-    stdin: "ignore", stdout: "pipe", stderr: "inherit",
+    stdin: "ignore", stdout: "pipe", stderr: "pipe",
   });
-  const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   const at = Number(out.trim()) * 1_000;
   const delay = at - Date.now();
   if (code !== 0 || !Number.isSafeInteger(at) || delay <= 0 || delay > 301 * 60_000) {
-    throw new Error("CLIProxy returned no current Claude session reset");
+    throw new Error(`CLIProxy returned no current Claude session reset: ${(err || out).trim().slice(0, 500)}`);
   }
-  console.warn(`[limit-retry] Missing Claude reset in the error; using CLIProxy's ${new Date(at).toISOString()}`);
+  log(`Missing Claude reset in the error; using CLIProxy's ${new Date(at).toISOString()}`);
   return at;
 }
 const resumeText = "Continue where you left off.";
@@ -257,7 +274,7 @@ export default Plugin.define({
     const home = await t3Server();
     if (home === undefined || self === undefined) return;
 
-    const dir = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "opencode/limit-resume");
+    const dir = join(stateDir(), "limit-resume");
     const path = (sessionID: string) => join(dir, `${sessionID}.json`);
     // OpenCode loads this plugin once per project instance, and every instance sees every session's events.
     const shared = ((globalThis as Record<symbol, Shared>)[sharedKey] ??= { tracked: new Set(), instances: new Set(), queues: new Map() });
@@ -287,7 +304,7 @@ export default Plugin.define({
         return JSON.parse(text) as Pending;
       } catch (error) {
         await rename(file, `${file}.corrupt`).then(
-          () => console.error(`[limit-retry] Set aside ${file}, which holds no resume`, error),
+          () => log(`Set aside ${file}, which holds no resume`, error),
           (error) => {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           },
@@ -308,6 +325,48 @@ export default Plugin.define({
       await unlink(claim);
       const entry = await read(path(sessionID));
       if (entry?.baseDir === home.baseDir) armAll(sessionID, entry);
+    };
+
+    const titleOf = async (sessionID: string) => {
+      try {
+        return readT3(home.baseDir, (db) => {
+          const { title } = db
+            .query("select json_extract(payload_json, '$.title') as title from orchestration_v2_projection_threads where thread_id = ?")
+            .get(threadOf(db, sessionID) ?? null) as { title: string };
+          return title;
+        });
+      } catch (error) {
+        // The unreadable database can be why the resume was dropped. OpenCode's own title often differs from T3's.
+        log(`Could not read T3's title for ${sessionID}; using OpenCode's`, error);
+        return (await ctx.session.get({ sessionID })).title;
+      }
+    };
+
+    // Nothing else will resume the thread, so the notification stays until it is closed.
+    const drop = async (sessionID: string, message: string, error: unknown) => {
+      log(message, error);
+      try {
+        const title = await titleOf(sessionID).catch((error) => {
+          log(`Could not read OpenCode's title for ${sessionID}; using its ID`, error);
+          return sessionID;
+        });
+        const reason = (error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200);
+        await exec(
+          "notify-send",
+          [
+            "--app-name=OpenCode",
+            "--urgency=normal",
+            // Plasma can minimize a resident notification with no timeout into its history.
+            "--hint=boolean:resident:true",
+            "--expire-time=0",
+            `Thread not resumed: ${title}`,
+            `It hit a Claude usage limit and will not continue by itself. Continue it in T3 Code. Details are in ${join(stateDir(), "limit-retry.log")}.\n${reason}`,
+          ],
+          { timeout: 5_000 },
+        );
+      } catch (error) {
+        log(`Could not show a notification for ${sessionID}`, error);
+      }
     };
 
     const resume = async (sessionID: string) => {
@@ -346,20 +405,25 @@ export default Plugin.define({
         const attempts = (entry.attempts ?? 0) + 1;
         if (attempts >= maxAttempts) {
           await unlink(claim);
-          console.error(`[limit-retry] Dropped the resume for thread ${entry.thread} after ${attempts} failed attempts`, error);
-          return;
+          return drop(sessionID, `Dropped the resume for thread ${entry.thread} after ${attempts} failed attempts`, error);
         }
-        // Retried as if the limit reset then.
-        await write(sessionID, claim, { ...entry, attempts, resetAt: Math.max(entry.resetAt, Date.now() + retryMs - resumeGraceMs) });
-        await release(claim, sessionID);
-        console.error(`[limit-retry] Could not resume thread ${entry.thread}; retrying in ${retryMs / 60_000} minutes`, error);
+        try {
+          // Retried as if the limit reset then.
+          await write(sessionID, claim, { ...entry, attempts, resetAt: Math.max(entry.resetAt, Date.now() + retryMs - resumeGraceMs) });
+          await release(claim, sessionID);
+        } catch (failure) {
+          // As on a full disk. Nothing tries again before OpenCode restarts.
+          log(`Could not resume thread ${entry.thread}`, error);
+          return drop(sessionID, `Could not save the next attempt for thread ${entry.thread}`, failure);
+        }
+        log(`Could not resume thread ${entry.thread}; retrying in ${retryMs / 60_000} minutes`, error);
         return;
       }
       await unlink(claim);
-      console.warn(
+      log(
         resumed
-          ? `[limit-retry] Resumed thread ${entry.thread} after its Claude usage limit reset`
-          : `[limit-retry] Skipped resuming thread ${entry.thread}: it was continued, archived, settled or is waiting on a question`,
+          ? `Resumed thread ${entry.thread} after its Claude usage limit reset`
+          : `Skipped resuming thread ${entry.thread}: it was continued, archived, settled or is waiting on a question`,
       );
     };
 
@@ -371,7 +435,7 @@ export default Plugin.define({
       const wait = () => {
         const left = at - Date.now();
         if (left > 0) return void timers.set(sessionID, setTimeout(wait, Math.min(left, checkMs)));
-        resume(sessionID).catch((error) => console.error(`[limit-retry] Could not resume ${sessionID}`, error));
+        resume(sessionID).catch((error) => log(`Could not resume ${sessionID}`, error));
       };
       wait();
     };
@@ -397,15 +461,14 @@ export default Plugin.define({
       if (session.parentID !== undefined) return;
       if (session.model?.providerID !== "claude-agent") return;
       const reported = claudeResetAt(error.message, failedAt, error.retryAfterMs, Date.now());
-      if (reported === undefined && !(sessionLimit.test(error.message) && gatewayEnabled())) {
-        console.warn(`[limit-retry] No usable reset time in Claude's usage-limit failure for ${sessionID}; not resuming it: ${error.message}`);
-        return;
-      }
       const t3 = await t3Server();
       if (t3 === undefined) return;
       // T3 also runs OpenCode sessions of its own, such as for titles, that no thread shows.
       const found = await lookup(t3.baseDir, sessionID);
-      if (found === undefined) return;
+      if (found === undefined) return log(`No single T3 thread shows ${sessionID}; not resuming it`);
+      if (reported === undefined && !(sessionLimit.test(error.message) && gatewayEnabled())) {
+        throw new Error(`No usable reset time in Claude's usage-limit failure: ${error.message}`);
+      }
       const { thread, run } = found;
       if (run === null) throw new Error(`thread ${thread} has no run`);
       const resetAt = reported ?? await gatewayReset();
@@ -414,7 +477,7 @@ export default Plugin.define({
       await write(sessionID, path(sessionID), entry);
       // Any surviving instance can resume it if OpenCode disposes this one.
       armAll(sessionID, entry);
-      console.warn(`[limit-retry] Will resume thread ${thread} after ${new Date(resetAt).toISOString()}`);
+      log(`Will resume thread ${thread} after ${new Date(resetAt).toISOString()}`);
     };
 
     // Once per failure across instances, and one failure of a session at a time, so the newest is saved last.
@@ -424,7 +487,7 @@ export default Plugin.define({
       shared.tracked.add(key);
       const tracking = (shared.queues.get(sessionID) ?? Promise.resolve())
         .then(() => track(sessionID, error, failedAt))
-        .catch((error) => console.error(`[limit-retry] Could not schedule a resume for ${sessionID}`, error))
+        .catch((error) => drop(sessionID, `Could not schedule a resume for ${sessionID}`, error))
         .finally(() => {
           if (shared.queues.get(sessionID) === tracking) shared.queues.delete(sessionID);
         });
@@ -449,11 +512,11 @@ export default Plugin.define({
         if (entry === undefined) continue;
         if (entry.resetAt + maxResetDelayMs < Date.now()) {
           await rm(file, { force: true });
-          console.warn(`[limit-retry] Dropped the resume for thread ${entry.thread}: it was due long ago`);
+          log(`Dropped the resume for thread ${entry.thread}: it was due long ago`);
         } else if (entry.baseDir === home.baseDir) arm(sessionID, entry);
       } catch (error) {
         // Several instances clean up at once; the others find the file already gone.
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[limit-retry] Could not load ${name}`, error);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(`Could not load ${name}`, error);
       }
     }
 
@@ -470,7 +533,7 @@ export default Plugin.define({
         trackOnce(event.data.sessionID, error, event.created);
       }
     })().catch((error) => {
-      if (!controller.signal.aborted) console.error("[limit-retry] Event subscription failed", error);
+      if (!controller.signal.aborted) log("Event subscription failed", error);
     });
 
     return () => {
