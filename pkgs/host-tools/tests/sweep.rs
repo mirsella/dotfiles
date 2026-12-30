@@ -281,6 +281,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
             "user.name=sweep",
             "-c",
             "user.email=sweep@example.invalid",
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .current_dir(cwd)
@@ -1001,6 +1003,8 @@ fn nested_managed_worktree_saves_its_own_edits() -> Result<()> {
                 "user.name=sweep",
                 "-c",
                 "user.email=sweep@example.invalid",
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .current_dir(&project)
@@ -1231,6 +1235,8 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
             "user.name=sweep",
             "-c",
             "user.email=sweep@example.invalid",
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "--no-gpg-sign",
             "--allow-empty",
@@ -1254,6 +1260,8 @@ fn shallow_recoveries_keep_distinct_archives_and_ignore_the_callers_objects() ->
             "user.name=sweep",
             "-c",
             "user.email=sweep@example.invalid",
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "--no-gpg-sign",
             "--allow-empty",
