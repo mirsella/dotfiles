@@ -77,6 +77,14 @@ main and 57% on the laptop. Its check and clippy outputs are smaller and stay
 cached. A skipped compile keeps its incremental state and logs `skip_reason`
 `output-size`.
 
+`cranelift-asm-members.patch` recognizes the `*.rcgu.asm.o` objects Cranelift
+adds to an rlib for inline assembly. Upstream takes them for members of a
+native library and searches the crate's `-L` directories for their source. For
+`game_types` and `aeronet_webrtc` those include `/usr/lib`, where Arch's
+unreadable `dbus-daemon-launch-helper` failed the search, so their dev builds
+were not stored. From Dec 23 to 30 that cost 790 compiler seconds on main and
+398 on the laptop.
+
 `build-script-executables.patch` caches build-script binaries even with
 `cache_executables = false`. Cargo runs them and never hands them to the user,
 they are small, and only `build.rs`, build dependencies or the toolchain change
