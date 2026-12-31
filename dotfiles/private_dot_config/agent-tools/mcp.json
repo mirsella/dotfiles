@@ -1,14 +1,14 @@
 {
   "browser": {
     "package": "@mirsella/browser-mcp",
-    "version": "2.1.12",
-    "npmIntegrity": "sha512-e/h/nTtaan+Xsk9bzVmo999YgJd+XkXNHdRdSmTr00jqJuvye6ZbJZyy7k+Nx21N58OrqUsLiH5D2neGpVYhCw==",
-    "codexContentHash": "sha256:6932752f73387d73ecac24df8322ce50bb53def2f69ceb6215b4564aa5e18422"
+    "version": "2.1.13",
+    "npmIntegrity": "sha512-qiEqCNTAMKQD+3su/04ZfM8wVLKQ+SKogQ4bAzsIUHvt/2HS703d21p5Lt/12VAOXWAvQzj6/wOTVPfGlum83w==",
+    "codexContentHash": "sha256:8a3c5acb13592a2050efdab656d126b2041cc4ff03a35b22137ce0ba23016d6e"
   },
   "computerUse": {
     "package": "@mirsella/computer-use-mcp",
-    "version": "2.3.0",
-    "npmIntegrity": "sha512-izOdERhSEksaX6eHYRDRURDVrW2JidhiI1hz3Roy6ODaYakNE7zVh/E2fQ63rorMqzqYuSuD9lNWpCJfLLRINw=="
+    "version": "2.4.0",
+    "npmIntegrity": "sha512-X3Xc9esVhS5lBoYMGWs0oExNaJ+lrBJ+doefZYwFW11TcwNLmWA0PxbAFSQ4HvDJucNwQTcaWlTj2SsFcg4y9Q=="
   },
   "servers": {
     "context7-broker": {

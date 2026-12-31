@@ -130,6 +130,8 @@ in
     # The browser needs the desktop's executable and graphical session, as in
     # OpenCode's workstation-only plugin list.
     mcpServers = claudeServers // lib.optionalAttrs workstation {
+      # Compact help/dispatch cost about 12% less than --direct-tools here, see
+      # docs/evals/2026-12-31-tool-modes.md in browser-mcp.
       browser = { type = "stdio"; command = "${browserRoot}/vendor/browser-mcp"; };
       # The launcher recovers the graphical session environment when missing.
       # npm publishes it without the executable bit, so bash runs it, as in the
@@ -137,7 +139,7 @@ in
       computer_use = {
         type = "stdio";
         command = lib.getExe pkgs.bash;
-        args = [ "${computerUseRoot}/host/mcp-server" "mcp" "--compact-tools" ];
+        args = [ "${computerUseRoot}/host/mcp-server" "mcp" ];
       };
     };
     settings.syncClaudeAiSkills = false;
