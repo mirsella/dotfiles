@@ -14,8 +14,8 @@ log = Log.open_topic ("s-default-nodes")
 -- whether sound last played on a headset, and no other output was chosen since
 private = false
 
--- outputs muted here, by node name: node properties, saved flag of the route,
--- and the timer that will unmute it, if any
+-- outputs used in place of a headset, by node name: serial of the node, whether
+-- the user had muted it already, and the timer that will unmute it, if any
 muted = {}
 
 function getDevice (node_props)
@@ -27,8 +27,7 @@ end
 
 function isHeadset (node_props)
   local device = getDevice (node_props)
-  local form = node_props["device.form-factor"]
-      or (device and device.properties["device.form-factor"])
+  local form = (device and device.properties or node_props)["device.form-factor"]
   return form == "headset" or form == "headphone"
 end
 
@@ -51,7 +50,7 @@ function getRoute (node_props)
   end
 end
 
-function setMute (device, route, mute, save)
+function setMute (device, route, mute)
   device:set_param ("Route", Pod.Object {
     "Spa:Pod:Object:Param:Route", "Route",
     index = route.index,
@@ -60,16 +59,22 @@ function setMute (device, route, mute, save)
       "Spa:Pod:Object:Param:Props", "Route",
       mute = mute,
     },
-    save = save,
+    -- The mute is not saved, so that it ends with this session. The unmute is,
+    -- because changing the volume of a muted output saves it as muted.
+    save = not mute,
   })
 end
 
 function muteOutput (name, node_props)
-  if muted[name] then
-    if muted[name].timer then
-      muted[name].timer:destroy ()
-      muted[name].timer = nil
-    end
+  local output = muted[name]
+  if output and output.timer then
+    output.timer:destroy ()
+    output.timer = nil
+  end
+
+  -- already done for this node; if it plays aloud now, the user unmuted it
+  local serial = node_props["object.serial"]
+  if output and output.serial == serial then
     return
   end
 
@@ -78,23 +83,36 @@ function muteOutput (name, node_props)
     log:warning ("cannot mute " .. name .. ": it has no output route")
     return
   end
-  if route.props.properties.mute then
-    return
-  end
 
-  log:notice ("the headset is gone; muting " .. name)
-  -- not saved, so that it does not outlive this session
-  setMute (device, route, true, false)
-  muted[name] = { props = node_props, save = route.save }
+  local by_user = route.props.properties.mute and (not output or output.by_user)
+  muted[name] = { serial = serial, by_user = by_user }
+  if not by_user then
+    log:notice ("the headset is gone; muting " .. name)
+    setMute (device, route, true)
+  end
 end
 
 function unmuteLater (name)
   local output = muted[name]
   output.timer = output.timer or Core.timeout_add (UNMUTE_MS, function ()
-    muted[name] = nil
-    local device, route = getRoute (output.props)
+    output.timer = nil
+    local node = cutils.get_object_manager ("node"):lookup {
+      Constraint { "node.name", "=", name },
+    }
+    local device, route
+    if node then
+      device, route = getRoute (node.properties)
+    end
+    -- without a route it is disconnected: try again when it is back
     if route then
-      setMute (device, route, false, output.save)
+      if output.by_user or not route.props.properties.mute then
+        muted[name] = nil
+      else
+        -- the route reports the unmute a moment later; until then keep the
+        -- record, without a serial, so that losing the headset mutes it again
+        output.serial = nil
+        setMute (device, route, false)
+      end
     end
     return false
   end)
@@ -113,6 +131,10 @@ SimpleEventHook {
     },
   },
   execute = function (event)
+    if not private then
+      return
+    end
+
     local configured = getConfiguredSink ()
     local headsets = {}
     for _, props in ipairs (event:get_data ("available-nodes"):parse ()) do
@@ -143,26 +165,28 @@ SimpleEventHook {
   },
   execute = function (event)
     local selected = event:get_data ("selected-node")
-    local fallback = nil
-
+    local node_props = nil
     for _, props in ipairs (event:get_data ("available-nodes"):parse ()) do
       if props["node.name"] == selected then
-        if isHeadset (props) then
-          private = true
-        elseif selected == getConfiguredSink () then
-          private = false
-        elseif private then
-          fallback = selected
-          muteOutput (selected, props)
-        end
+        node_props = props
       end
     end
+    if not node_props then
+      return
+    end
 
-    if selected then
-      for name in pairs (muted) do
-        if name ~= fallback then
-          unmuteLater (name)
-        end
+    local headset = isHeadset (node_props)
+    if headset or selected == getConfiguredSink () then
+      private = headset
+    end
+
+    local fallback = private and not headset
+    if fallback then
+      muteOutput (selected, node_props)
+    end
+    for name in pairs (muted) do
+      if not (fallback and name == selected) then
+        unmuteLater (name)
       end
     end
   end

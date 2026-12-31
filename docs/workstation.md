@@ -479,7 +479,9 @@ failed one again after seven seconds.
 `headset-fallback.lua` keeps that move private, also when a headset is switched
 off: sound goes to another headset if one is connected, otherwise to the next
 output, muted. It unmutes that output two seconds after the headset is back or
-once you choose the output yourself. Unmuting it by hand works too.
+you choose the output yourself. Unmuting it by hand works too. If its volume
+changed while it was muted, a WirePlumber restart before then leaves it muted.
+Virtual outputs without a device cannot be muted, which is logged.
 
 On Arch, the maintenance installer installs the policy. To install just this
 service, without running storage maintenance:
