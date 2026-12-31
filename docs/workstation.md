@@ -471,9 +471,15 @@ against it.
 One such leak comes from calls. While Zen's audio output is stalled, Firefox keeps
 every video frame it receives, with no limit
 ([bug 2112655](https://bugzilla.mozilla.org/show_bug.cgi?id=2112655)): a 720p test
-call added about 45 MiB of graphics memory a second. A failed Bluetooth headset can stall it for good, because WirePlumber
-suspends the output but leaves streams linked to it. `skip-failed-output.lua`
-moves them to the next output and tries the failed one again after seven seconds.
+call added about 45 MiB of graphics memory a second. A failed Bluetooth headset
+can stall it for good, because WirePlumber suspends the output but leaves streams
+linked to it. `skip-failed-output.lua` moves them to the next output and tries the
+failed one again after seven seconds.
+
+`headset-fallback.lua` keeps that move private, also when a headset is switched
+off: sound goes to another headset if one is connected, otherwise to the next
+output, muted. It unmutes that output two seconds after the headset is back or
+once you choose the output yourself. Unmuting it by hand works too.
 
 On Arch, the maintenance installer installs the policy. To install just this
 service, without running storage maintenance:
