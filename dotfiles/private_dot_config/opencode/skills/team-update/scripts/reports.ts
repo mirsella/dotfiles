@@ -2,7 +2,8 @@
 // A page is a report when it has <meta name="team-update:end">. Needs BEACON_API_KEY.
 //   bun reports.ts list PREFIX               reports on Beacon sites whose slug starts with PREFIX, newest first
 //   bun reports.ts template RUN_DIR PREFIX   newest report -> RUN_DIR/site/index.src.html, ready to edit;
-//                                            prints its window end and its in-progress section as text
+//                                            prints its window end, the later commits it already covers
+//                                            (<meta name="team-update:also">) and its in-progress section as text
 //   bun reports.ts index OUT_DIR PREFIX      the page listing every report -> OUT_DIR/index.html
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -124,9 +125,14 @@ if (command === "list") {
   }
   const src = prev.html
     .replace(/<!--team-update:app-->[\s\S]*?<!--\/team-update:app-->\n?/, "")
+    .replace(/<meta name="team-update:also"[^>]*>\n?/, "")
     .replaceAll(/content="[^"]*\bog\.[^"]*jpg"/g, 'content="m/og.jpg"')
     .replaceAll(prev.url, "{{BASE}}");
   console.log(`template: ${prev.url} (window ended ${prev.end}, ${prev.range}, before ${prev.call})`);
+  const also = meta(prev.html, "team-update:also");
+  if (also) {
+    console.log(`\nAlready on that page although committed after its window, so leave out: ${also}`);
+  }
   const next = /id="next"[\s\S]*?(?=<section id="numbers"|<footer)/.exec(prev.html)?.[0];
   if (next) {
     const items = htmlText(`<x ${next}`.replaceAll(/<summary[\s\S]*?<\/summary>/g, "")).slice(0, 4000);
