@@ -9,12 +9,12 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "telegram-mcp";
-  version = "3.15.2-unstable-2026-12-30";
+  version = "3.20.0-unstable-2026-12-31";
   src = fetchFromGitHub {
     owner = "KiaroSama";
     repo = "Numera-Telegram-mcp";
-    rev = "a176be60084e1a489f908e5109f7a93dbfce09f9";
-    hash = "sha256-/eKzA4UGgFJTSrCW4d4xMwWkVatRJQtA/Xtj63FnD6Q=";
+    rev = "a1197ccbcf89ac730358538826863b2c98abb6ec";
+    hash = "sha256-Kd/VsDZ48Lmuqrn2EMv1f0Yar0S+gyl/KPzN9CgmpVw=";
   };
   cargoHash = "sha256-pQY7RalsdtgK6p2Cybd5Xbsh8axuxNgcClNQsLe9phY=";
   nativeBuildInputs = [ pkg-config ];
