@@ -469,9 +469,9 @@ limit on its unit would not help, because the kernel does not count GPU buffers
 against it.
 
 One such leak comes from calls. While Zen's audio output is stalled, Firefox keeps
-every video frame it receives, with no limit (`SourceMediaTrack::AppendData` in
-`MediaTrackGraph.cpp`): a 720p test call added about 90 MiB of graphics memory a
-second. A failed Bluetooth headset can stall it for good, because WirePlumber
+every video frame it receives, with no limit
+([bug 2112655](https://bugzilla.mozilla.org/show_bug.cgi?id=2112655)): a 720p test
+call added about 45 MiB of graphics memory a second. A failed Bluetooth headset can stall it for good, because WirePlumber
 suspends the output but leaves streams linked to it. `skip-failed-output.lua`
 moves them to the next output and tries the failed one again after seven seconds.
 
