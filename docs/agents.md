@@ -475,11 +475,14 @@ OpenCode starts Linear and PostHog with compact guidance. Each exposes
 PostHog also accepts `section: "exec"` for the original command schema.
 
 Slack runs our own small server, `pkgs/slack-mcp`. It has a tool for each
-common task, and `api` calls any other method of Slack's Web API. To send
+common task, and `api` calls any other method of Slack's Web API; `api_docs`
+finds that method and its arguments in Slack's own documentation. To send
 files, stage them in `~/.local/share/agent-mcp/slack-uploads/`, the only folder
-`send_message` takes files from; all its `files` arrive as one message.
-`download_file` saves to `slack-downloads/` beside it. A method the Slack app
-has no permission for answers `missing_scope` and names the scope to add.
+files are taken from; all the `files` of `send_message` arrive as one message.
+`download_file` saves to `slack-downloads/` beside it. The app "Slack MCP" has
+every user permission that a member can use. A method that still lacks one
+answers `missing_scope` and names it; add it under OAuth & Permissions at
+api.slack.com/apps and reinstall the app, which keeps the token.
 
 `secrets/agent-mcp.json` supplies the shared SOPS/age credentials for main,
 laptop and Predator. Launchers read private runtime files; credential values

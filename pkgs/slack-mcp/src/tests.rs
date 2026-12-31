@@ -14,6 +14,7 @@ use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::docs::Docs;
 use crate::slack::Slack;
 use crate::tools::Server;
 
@@ -43,6 +44,9 @@ async fn method(
     }
     let here = format!("http://{}", headers["host"].to_str().unwrap());
     let file = fields.get("file").cloned();
+    let files: Vec<Value> = fields
+        .get("files")
+        .map_or_else(Vec::new, |files| serde_json::from_str(files).unwrap());
     seen.calls.push((method.clone(), fields));
     Json(match method.as_str() {
         "auth.test" => json!({ "ok": true, "url": "https://team.slack.com/" }),
@@ -50,6 +54,12 @@ async fn method(
             let id = format!("F{}", seen.uploads.len());
             json!({ "ok": true, "file_id": id, "upload_url": format!("{here}/upload") })
         }
+        "files.completeUploadExternal" => {
+            let link = |file: &Value| format!("{here}/{}", file["id"].as_str().unwrap());
+            let files: Vec<_> = files.iter().map(link).collect();
+            json!({ "ok": true, "files": files.iter().map(|link| json!({ "permalink": link })).collect::<Value>() })
+        }
+        "chat.scheduleMessage" => json!({ "ok": true, "scheduled_message_id": "Q1", "post_at": 1798709197 }),
         "files.info" if file.as_deref() == Some("FELSEWHERE") => {
             json!({ "ok": true, "file": { "id": file, "url_private": "https://example.com/a" } })
         }
@@ -70,6 +80,14 @@ async fn upload(State(seen): State<Shared>, headers: HeaderMap, body: Bytes) {
         .push((headers.contains_key("authorization"), body));
 }
 
+const METHODS: &str = "| [users.setPhoto](https://x/m.md) | Set the user's profile photo |";
+
+async fn photo(State(seen): State<Shared>, body: Bytes) -> Json<Value> {
+    seen.lock().unwrap().uploads.push((true, body));
+    let people = json!([{ "id": "U1", "name": "ada" }, { "id": "U2" }]);
+    Json(json!({ "ok": true, "people": people, "response_metadata": { "next_cursor": "c" } }))
+}
+
 struct Desk {
     seen: Shared,
     folder: tempfile::TempDir,
@@ -84,17 +102,24 @@ impl Desk {
             .route("/api/{method}", post(method))
             .route("/upload", post(upload))
             .route("/content", get(async || "hello"))
+            .route("/docs.md", get(async || METHODS))
+            .route(
+                "/docs/users.setphoto.md",
+                get(async || "# A method\n\n## Usage info\n\nA photo."),
+            )
+            .route("/api/users.setPhoto", post(photo))
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slack = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         let folder = tempfile::tempdir().unwrap();
         std::fs::create_dir(folder.path().join("up")).unwrap();
-        let server = Server {
-            slack: Slack::new(&format!("{slack}/api"), &slack, "xoxp-test".into()).unwrap(),
-            uploads: folder.path().join("up"),
-            downloads: folder.path().join("down"),
-        };
+        let server = Server::new(
+            Slack::new(&format!("{slack}/api"), &slack, "xoxp-test".into()).unwrap(),
+            Docs::new(&format!("{slack}/docs")),
+            folder.path().join("up"),
+            folder.path().join("down"),
+        );
         let (client, end) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move { server.serve(end).await.unwrap().waiting().await });
         let (output, input) = tokio::io::split(client);
@@ -174,6 +199,29 @@ async fn several_files_arrive_as_one_message() {
 }
 
 #[tokio::test]
+async fn a_scheduled_message_brings_its_files() {
+    let mut desk = Desk::new().await;
+    for name in ["a.png", "b.mp4"] {
+        std::fs::write(desk.folder.path().join("up").join(name), name).unwrap();
+    }
+    let message = json!({
+        "channel": "D00000000", "markdown": "**later**", "post_at": "2026-12-31T10:26:37+01:00",
+        "files": [{ "path": "a.png" }, { "path": "b.mp4" }],
+    });
+    let sent = desk.tool("send_message", message).await.unwrap();
+    assert_eq!(sent["scheduled_message_id"], "Q1");
+    assert_eq!(sent["files"], json!(["F0", "F1"]));
+    let shared = desk.calls("files.completeUploadExternal");
+    assert!(!shared[0].contains_key("channel_id"), "shared too early");
+    let scheduled = &desk.calls("chat.scheduleMessage")[0];
+    assert_eq!(scheduled["post_at"], "1798709197");
+    let text = &scheduled["text"];
+    assert!(text.starts_with("**later** <http") && text.ends_with("/F1| >"));
+    assert!(scheduled["blocks"].contains("**later**"));
+    assert!(!scheduled.contains_key("markdown_text"));
+}
+
+#[tokio::test]
 async fn only_the_upload_folder_can_be_sent() {
     let mut desk = Desk::new().await;
     std::fs::write(desk.folder.path().join("secret"), "x").unwrap();
@@ -241,4 +289,42 @@ async fn api_explains_refusals_and_keeps_the_token_alive() {
         assert!(desk.tool("api", json!({ "method": method })).await.is_err());
     }
     assert!(desk.calls("auth.revoke").is_empty());
+}
+
+#[tokio::test]
+async fn api_sends_files_and_returns_the_chosen_fields() {
+    let mut desk = Desk::new().await;
+    std::fs::write(desk.folder.path().join("up/me.png"), "pixels").unwrap();
+    let mut call = json!({
+        "method": "users.setPhoto", "params": { "crop_x": 3 }, "files": { "image": "me.png" },
+        "fields": ["people.id", "missing.id"],
+    });
+    let answer = desk.tool("api", call.clone()).await.unwrap();
+    let people = json!([{ "id": "U1" }, { "id": "U2" }]);
+    assert_eq!(
+        answer,
+        json!({ "people": people, "response_metadata": { "next_cursor": "c" } })
+    );
+    let sent = String::from_utf8(desk.seen.lock().unwrap().uploads[0].1.to_vec()).unwrap();
+    for part in [
+        "name=\"crop_x\"\r\n\r\n3",
+        "filename=\"me.png\"",
+        "image/png",
+        "pixels",
+    ] {
+        assert!(sent.contains(part), "{part} is not in {sent}");
+    }
+    call["files"]["image"] = "../secret".into();
+    assert!(desk.tool("api", call).await.is_err());
+    assert_eq!(desk.seen.lock().unwrap().uploads.len(), 1);
+}
+
+#[tokio::test]
+async fn api_docs_finds_a_method_and_then_explains_it() {
+    let mut desk = Desk::new().await;
+    let found = desk.tool("api_docs", json!({ "query": "profile photo" }));
+    assert_eq!(found.await.unwrap()["methods"][0]["name"], "users.setPhoto");
+    let page = desk.tool("api_docs", json!({ "query": "users.setPhoto" }));
+    let page = page.await.unwrap();
+    assert_eq!(page["documentation"], "## Usage info\nA photo.\n");
 }

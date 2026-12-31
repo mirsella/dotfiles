@@ -39,8 +39,9 @@ a MEDIA directive.
 
 Use `slack` to search, read, and send messages in The Minions' Gambit as
 `mirsella`. To send files, stage them in `~/.local/share/agent-mcp/slack-uploads/`
-and list them in `send_message`; they arrive as one message. `api` reaches any
-Slack method that has no tool of its own. Do not enable the Slack messaging gateway.
+and list them in `send_message`; they arrive as one message. `api` calls any
+Slack method that has no tool of its own, and `api_docs` finds it. Do not enable
+the Slack messaging gateway.
 
 # Host automation
 

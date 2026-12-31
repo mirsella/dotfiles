@@ -1,13 +1,16 @@
-//! The tools agents see. Common work has its own tool; `api` reaches everything else.
+//! The tools agents see. Common work has its own tool; `api` reaches everything else, and
+//! `api_docs` says how.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{IntoCallToolResult, ToolCallContext};
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     Implementation, ServerCapabilities, ServerConfig,
@@ -15,27 +18,30 @@ use rmcp::model::{
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use serde_with::skip_serializing_none;
 use tokio::io::AsyncWriteExt;
 
-use crate::slack::{ALL_TYPES, Place, Slack, link, next_cursor, object};
-use crate::view::{self, items};
+use crate::docs::{Docs, Method, matching};
+use crate::schema::tidy;
+use crate::slack::{ALL_TYPES, AT_ONCE, Person, Place, RECENT, Slack, link, next_cursor};
+use crate::view::{self, File, Message, items, string, text};
 
 /// Most files Slack shows in one message.
 const MAX_FILES: usize = 10;
-/// Conversations checked at the same time for unread messages.
-const UNREAD_CHECKS: usize = 8;
 /// Always sent as the end of a range. Given only a start, Slack returns the earliest messages
 /// first, and its cursor then skips a thread reply between pages.
 const FAR_FUTURE: &str = "9999999999";
 /// Methods no agent may call: they end every agent's access, or delete a whole channel.
-const REFUSED: [&str; 2] = ["auth.revoke", "channels.delete"];
+const REFUSED: [&str; 3] = ["apps.uninstall", "auth.revoke", "channels.delete"];
 
 pub struct Server {
-    pub slack: Slack,
-    pub uploads: PathBuf,
-    pub downloads: PathBuf,
+    slack: Slack,
+    docs: Docs,
+    uploads: PathBuf,
+    downloads: PathBuf,
+    router: ToolRouter<Self>,
 }
 
 /// Unlike anyhow's, this fits both a tool's error and an ordinary one.
@@ -46,8 +52,6 @@ macro_rules! ensure {
         }
     };
 }
-
-type Answer = Result<CallToolResult, Failure>;
 
 struct Failure(anyhow::Error);
 
@@ -61,10 +65,6 @@ impl IntoCallToolResult for Failure {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
         Ok(CallToolResult::error(vec![ContentBlock::text(format!("{:#}", self.0))]).into())
     }
-}
-
-fn answer(value: Value) -> Answer {
-    Ok(CallToolResult::structured(value))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -138,7 +138,8 @@ struct SendMessage {
     /// Also show a thread reply in the channel.
     #[serde(default)]
     reply_broadcast: bool,
-    /// Send later, at a time like 2026-12-31T09:00:00+01:00. Not possible with files.
+    /// Send later, at a time like 2026-12-31T09:00:00+01:00. To change or cancel it, call
+    /// chat.deleteScheduledMessage with api.
     post_at: Option<String>,
 }
 
@@ -198,6 +199,130 @@ struct Api {
     /// The method's arguments, without the token.
     #[serde(default)]
     params: Map<String, Value>,
+    /// Arguments that take a file's content, such as image for users.setPhoto, each with the
+    /// path of a file in the upload folder.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    /// Return only these parts of the answer, such as members.id and members.profile.email.
+    #[serde(default)]
+    fields: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ApiDocs {
+    /// What to do, such as `pin message`, or a method's name, such as pins.add.
+    query: String,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+struct Messages {
+    channel: String,
+    messages: Vec<Message>,
+    next_cursor: Option<String>,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+struct SearchResults {
+    messages: Option<Vec<FoundMessage>>,
+    files: Option<Vec<FoundFile>>,
+    total: u64,
+    pages: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct FoundMessage {
+    channel: String,
+    channel_name: String,
+    #[serde(flatten)]
+    message: Message,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+struct FoundFile {
+    #[serde(flatten)]
+    file: File,
+    user: Option<String>,
+    time: Option<String>,
+    link: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Unreads {
+    conversations: Vec<UnreadConversation>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct UnreadConversation {
+    channel: String,
+    name: String,
+    messages: Vec<Message>,
+    has_more: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Conversations {
+    conversations: Vec<Conversation>,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+struct Conversation {
+    id: String,
+    name: String,
+    private: Option<bool>,
+    not_joined: Option<bool>,
+    members: Option<u64>,
+    topic: Option<String>,
+    purpose: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct People {
+    people: Vec<Person>,
+}
+
+#[skip_serializing_none]
+#[derive(Default, Serialize, JsonSchema)]
+struct Sent {
+    channel: String,
+    ts: Option<String>,
+    link: Option<String>,
+    /// IDs of the files.
+    files: Option<Vec<String>>,
+    warning: Option<String>,
+    /// Only for a message to be sent later.
+    scheduled_message_id: Option<String>,
+    time: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Changed {
+    channel: String,
+    ts: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Deleted {
+    deleted: Message,
+    files_deleted: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Downloaded {
+    path: PathBuf,
+    file: File,
+}
+
+#[skip_serializing_none]
+#[derive(Serialize, JsonSchema)]
+struct Documentation {
+    /// Methods for what was asked, best first.
+    methods: Option<Vec<Method>>,
+    /// How to call the method, in Markdown.
+    documentation: Option<String>,
 }
 
 struct Unread {
@@ -218,7 +343,10 @@ impl Server {
     /// Reads the latest messages of a conversation, or a thread, in the order they were written.
     /// next_cursor leads to older ones. Every page of a thread begins with its first message.
     #[tool(annotations(read_only_hint = true))]
-    async fn read_messages(&self, Parameters(input): Parameters<ReadMessages>) -> Answer {
+    async fn read_messages(
+        &self,
+        Parameters(input): Parameters<ReadMessages>,
+    ) -> Result<Json<Messages>, Failure> {
         let place = self.slack.place(&input.channel).await?;
         let thread = input.thread_ts.or(place.thread_ts).or(place.ts);
         let method = match thread {
@@ -239,16 +367,19 @@ impl Server {
             messages.reverse();
         }
         let names = self.slack.names(messages.iter().copied()).await?;
-        answer(json!({
-            "channel": place.channel,
-            "messages": view::messages(messages, &names),
-            "next_cursor": next_cursor(&page),
+        Ok(Json(Messages {
+            channel: place.channel,
+            messages: view::messages(messages, &names),
+            next_cursor: next_cursor(&page),
         }))
     }
 
     /// Searches messages, or files, across everything the user can see.
     #[tool(annotations(read_only_hint = true))]
-    async fn search(&self, Parameters(input): Parameters<Search>) -> Answer {
+    async fn search(
+        &self,
+        Parameters(input): Parameters<Search>,
+    ) -> Result<Json<SearchResults>, Failure> {
         let kind = if input.files { "files" } else { "messages" };
         let params = json!({
             "query": input.query,
@@ -256,39 +387,43 @@ impl Server {
             "count": input.limit.unwrap_or(20),
             "page": input.page,
         });
-        let mut found = self.slack.call(&format!("search.{kind}"), params).await?[kind].take();
-        let names = self.slack.names(items(&found["matches"])).await?;
-        let mut shown = Vec::new();
-        for found in items(&found["matches"]) {
-            shown.push(if input.files {
-                let mut file = view::file(found);
-                file["user"] = found["user"]
-                    .as_str()
-                    .and_then(|id| names.get(id))
-                    .cloned()
-                    .into();
-                file["time"] = view::time(&found["created"]);
-                file["link"] = found["permalink"].clone();
-                file
-            } else {
-                let mut message = view::message(found, &names);
-                let channel = &found["channel"];
-                message["channel"] =
-                    json!({ "id": channel["id"], "name": self.title(channel).await? });
-                message
+        let answer = self.slack.call(&format!("search.{kind}"), params).await?;
+        let found = &answer[kind];
+        let matches = || items(&found["matches"]);
+        let channels = matches().map(|found| &found["channel"]);
+        let names = self.slack.names(matches().chain(channels)).await?;
+        let mut results = SearchResults {
+            messages: None,
+            files: None,
+            total: found["total"].as_u64().unwrap_or_default(),
+            pages: found["paging"]["pages"].as_u64().unwrap_or_default(),
+        };
+        if input.files {
+            let files = matches().map(|file| FoundFile {
+                file: view::file(file),
+                user: names.get(&string(&file["user"])).cloned(),
+                time: view::time(&file["created"]),
+                link: text(&file["permalink"]),
             });
+            results.files = Some(files.collect());
+        } else {
+            let messages = matches().map(|message| FoundMessage {
+                channel: string(&message["channel"]["id"]),
+                channel_name: view::title(&message["channel"], &names),
+                message: view::message(message, &names),
+            });
+            results.messages = Some(messages.collect());
         }
-        answer(json!({
-            "matches": shown,
-            "total": found["total"].take(),
-            "pages": found["paging"]["pages"].take(),
-        }))
+        Ok(Json(results))
     }
 
     /// Lists unread messages in every conversation the user is in and has not muted. Replies
     /// inside threads are not included. Mark a conversation as read with api conversations.mark.
     #[tool(annotations(read_only_hint = true))]
-    async fn list_unreads(&self, Parameters(input): Parameters<ListUnreads>) -> Answer {
+    async fn list_unreads(
+        &self,
+        Parameters(input): Parameters<ListUnreads>,
+    ) -> Result<Json<Unreads>, Failure> {
         let params = json!({
             "types": input.types.as_deref().unwrap_or(ALL_TYPES),
             "exclude_archived": true,
@@ -301,44 +436,41 @@ impl Server {
         let limit = input.limit.unwrap_or(20);
         let mut unreads: Vec<Unread> = stream::iter(joined)
             .map(|channel| self.unread(channel, limit))
-            .buffer_unordered(UNREAD_CHECKS)
+            .buffer_unordered(AT_ONCE)
             .try_filter_map(async |found| Ok(found))
             .try_collect()
             .await?;
         unreads.sort_by(|a, b| b.latest().cmp(&a.latest()));
+        let channels = unreads.iter().map(|unread| &unread.channel);
         let messages = unreads.iter().flat_map(|unread| &unread.messages);
-        let names = self.slack.names(messages).await?;
-        let mut conversations = Vec::new();
-        for Unread {
-            channel,
-            messages,
-            has_more,
-        } in &unreads
-        {
-            conversations.push(json!({
-                "channel": channel["id"],
-                "name": self.title(channel).await?,
-                "messages": view::messages(messages, &names),
-                "has_more": has_more,
-            }));
-        }
-        answer(json!({ "conversations": conversations }))
+        let names = self.slack.names(channels.chain(messages)).await?;
+        let conversations = unreads.iter().map(|unread| UnreadConversation {
+            channel: string(&unread.channel["id"]),
+            name: view::title(&unread.channel, &names),
+            messages: view::messages(&unread.messages, &names),
+            has_more: unread.has_more,
+        });
+        Ok(Json(Unreads {
+            conversations: conversations.collect(),
+        }))
     }
 
     /// Finds channels, group conversations and direct messages, archived ones left out.
     #[tool(annotations(read_only_hint = true))]
-    async fn find_conversations(&self, Parameters(input): Parameters<FindConversations>) -> Answer {
+    async fn find_conversations(
+        &self,
+        Parameters(input): Parameters<FindConversations>,
+    ) -> Result<Json<Conversations>, Failure> {
         let types = input.types.as_deref().unwrap_or(ALL_TYPES);
         let params = json!({ "types": types, "exclude_archived": true });
         let wanted = input.query.unwrap_or_default().to_lowercase();
         let mut found = Vec::new();
-        for channel in self
-            .slack
-            .list("conversations.list", "channels", params)
-            .await?
-        {
+        let channels = self.slack.list("conversations.list", "channels", params);
+        let channels = channels.await?;
+        let names = self.slack.names(&channels).await?;
+        for channel in &channels {
             let (topic, purpose) = (&channel["topic"]["value"], &channel["purpose"]["value"]);
-            let name = self.title(&channel).await?;
+            let name = view::title(channel, &names);
             let texts = [Some(&*name), topic.as_str(), purpose.as_str()];
             if !texts
                 .into_iter()
@@ -348,59 +480,47 @@ impl Server {
                 continue;
             }
             let is = |kind: &str| channel[kind] == true;
-            found.push(object([
-                ("id", channel["id"].clone()),
-                ("name", name.into()),
-                ("private", is("is_private").into()),
-                ("not_joined", (is("is_channel") && !is("is_member")).into()),
-                ("members", channel["num_members"].clone()),
-                ("topic", topic.clone()),
-                ("purpose", purpose.clone()),
-            ]));
+            found.push(Conversation {
+                id: string(&channel["id"]),
+                name,
+                private: is("is_private").then_some(true),
+                not_joined: (is("is_channel") && !is("is_member")).then_some(true),
+                members: channel["num_members"].as_u64(),
+                topic: text(topic),
+                purpose: text(purpose),
+            });
         }
-        answer(json!({ "conversations": found }))
+        Ok(Json(Conversations {
+            conversations: found,
+        }))
     }
 
     /// Finds people in the workspace.
     #[tool(annotations(read_only_hint = true))]
-    async fn find_people(&self, Parameters(input): Parameters<FindPeople>) -> Answer {
+    async fn find_people(
+        &self,
+        Parameters(input): Parameters<FindPeople>,
+    ) -> Result<Json<People>, Failure> {
         let wanted = input.query.unwrap_or_default().to_lowercase();
-        let people = self.slack.people(true).await?;
+        let people = self.slack.people(RECENT).await?;
         let mut found: Vec<_> = people
+            .all
             .values()
-            .filter(|person| input.include_deactivated || !person.deactivated)
-            .filter(|person| {
-                [
-                    &person.handle,
-                    &person.name,
-                    &person.real_name,
-                    &person.email,
-                    &person.title,
-                ]
-                .into_iter()
-                .any(|text| text.to_lowercase().contains(&wanted))
-            })
+            .filter(|person| input.include_deactivated || person.deactivated.is_none())
+            .filter(|person| person.labels().any(|label| label.contains(&wanted)))
+            .cloned()
             .collect();
-        found.sort_by_key(|person| &person.handle);
-        let shown = found.into_iter().map(|person| {
-            object([
-                ("id", person.id.clone().into()),
-                ("handle", person.handle.clone().into()),
-                ("name", person.name.clone().into()),
-                ("real_name", person.real_name.clone().into()),
-                ("title", person.title.clone().into()),
-                ("email", person.email.clone().into()),
-                ("bot", person.bot.into()),
-                ("deactivated", person.deactivated.into()),
-            ])
-        });
-        answer(json!({ "people": shown.collect::<Value>() }))
+        found.sort_by(|a, b| a.handle.cmp(&b.handle));
+        Ok(Json(People { people: found }))
     }
 
     /// Sends a message as the user, with files or at a later time if asked. Files must first be
     /// put in the upload folder.
     #[tool(annotations(destructive_hint = false))]
-    async fn send_message(&self, Parameters(input): Parameters<SendMessage>) -> Answer {
+    async fn send_message(
+        &self,
+        Parameters(input): Parameters<SendMessage>,
+    ) -> Result<Json<Sent>, Failure> {
         let SendMessage {
             text,
             markdown,
@@ -417,41 +537,33 @@ impl Server {
             text.is_some() || markdown.is_some() || !files.is_empty(),
             "nothing to send"
         );
+        let post_at = post_at.as_deref().map(moment).transpose()?;
         let place = self.slack.place(&input.channel).await?;
         let thread = input.thread_ts.or(place.thread_ts).or(place.ts);
         let channel = place.channel;
         // Asked first, so that nothing can fail once the message is out.
         let workspace = self.slack.workspace().await?;
-        if !files.is_empty() {
-            ensure!(
-                post_at.is_none(),
-                "Slack can't schedule a message with files"
-            );
-            ensure!(
-                !reply_broadcast,
-                "Slack can't show a reply with files in the channel"
-            );
+        let written = |ts: &str| link(workspace, &channel, ts, thread.as_deref());
+        let layout = |text: &str| json!([{ "type": "markdown", "text": text }]);
+        if !files.is_empty() && post_at.is_none() && !reply_broadcast {
             let comment = json!({
                 "channel_id": channel,
                 "thread_ts": thread,
                 "initial_comment": text,
-                "blocks": markdown.map(|text| json!([{ "type": "markdown", "text": text }])),
+                "blocks": markdown.as_deref().map(layout),
             });
-            let ids = self.share(files, comment).await?;
+            let (ids, _) = self.share(files, comment).await?;
             let ts = self.shared_as(&ids[0], &channel).await;
             let unseen = "Slack took the files but shows no message yet. Look for it in the \
                           conversation before sending them again.";
-            return answer(object([
-                ("channel", channel.clone().into()),
-                ("ts", ts.clone().into()),
-                ("warning", ts.is_none().then_some(unseen).into()),
-                (
-                    "link",
-                    ts.map(|ts| link(workspace, &channel, &ts, thread.as_deref()))
-                        .into(),
-                ),
-                ("files", ids.into()),
-            ]));
+            return Ok(Json(Sent {
+                link: ts.as_deref().map(written),
+                warning: ts.is_none().then(|| unseen.to_owned()),
+                files: Some(ids),
+                channel,
+                ts,
+                ..Sent::default()
+            }));
         }
         let mut params = json!({
             "channel": channel,
@@ -459,28 +571,52 @@ impl Server {
             "markdown_text": markdown,
             "thread_ts": thread,
             "reply_broadcast": reply_broadcast,
+            "post_at": post_at,
         });
-        if let Some(time) = post_at {
-            params["post_at"] = moment(&time)?.into();
-            let sent = self.slack.call("chat.scheduleMessage", params).await?;
-            return answer(json!({
-                "channel": channel,
-                "scheduled_message_id": sent["scheduled_message_id"],
-                "time": view::time(&sent["post_at"]),
-            }));
+        let mut ids = None;
+        if !files.is_empty() {
+            // Slack can't share files later or in a broadcast reply, but it attaches those a
+            // message links to, and doesn't show a link whose label is a space.
+            let (uploaded, answer) = self.share(files, json!({})).await?;
+            let links = items(&answer["files"]).filter_map(|file| file["permalink"].as_str());
+            let links: Vec<_> = links.map(|link| format!("<{link}| >")).collect();
+            ensure!(
+                links.len() == uploaded.len(),
+                "nothing was sent: Slack gave no link to the files {uploaded:?}"
+            );
+            params["blocks"] = markdown.as_deref().map(layout).into();
+            params["markdown_text"] = Value::Null;
+            let text = text.or(markdown).unwrap_or_default();
+            params["text"] = format!("{text} {}", links.concat()).into();
+            ids = Some(uploaded);
         }
-        let sent = self.slack.call("chat.postMessage", params).await?;
-        let ts = sent["ts"].as_str().unwrap_or_default();
-        answer(json!({
-            "channel": channel,
-            "ts": ts,
-            "link": link(workspace, &channel, ts, thread.as_deref()),
+        let method = match post_at {
+            Some(_) => "chat.scheduleMessage",
+            None => "chat.postMessage",
+        };
+        let mut sent = self.slack.call(method, params).await;
+        if let Some(ids) = &ids {
+            sent = sent.with_context(|| format!("the files {ids:?} are uploaded, but then"));
+        }
+        let sent = sent?;
+        let ts = view::text(&sent["ts"]);
+        Ok(Json(Sent {
+            link: ts.as_deref().map(written),
+            scheduled_message_id: view::text(&sent["scheduled_message_id"]),
+            time: view::time(&sent["post_at"]),
+            files: ids,
+            channel,
+            ts,
+            ..Sent::default()
         }))
     }
 
     /// Replaces the text of one of the user's messages. Its files stay.
     #[tool(annotations(destructive_hint = true, idempotent_hint = true))]
-    async fn edit_message(&self, Parameters(input): Parameters<EditMessage>) -> Answer {
+    async fn edit_message(
+        &self,
+        Parameters(input): Parameters<EditMessage>,
+    ) -> Result<Json<Changed>, Failure> {
         ensure!(
             input.text.is_some() != input.markdown.is_some(),
             "give either text or markdown"
@@ -493,12 +629,15 @@ impl Server {
             "markdown_text": input.markdown,
         });
         self.slack.call("chat.update", params).await?;
-        answer(json!({ "channel": channel, "ts": ts }))
+        Ok(Json(Changed { channel, ts }))
     }
 
     /// Deletes one of the user's messages and returns what it said.
     #[tool(annotations(destructive_hint = true))]
-    async fn delete_message(&self, Parameters(input): Parameters<DeleteMessage>) -> Answer {
+    async fn delete_message(
+        &self,
+        Parameters(input): Parameters<DeleteMessage>,
+    ) -> Result<Json<Deleted>, Failure> {
         let (channel, ts) = self.message(&input.channel, input.ts).await?;
         let params = json!({
             "channel": channel, "ts": ts, "oldest": ts, "latest": ts, "inclusive": true,
@@ -518,14 +657,17 @@ impl Server {
                 .call("files.delete", json!({ "file": file["id"] }))
                 .await;
             deleted.context("the message is deleted, but not all of its files")?;
-            files_deleted.push(&file["id"]);
+            files_deleted.push(string(&file["id"]));
         }
-        answer(json!({ "deleted": view::message(message, &names), "files_deleted": files_deleted }))
+        Ok(Json(Deleted {
+            deleted: view::message(message, &names),
+            files_deleted,
+        }))
     }
 
     /// Adds an emoji reaction to a message, or takes it back.
     #[tool(annotations(destructive_hint = false))]
-    async fn react(&self, Parameters(input): Parameters<React>) -> Answer {
+    async fn react(&self, Parameters(input): Parameters<React>) -> Result<Json<Changed>, Failure> {
         let (channel, ts) = self.message(&input.channel, input.ts).await?;
         let method = if input.remove {
             "reactions.remove"
@@ -535,12 +677,15 @@ impl Server {
         let name = input.emoji.trim_matches(':');
         let params = json!({ "channel": channel, "timestamp": ts, "name": name });
         self.slack.call(method, params).await?;
-        answer(json!({ "channel": channel, "ts": ts }))
+        Ok(Json(Changed { channel, ts }))
     }
 
     /// Saves a Slack file on this computer and returns its path.
     #[tool(annotations(read_only_hint = true))]
-    async fn download_file(&self, Parameters(input): Parameters<DownloadFile>) -> Answer {
+    async fn download_file(
+        &self,
+        Parameters(input): Parameters<DownloadFile>,
+    ) -> Result<Json<Downloaded>, Failure> {
         let file = self.slack.file(&input.file).await?;
         let url = ["url_private_download", "url_private"]
             .into_iter()
@@ -567,15 +712,18 @@ impl Server {
         }
         saved.flush().await?;
         tokio::fs::rename(&partial, &path).await?;
-        answer(json!({ "path": path, "file": view::file(&file) }))
+        Ok(Json(Downloaded {
+            path,
+            file: view::file(&file),
+        }))
     }
 
     /// Calls any other method of Slack's Web API and returns its answer as it is, for example to
-    /// pin messages, manage channels, user groups, canvases, lists and reminders, or see scheduled
-    /// messages. https://docs.slack.dev/reference/methods lists them, and
-    /// https://docs.slack.dev/reference/methods/pins.add.md documents one.
+    /// pin or bookmark, manage channels, user groups, canvases, lists and to-dos, or set a
+    /// status. api_docs finds the method and its arguments. A list goes on where
+    /// response_metadata.next_cursor is given back as cursor.
     #[tool(annotations(destructive_hint = true))]
-    async fn api(&self, Parameters(input): Parameters<Api>) -> Answer {
+    async fn api(&self, Parameters(input): Parameters<Api>) -> Result<CallToolResult, Failure> {
         let method = input.method.trim();
         ensure!(
             method
@@ -589,11 +737,64 @@ impl Server {
                 .any(|refused| method.eq_ignore_ascii_case(refused)),
             "{method} is not available to agents"
         );
-        answer(self.slack.call(method, input.params.into()).await?)
+        let mut files = BTreeMap::new();
+        for (argument, path) in input.files {
+            files.insert(argument, self.upload_path(&path).await?);
+        }
+        let params = input.params.into();
+        let mut answer = self.slack.call_with_files(method, params, &files).await?;
+        if !input.fields.is_empty() {
+            let fields = input.fields.iter().map(String::as_str);
+            let fields = fields.chain(["response_metadata.next_cursor"]);
+            let paths: Vec<Vec<_>> = fields.map(|field| field.split('.').collect()).collect();
+            answer = pick(
+                &answer,
+                &paths.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            );
+        }
+        Ok(CallToolResult::structured(answer))
+    }
+
+    /// Finds the methods of Slack's Web API for a task, or documents one: its arguments, limits
+    /// and what it answers. Read it before calling a method you don't know with api.
+    #[tool(annotations(read_only_hint = true))]
+    async fn api_docs(
+        &self,
+        Parameters(input): Parameters<ApiDocs>,
+    ) -> Result<Json<Documentation>, Failure> {
+        let methods = self.docs.methods().await?;
+        let query = input.query.trim();
+        let named = methods
+            .iter()
+            .find(|method| method.name.eq_ignore_ascii_case(query));
+        if let Some(method) = named {
+            return Ok(Json(Documentation {
+                methods: None,
+                documentation: Some(self.docs.page(&method.name).await?),
+            }));
+        }
+        let found = matching(methods, query);
+        ensure!(!found.is_empty(), "no method is about {query}");
+        Ok(Json(Documentation {
+            methods: Some(found),
+            documentation: None,
+        }))
     }
 }
 
 impl Server {
+    pub fn new(slack: Slack, docs: Docs, uploads: PathBuf, downloads: PathBuf) -> Self {
+        let mut router = Self::tool_router();
+        tidy(&mut router);
+        Self {
+            slack,
+            docs,
+            uploads,
+            downloads,
+            router,
+        }
+    }
+
     async fn message(&self, channel: &str, ts: Option<String>) -> Result<(String, String)> {
         let Place {
             channel,
@@ -604,16 +805,6 @@ impl Server {
             .or(linked)
             .context("say which message: give its link, or its ts")?;
         Ok((channel, ts))
-    }
-
-    /// What people call a conversation: a channel's name, or who a direct message is with.
-    async fn title(&self, channel: &Value) -> Result<String> {
-        let Some(user) = channel["user"].as_str() else {
-            let name = channel["name"].as_str().context("a channel has no name")?;
-            return Ok(name.to_owned());
-        };
-        let names = self.slack.names([channel]).await?;
-        Ok(format!("@{}", names.get(user).map_or(user, String::as_str)))
     }
 
     async fn unread(&self, channel: Value, limit: u32) -> Result<Option<Unread>> {
@@ -651,8 +842,13 @@ impl Server {
         }))
     }
 
-    /// Uploads the files, then shares them together. Nothing is posted if one of them fails.
-    async fn share(&self, files: Vec<LocalFile>, mut message: Value) -> Result<Vec<String>> {
+    /// Uploads the files, then shares them together, in a message if it says where. Nothing is
+    /// posted if one of them fails. Returns their IDs and Slack's answer.
+    async fn share(
+        &self,
+        files: Vec<LocalFile>,
+        mut message: Value,
+    ) -> Result<(Vec<String>, Value)> {
         ensure!(
             files.len() <= MAX_FILES,
             "a message holds {MAX_FILES} files at most"
@@ -682,15 +878,24 @@ impl Server {
             .iter()
             .map(|(id, title)| json!({ "id": id, "title": title }));
         message["files"] = files.collect();
-        self.slack
+        let answer = self
+            .slack
             .call("files.completeUploadExternal", message)
             .await?;
-        Ok(shared.into_iter().map(|(id, _)| id).collect())
+        Ok((shared.into_iter().map(|(id, _)| id).collect(), answer))
     }
 
-    /// Opens a file to send. Only the upload folder is allowed, so that text an agent read in
-    /// Slack can't talk it into sending something private.
     async fn open_upload(&self, path: &str) -> Result<(String, tokio::fs::File, u64)> {
+        let real = self.upload_path(path).await?;
+        let file = tokio::fs::File::open(&real).await?;
+        let name = real.file_name().context("no file name")?.to_string_lossy();
+        let size = file.metadata().await?.len();
+        Ok((name.into_owned(), file, size))
+    }
+
+    /// Finds a file to send. Only the upload folder is allowed, so that text an agent read in
+    /// Slack can't talk it into sending something private.
+    async fn upload_path(&self, path: &str) -> Result<PathBuf> {
         let folder = tokio::fs::canonicalize(&self.uploads)
             .await
             .context("no upload folder")?;
@@ -702,18 +907,12 @@ impl Server {
             "{path} is not in {}",
             folder.display()
         );
-        let file = tokio::fs::File::open(&real).await?;
-        let about = file.metadata().await?;
+        let about = tokio::fs::metadata(&real).await?;
         ensure!(
             about.is_file() && about.len() > 0,
             "{path} is empty or not a file"
         );
-        let name = real
-            .file_name()
-            .context("no file name")?
-            .to_string_lossy()
-            .into_owned();
-        Ok((name, file, about.len()))
+        Ok(real)
     }
 
     /// The message that shows a file, which Slack only writes a moment after accepting it.
@@ -737,7 +936,7 @@ impl Server {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.router)]
 impl ServerHandler for Server {
     async fn call_tool(
         &self,
@@ -745,12 +944,11 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let given_up = context.ct.clone();
-        let router = Self::tool_router();
         // An agent that stopped waiting may send its message again, so the first must not follow.
         tokio::select! {
             biased;
             () = given_up.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
-            answer = router.call(ToolCallContext::new(self, request, context)) => answer,
+            answer = self.router.call(ToolCallContext::new(self, request, context)) => answer,
         }
     }
 
@@ -774,4 +972,25 @@ fn moment(time: &str) -> Result<String> {
     let time = DateTime::parse_from_rfc3339(time)
         .map_err(|_| anyhow!("{time} is not a time like 2026-12-31T09:00:00+01:00"))?;
     Ok(time.timestamp().to_string())
+}
+
+/// The parts of an answer at the end of the paths, which lead through lists too.
+fn pick(value: &Value, paths: &[&[&str]]) -> Value {
+    match value {
+        _ if paths.iter().any(|path| path.is_empty()) => value.clone(),
+        Value::Array(items) => items.iter().map(|item| pick(item, paths)).collect(),
+        Value::Object(entries) => {
+            let picked = entries.iter().filter_map(|(key, value)| {
+                let inner: Vec<_> = paths
+                    .iter()
+                    .filter(|path| path[0] == key)
+                    .map(|path| &path[1..])
+                    .collect();
+                (!inner.is_empty()).then(|| (key.clone(), pick(value, &inner)))
+            });
+            Value::Object(picked.collect())
+        }
+        // The path goes on, but there is nothing behind it.
+        _ => Value::Null,
+    }
 }

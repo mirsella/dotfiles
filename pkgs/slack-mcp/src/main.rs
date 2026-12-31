@@ -1,5 +1,7 @@
 //! Slack over MCP, as the person whose token it is given.
 
+mod docs;
+mod schema;
 mod slack;
 #[cfg(test)]
 mod tests;
@@ -17,11 +19,12 @@ async fn main() -> Result<()> {
         "https://files.slack.com",
         variable("SLACK_TOKEN")?,
     )?;
-    let server = tools::Server {
+    let server = tools::Server::new(
         slack,
-        uploads: variable("SLACK_MCP_UPLOAD_DIR")?.into(),
-        downloads: variable("SLACK_MCP_DOWNLOAD_DIR")?.into(),
-    };
+        docs::Docs::new("https://docs.slack.dev/reference/methods"),
+        variable("SLACK_MCP_UPLOAD_DIR")?.into(),
+        variable("SLACK_MCP_DOWNLOAD_DIR")?.into(),
+    );
     server
         .serve(rmcp::transport::stdio())
         .await?
