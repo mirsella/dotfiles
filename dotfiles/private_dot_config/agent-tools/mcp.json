@@ -28,7 +28,7 @@
   },
   "direct": {
     "fly": { "credential": "fly", "protocol": "legacy" },
-    "slack": { "credential": "slack" },
+    "slack": { "credential": "slack", "toolTimeoutSec": 600 },
     "linear": { "credential": "linear", "url": "https://mcp.linear.app/mcp", "compactGuidance": "linear" },
     "notion-personal": { "credential": "notion-personal" },
     "notion-voxride": { "credential": "notion" },

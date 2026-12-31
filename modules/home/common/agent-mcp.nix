@@ -40,7 +40,7 @@ let
   launcherPath = ".local/bin/agent-mcp";
   launcherCommand = "${config.home.homeDirectory}/${launcherPath}";
   credentialDir = "${config.xdg.configHome}/agent-mcp/credentials";
-  slackUploadDir = "${config.xdg.dataHome}/agent-mcp/slack-uploads";
+  slackDir = "${config.xdg.dataHome}/agent-mcp/slack";
   directServers = mcp.directServers launcherCommand;
   launchTarget = name: server:
     let
@@ -61,9 +61,7 @@ let
         if name == "fly" then withCredential "FLY_API_TOKEN" [
           (lib.getExe pkgs.flyctl) "mcp" "server"
         ]
-        else if name == "slack" then withCredential "SLACK_MCP_XOXP_TOKEN" [
-          (lib.getExe pkgs.slack-mcp-server) "--transport" "stdio"
-        ]
+        else if name == "slack" then withCredential "SLACK_TOKEN" [ (lib.getExe pkgs.slack-mcp) ]
         else if lib.hasPrefix "notion-" name then withCredential "NOTION_TOKEN" [
           (lib.getExe pkgs.notion-mcp-server)
         ]
@@ -92,16 +90,9 @@ let
           export MCP_REMOTE_APPROVAL_CHOICE=ALLOW_TOOL_ALWAYS
         ''}
         ${lib.optionalString (name == "slack") ''
-          ${lib.getExe' pkgs.coreutils "mkdir"} -p ${lib.escapeShellArgs [ "${config.xdg.cacheHome}/agent-mcp/slack" slackUploadDir ]}
-           export SLACK_MCP_USERS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/users.json"}
-           export SLACK_MCP_CHANNELS_CACHE=${lib.escapeShellArg "${config.xdg.cacheHome}/agent-mcp/slack/channels.json"}
-           export SLACK_MCP_ADD_MESSAGE_TOOL=true
-           export SLACK_MCP_UPDATE_MESSAGE_TOOL=true
-           export SLACK_MCP_DELETE_MESSAGE_TOOL=true
-           export SLACK_MCP_REACTION_TOOL=true
-           export SLACK_MCP_ATTACHMENT_TOOL=true
-           export SLACK_MCP_FILE_UPLOAD_TOOL=true
-          export SLACK_MCP_FILE_UPLOAD_PATHS=${lib.escapeShellArg slackUploadDir}
+          export SLACK_MCP_UPLOAD_DIR=${lib.escapeShellArg "${slackDir}-uploads"}
+          export SLACK_MCP_DOWNLOAD_DIR=${lib.escapeShellArg "${slackDir}-downloads"}
+          ${lib.getExe' pkgs.coreutils "mkdir"} -p "$SLACK_MCP_UPLOAD_DIR"
         ''}
         exec ${lib.escapeShellArgs command}
         ;;

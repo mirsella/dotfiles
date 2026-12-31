@@ -37,8 +37,7 @@ builds against the deployed configuration's read-only source in the Nix
 store. Inputs pinned to a revision or tag in `flake.nix` stay put, and so do
 package sources under `pkgs/`; `nix-update` advances those on a workstation.
 The upgrade keeps `sleev-offline`, `hex` and `neovim-nightly-overlay` locked.
-Sleev, Slack MCP and the paired Camofox server and Camoufox engine need
-manual upgrades.
+Sleev and the paired Camofox server and Camoufox engine need manual upgrades.
 
 On boot and each system switch, `camofox-launch-check.service` starts a
 second copy of the installed browser with a private network and a disposable

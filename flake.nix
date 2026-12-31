@@ -163,7 +163,6 @@
       # cannot derive a release version for them. llama-vulkan is a symlinkJoin
       # around an override, so nix-update cannot see its llama.cpp source.
       # Hex tracks the flake input `hex`, which `nix flake update` advances.
-      # Slack stays on the reviewed fork commit until upstream supports uploads.
       # camofox-browser also tags engine backups, which nix-update takes for
       # releases. Camoufox renamed its archives to camoucat in 159 prereleases.
       localPackages = [
@@ -179,7 +178,7 @@
         "llama-vulkan"
         "onlyoffice-languagetool"
         "opencode-extensions"
-        "slack-mcp-server"
+        "slack-mcp"
         "sleev"
       ];
       updateVersionFlag = name:
@@ -263,6 +262,7 @@
             self.checks.x86_64-linux
           ++ [
             { name = "host-tools"; path = pkgs.host-tools; }
+            { name = "slack-mcp"; path = pkgs.slack-mcp; }
             { name = "camofox-browser"; path = pkgs.camofox-browser; }
             { name = "leanrea"; path = pkgs.leanrea; }
             { name = "electron-fuses"; path = pkgs.electron-fuses; }
@@ -331,10 +331,10 @@
         '';
         # Format with this pinned rustfmt: a newer local one can reformat code
         # that this version already accepts, so a clean local check is not proof.
-        host-tools-fmt = pkgs.runCommand "host-tools-fmt" {
+        rust-fmt = pkgs.runCommand "rust-fmt" {
           nativeBuildInputs = [ pkgs.rustfmt pkgs.findutils ];
         } ''
-          rustfmt --check --edition 2024 $(find ${./pkgs/host-tools/src} -name '*.rs')
+          rustfmt --check --edition 2024 $(find ${./pkgs/host-tools/src} ${./pkgs/slack-mcp/src} -name '*.rs')
           touch "$out"
         '';
         claude-managed-mcp = pkgs.runCommand "claude-managed-mcp-tests" { } ''
@@ -350,7 +350,7 @@
         name = "fmt";
         runtimeInputs = [ pkgs.rustfmt pkgs.findutils ];
         text = ''
-          find pkgs/host-tools/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
+          find pkgs/host-tools/src pkgs/slack-mcp/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
         '';
       };
       devShells.x86_64-linux.default = pkgs.mkShell {

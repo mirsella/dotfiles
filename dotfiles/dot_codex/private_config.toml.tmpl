@@ -93,6 +93,9 @@ args = {{ list $name | toJson }}
 {{ if hasKey $server "enabled" -}}
 enabled = {{ $server.enabled }}
 {{ end -}}
+{{ if hasKey $server "toolTimeoutSec" -}}
+tool_timeout_sec = {{ $server.toolTimeoutSec }}
+{{ end -}}
 {{ end }}
 
 [plugins."browser@openai-bundled"]
