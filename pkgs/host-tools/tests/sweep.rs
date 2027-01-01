@@ -27,6 +27,7 @@ impl Isolated for Command {
         .expect("write the test mount table");
         self.env("HOME", home)
             .env("SWEEP_MOUNTINFO", table)
+            .env("SWEEP_NIX_ROOTS", home.join(".nix-roots"))
             .env_remove("SWEEP_ONLY")
             .env_remove("NPM_CONFIG_CACHE")
             .env_remove("NPM_CONFIG_USERCONFIG")
@@ -1554,5 +1555,106 @@ fn trash_and_caches_go_after_their_retention() -> Result<()> {
     assert!(!staging.join("old.pile").exists(), "old Bun leftovers go");
     assert!(staging.join("new.pile").exists(), "recent Bun files stay");
     assert!(!npm.exists(), "an npm cache unused for 30 days goes");
+    Ok(())
+}
+
+#[test]
+fn checkout_scratch_goes_only_on_request_but_old_nix_links_go_hourly() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let checkout = home.join("dev/group/project");
+    let scratch = checkout.join(".scratch");
+    fs::create_dir_all(&scratch)?;
+    git(&checkout, &["init", "--quiet"])?;
+    git(&checkout, &["commit", "--allow-empty", "-qm", "root"])?;
+    for name in ["old", "held", "shared", "edited", "fresh"] {
+        fs::create_dir_all(scratch.join(name).join("data"))?;
+        fs::write(scratch.join(name).join("notes.md"), name)?;
+        fs::write(scratch.join(name).join("data/disk.img"), [1; 64 * 1024])?;
+    }
+    let roots = home.join(".nix-roots");
+    fs::create_dir(&roots)?;
+    let link = |path: &Path, name: &str| -> Result<()> {
+        symlink(format!("/nix/store/{name}"), path)?;
+        symlink(path, roots.join(name))?;
+        Ok(())
+    };
+    let backdate = |path: &Path| -> Result<()> {
+        let status = Command::new("touch")
+            .args(["--no-dereference", "--date=10 days ago"])
+            .arg(path)
+            .status()?;
+        ensure!(status.success(), "touch {}", path.display());
+        Ok(())
+    };
+    let old_link = scratch.join("fresh/data/out");
+    let root_link = checkout.join("result");
+    let new_link = scratch.join("result-new");
+    // Registered, but another tool's state rather than a build in a checkout.
+    let other_link = home.join("dev/group/result");
+    link(&old_link, "nested")?;
+    link(&root_link, "root")?;
+    link(&new_link, "new")?;
+    link(&other_link, "other")?;
+    for path in [&old_link, &root_link, &other_link] {
+        backdate(path)?;
+    }
+    let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
+    let worktree = scratch.join("shared/worktree");
+    git(
+        &checkout,
+        &["worktree", "add", "-qb", "topic", worktree.to_str().unwrap()],
+    )?;
+    age(&checkout.join(".git/worktrees"), old)?;
+    for name in ["old", "held", "shared", "edited"] {
+        age(&scratch.join(name), old)?;
+    }
+    // Rewriting a file in place, as a VM does, leaves its folder's time alone.
+    fs::write(scratch.join("edited/data/disk.img"), "today")?;
+
+    let run = |args: &[&str]| recovery_command(&home, args, true);
+    run(&["keep", "dev/group/project/.scratch/held/notes.md"])?;
+    run(&["keep", "dev/group/project/.scratch/shared/notes.md"])?;
+    let shorter = "dev/group/project/.scratch/shared/data/disk.img";
+    run(&["keep", shorter, "--for", "1h"])?;
+    assert!(
+        run(&["keep"])?.contains(".scratch/shared  until `sweep unkeep`"),
+        "a shorter hold in the same folder leaves the longer one"
+    );
+    let rows: Vec<Value> = serde_json::from_str(&run(&["status", "--json"])?)?;
+    let folders: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "checkout scratch")
+        .collect();
+    assert_eq!(folders.len(), 1, "one row per checkout: {rows:?}");
+    assert_eq!(folders[0]["state"], "waiting");
+    assert_eq!(folders[0]["path"], "dev/group/project/.scratch");
+
+    run(&["clean", "--yes"])?;
+    assert!(root_link.symlink_metadata().is_err(), "old result goes");
+    assert!(old_link.symlink_metadata().is_err(), "nested link goes");
+    assert!(new_link.symlink_metadata().is_ok(), "recent link stays");
+    assert!(other_link.symlink_metadata().is_ok(), "other link stays");
+    run(&["auto"])?;
+    assert!(
+        scratch.join("old/notes.md").exists(),
+        "neither the timer nor a general cleanup removes checkout scratch"
+    );
+    assert!(worktree.exists(), "the folder's hold covers its worktree");
+
+    let preview = run(&["clean", "--only", "scratch", "--yes"])?;
+    assert!(
+        preview.contains("largest file: data/disk.img"),
+        "the preview names what is not saved: {preview}"
+    );
+    assert!(!scratch.join("old").exists(), "asked for, the old one goes");
+    assert!(scratch.join("held/notes.md").exists(), "a hold protects it");
+    assert!(
+        scratch.join("edited/data/disk.img").exists(),
+        "a file rewritten in place counts as recent work"
+    );
+    assert!(scratch.join("fresh/notes.md").exists(), "recent work stays");
+    run(&["restore", "old", "--into", "back"])?;
+    assert_eq!(fs::read_to_string(home.join("back/notes.md"))?, "old");
     Ok(())
 }

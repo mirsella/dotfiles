@@ -2,9 +2,10 @@
 
 `sweep` in `pkgs/host-tools` owns agent workspace cleanup, the Cargo build
 directories inside those workspaces, package cache leftovers and, on workstations,
-old desktop Trash. The timer in `modules/home/common/agent-tools.nix` runs
-`sweep auto` hourly. Hosts without `programs.agent-tools.sweepDesktop` (set
-by `modules/home/workstation/default.nix`) set `SWEEP_ONLY=workspaces,builds,caches`
+old desktop Trash and [what agents leave in the main checkouts](#checkout-scratch).
+The timer in `modules/home/common/agent-tools.nix` runs `sweep auto` hourly.
+Hosts without `programs.agent-tools.sweepDesktop` (set by
+`modules/home/workstation/default.nix`) set `SWEEP_ONLY=workspaces,builds,caches`
 for the timer and the `sweep` command. Predator keeps its own 30-day Trash
 timers and stores recovery bundles and their index on `fast/sweep`. In T3 portable
 settings, `server.storageCleanup` controls only logs and browser artifacts;
@@ -15,7 +16,7 @@ leave T3's worktree cleanup rules unset.
 - `sweep` (or `sweep status`) lists everything sweep manages, one row per
   workspace, build directory, Trash folder or cache, with its category, size,
   branch, path and expiry or reason to keep it. `--only` narrows it to some of
-  `workspaces`, `builds`, `trash` and `caches`, comma-separated. `sweep --json`
+  `workspaces`, `builds`, `trash`, `caches` and `scratch`, comma-separated. `sweep --json`
   prints the same rows as JSON with a `category` field; in Nushell,
   `sweep --json | from json` gives a sortable table. `eligible_at` estimates
   when the retention is met, even if a Git dependency still blocks removal.
@@ -247,6 +248,32 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   listed separately.
 - Package caches such as `node_modules` stay: on btrfs they mostly share
   extents with the package store, so deleting them frees little.
+
+## Checkout scratch
+
+Sweep never removes a primary checkout under `~/dev`, but on workstations it
+looks at what agents leave in one:
+
+- Nix build links seven days old, as `nix build` registers them, at the
+  checkout's root (`result`, `result-*`) or anywhere in its `.scratch/`. Each
+  keeps its whole closure from Nix's garbage collection, which uses the same
+  seven days. The hourly run removes the link and the next collection frees
+  the space, so the listing shows no size. To keep a build, link it elsewhere
+  or run `sweep keep` on the `.scratch/` folder it is in.
+- Folders directly in the root `.scratch/`, untouched for 30 days. They can
+  hold backups that exist nowhere else, so neither the timer nor a plain
+  `sweep clean` removes them. `sweep` shows one row per checkout,
+  `sweep --only scratch` one per folder, and `sweep clean --only scratch`
+  removes them after confirmation; adding other categories leaves them out.
+  The workspace checks, saves and holds above apply, except that no T3 thread
+  owns such a folder, so a pinned or snoozed one does not hold it. A file
+  rewritten in place restarts the 30 days. `sweep keep` on anything in the
+  folder outside a worktree holds the whole folder, including worktrees in it,
+  and records the folder's path for `sweep unkeep`.
+  Outside Git repositories, sweep saves only source, scripts, patches and
+  notes at a folder's top level, so the preview names each folder's largest
+  file. Loose files in `.scratch/` stay, and a worktree created there follows
+  its own three days.
 
 ## Desktop Trash and caches
 

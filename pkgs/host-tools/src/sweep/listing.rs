@@ -32,6 +32,10 @@ pub(crate) enum What {
     Pnpm,
     /// npm's download cache.
     Npm,
+    /// Old folders in a primary checkout's `.scratch/`.
+    Scratch,
+    /// Nix build links in a primary checkout.
+    NixLink,
 }
 
 impl What {
@@ -41,6 +45,7 @@ impl What {
             Self::Build => Category::Builds,
             Self::Trash => Category::Trash,
             Self::Bun | Self::Paru | Self::Pnpm | Self::Npm => Category::Caches,
+            Self::Scratch | Self::NixLink => Category::Scratch,
         }
     }
 
@@ -53,6 +58,8 @@ impl What {
             Self::Paru => "paru archives",
             Self::Pnpm => "pnpm store",
             Self::Npm => "npm cache",
+            Self::Scratch => "checkout scratch",
+            Self::NixLink => "nix build links",
         }
     }
 
@@ -66,16 +73,17 @@ impl What {
             Self::Trash => ("entry", "entries"),
             Self::Bun => ("file", "files"),
             Self::Paru => ("archive", "archives"),
+            Self::NixLink => ("link", "links"),
             _ => return None,
         };
         Some(format!("{count} {}", if count == 1 { one } else { many }))
     }
 }
 
-/// Something the Trash or cache cleanup removes once it comes due.
+/// Something the Trash, cache or Nix link cleanup removes once it comes due.
 pub(super) struct Item {
     pub(super) what: What,
-    /// The Trash or cache folder it lives in; a row groups by it.
+    /// The Trash, cache or checkout folder it lives in; a row groups by it.
     pub(super) group: PathBuf,
     pub(super) eligible_at: SystemTime,
     pub(super) size: u64,
@@ -105,7 +113,8 @@ pub(super) fn item_rows(items: &[Item], now: SystemTime) -> Vec<Row> {
                 None => When::Now,
                 Some(_) => When::Later { blocker: None },
             },
-            size: Some(size),
+            // Nix frees what a link held back at its next collection.
+            size: (what != What::NixLink).then_some(size),
             eligible_at: Some(eligible_at),
             file_activity: None,
             settled: false,

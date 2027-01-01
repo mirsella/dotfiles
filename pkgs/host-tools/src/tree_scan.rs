@@ -42,6 +42,8 @@ pub(crate) struct Scan {
     /// The newest change, and where; the workspace itself counts.
     pub(crate) newest: SystemTime,
     pub(crate) newest_path: PathBuf,
+    /// The biggest file outside caches and Git folders, when sizes were asked for.
+    pub(crate) largest: Option<(u64, PathBuf)>,
     /// Nested checkouts and whether to save their uncommitted changes.
     pub(crate) checkouts: Vec<(PathBuf, bool)>,
     /// Bare repositories to verify and save.
@@ -54,10 +56,18 @@ pub(crate) struct Scan {
     pub(crate) vanished: bool,
 }
 
+/// Raise `held` to `value` if it is greater. The path is built only then.
+fn raise<T: PartialOrd>(held: &mut Option<(T, PathBuf)>, value: T, path: impl FnOnce() -> PathBuf) {
+    if held.as_ref().is_none_or(|(held, _)| value > *held) {
+        *held = Some((value, path()));
+    }
+}
+
 #[derive(Default)]
 struct Found {
     size: u64,
     newest: Option<(SystemTime, PathBuf)>,
+    largest: Option<(u64, PathBuf)>,
     checkouts: Vec<(PathBuf, bool)>,
     bare: Vec<PathBuf>,
     problems: Vec<String>,
@@ -68,19 +78,16 @@ struct Found {
 
 impl Found {
     fn saw(&mut self, time: SystemTime, path: impl FnOnce() -> PathBuf) {
-        if self
-            .newest
-            .as_ref()
-            .is_none_or(|(newest, _)| time > *newest)
-        {
-            self.newest = Some((time, path()));
-        }
+        raise(&mut self.newest, time, path);
     }
 
     fn merge(&mut self, other: Found) {
         self.size += other.size;
         if let Some((time, path)) = other.newest {
             self.saw(time, || path);
+        }
+        if let Some((size, path)) = other.largest {
+            raise(&mut self.largest, size, || path);
         }
         self.checkouts.extend(other.checkouts);
         self.bare.extend(other.bare);
@@ -391,7 +398,8 @@ impl Walk<'_> {
         let mut tagged = false;
         // Held back until the listing shows whether this directory is a tagged cache.
         let mut additions = stamp.map(Additions::new);
-        let mut newest_file: Option<(SystemTime, PathBuf)> = None;
+        let mut newest_file = None;
+        let mut largest_file = None;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -474,7 +482,8 @@ impl Walk<'_> {
                 ));
                 continue;
             }
-            found.size += info.blocks() * 512;
+            let size = info.blocks() * 512;
+            found.size += size;
             // Inside a Git folder only HEAD and the reflog count: any
             // `git status` rewrites the index, and with it the folder's time.
             let git_folder = is_git || git == GitScan::Worktrees;
@@ -486,12 +495,11 @@ impl Walk<'_> {
                 if kind.is_dir() {
                     // The directory counts its own time once it is read.
                     own = Stamp::of(&info).ok();
-                } else if let Ok(time) = info.modified()
-                    && newest_file
-                        .as_ref()
-                        .is_none_or(|(newest, _)| time > *newest)
-                {
-                    newest_file = Some((time, entry.path()));
+                } else {
+                    if let Ok(time) = info.modified() {
+                        raise(&mut newest_file, time, || entry.path());
+                    }
+                    raise(&mut largest_file, size, || entry.path());
                 }
             }
             if kind.is_dir() {
@@ -544,6 +552,9 @@ impl Walk<'_> {
             }
             if let Some((time, path)) = newest_file {
                 found.saw(time, || path);
+            }
+            if let Some((size, path)) = largest_file {
+                raise(&mut found.largest, size, || path);
             }
         }
         // uv puts an empty `.git` file in its cache to stop build tools from
@@ -647,6 +658,7 @@ pub(crate) fn scan(
         size: sizes.then_some(found.size),
         newest,
         newest_path,
+        largest: found.largest,
         checkouts: found.checkouts,
         bare: found.bare,
         problems: found.problems,

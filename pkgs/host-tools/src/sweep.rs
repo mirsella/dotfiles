@@ -1,12 +1,14 @@
 //! `sweep`: the disk cleanup for agent work. The hourly `sweep` user timer
 //! runs `sweep auto`; the other commands inspect and steer it by hand.
 //!
-//! It covers four categories. Workspaces: task scratch under ~/dev/scratch,
+//! It covers five categories. Workspaces: task scratch under ~/dev/scratch,
 //! T3's scratch folders and worktrees, OpenCode's worktrees and linked
 //! worktrees under ~/dev. T3's own worktree cleanup stays disabled so this is
 //! the only owner; T3 still prunes its logs and browser artifacts. Builds:
 //! idle Cargo build directories in workspaces (`builds`). Trash: desktop
 //! Trash entries (`trash`). Caches: package manager leftovers (`caches`).
+//! Scratch: old Nix build links and `.scratch/` folders in the primary
+//! checkouts under ~/dev (`scratch`); the timer only removes the links.
 //!
 //! Every command shares one engine. `Sources` lists the candidates and checks
 //! them all in parallel, the ones that need no T3 state while it loads.
@@ -22,6 +24,7 @@ mod caches;
 mod desktop;
 mod listing;
 mod restore;
+mod scratch;
 mod trash;
 mod workspaces;
 
@@ -229,6 +232,14 @@ fn auto(home: &Path, select: &Select) -> Result<()> {
             Err(error) => failures.push(format!("Caches: {error:#}")),
         }
     }
+    if select.covers(Category::Scratch) {
+        // Only the links: a person decides about the folders.
+        let links = Keeps::load(&dir)
+            .and_then(|keeps| scratch::remove_links(home, &keeps, None, |_| Some(now)));
+        if let Err(error) = links {
+            failures.push(format!("Nix build links: {error:#}"));
+        }
+    }
     for entry in &blocked {
         println!(
             "Needs attention: {}: {}",
@@ -393,6 +404,10 @@ pub enum Category {
     /// Bun staging files, superseded Paru archives, unused pnpm stores and
     /// the npm download cache.
     Caches,
+    /// Nix build links older than seven days and `.scratch/` folders
+    /// untouched for 30 days, in the primary checkouts under ~/dev. The
+    /// folders go only with `sweep clean --only scratch`.
+    Scratch,
 }
 
 impl Category {
@@ -402,6 +417,7 @@ impl Category {
             Self::Builds => "builds",
             Self::Trash => "trash",
             Self::Caches => "caches",
+            Self::Scratch => "scratch",
         }
     }
 }
@@ -409,8 +425,8 @@ impl Category {
 /// Which categories a command covers.
 #[derive(clap::Args, Clone, Default)]
 pub struct Select {
-    /// Only these categories, comma-separated: workspaces, builds, trash or
-    /// caches. The default is all of them, or the host's own default in
+    /// Only these categories, comma-separated: workspaces, builds, trash,
+    /// caches or scratch. The default is all of them, or the host's own default in
     /// SWEEP_ONLY.
     #[arg(
         long,
@@ -445,9 +461,9 @@ pub struct List {
     /// are estimated RFC 3339 timestamps. Unavailable values are null. Check
     /// stderr for discovery warnings; a listing can be incomplete.
     ///
-    /// `category` is workspaces, builds, trash or caches; `kind` says what
-    /// the row is within it. Trash and cache rows group what comes due on
-    /// one day in one folder.
+    /// `category` is workspaces, builds, trash, caches or scratch; `kind`
+    /// says what the row is within it. Trash, cache and Nix link rows group
+    /// what comes due on one day in one folder.
     ///
     /// States:
     ///   due      Eligible now.
@@ -505,6 +521,9 @@ pub enum Command {
     /// held workspace; Trash entries, Bun staging files and
     /// superseded Paru archives after 7 days; pnpm stores the installed pnpm
     /// does not use and the npm download cache after 30 days unchanged.
+    /// Nix build links in a primary checkout under ~/dev go after 7 days.
+    /// Folders in its `.scratch/` untouched for 30 days go only when you ask
+    /// with `--only scratch`; no other run touches them.
     /// node_modules folders stay: they mostly share extents with the store.
     ///
     /// Sweep looks at workspace directory timestamps, Git activity, and agent
@@ -659,6 +678,7 @@ fn gather(
     keeps: &Keeps,
     now: SystemTime,
     older: Option<Duration>,
+    cleaning: bool,
 ) -> Result<Vec<Row>> {
     // Workspace checks, build checks, estimates and sizes share one scan per workspace.
     let _scans = tree_scan::remember();
@@ -712,6 +732,26 @@ fn gather(
             Err(error) => eprintln!("warning: caches: {error:#}"),
         }
     }
+    if select.covers(Category::Scratch) {
+        match scratch::items(home, keeps, older) {
+            Ok(items) => rows.extend(item_rows(&items, now)),
+            Err(error) => eprintln!("warning: Nix build links: {error:#}"),
+        }
+        // Named alone: SWEEP_ONLY can list it among a host's defaults.
+        let view = match (select.only == [Category::Scratch], cleaning) {
+            (true, true) => Some(scratch::View::Clean),
+            (true, false) => Some(scratch::View::Folders),
+            (false, false) => Some(scratch::View::Summary),
+            // A general cleanup leaves the folders alone.
+            (false, true) => None,
+        };
+        if let Some(view) = view {
+            match scratch::rows(home, keeps, older.unwrap_or(scratch::IDLE), now, view) {
+                Ok(found) => rows.extend(found),
+                Err(error) => eprintln!("warning: checkout scratch: {error:#}"),
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -723,7 +763,7 @@ fn status(home: &Path, list: &List) -> Result<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let now = SystemTime::now();
     let keeps = Keeps::load(&state_dir(home))?;
-    let rows = gather(home, &list.select, &keeps, now, None)?;
+    let rows = gather(home, &list.select, &keeps, now, None, false)?;
     let rows = sorted(&rows);
     if list.json {
         println!("{}", serde_json::to_string(&json_rows(&rows, home, now))?);
@@ -752,19 +792,22 @@ fn status(home: &Path, list: &List) -> Result<()> {
     );
     println!("Sizes sum file blocks; shared extents can make actual disk recovery smaller.");
     println!(
-        "Needs attention: {}. Waiting on an owner, a lock or `sweep keep`: {}.",
+        "Needs attention: {}. Waiting on an owner, a lock, `sweep keep` or your review: {}.",
         count(|when| matches!(when, When::Blocked(_) | When::Later { blocker: Some(_) })),
         count(|when| matches!(when, When::Waiting(_))),
     );
     println!(
         "Workspaces go after {RETENTION_DAYS} idle days and their build directories after {} \
          idle days, or {0} days unused in a busy or held workspace; Trash entries and Bun and \
-         Paru leftovers after {} days; unused pnpm stores and the npm cache after {} days. \
+         Paru leftovers after {} days; unused pnpm stores and the npm cache after {} days; \
+         Nix build links in checkouts after {} days. Folders in a checkout's .scratch go only \
+         with `sweep clean --only scratch`. \
          Preview with `sweep clean --dry-run`, bring forecasts forward with `--within 3d`, \
          narrow either with `--only`. Use `sweep keep PATH` to hold the workspace containing PATH, except its unused build directories.",
         builds::IDLE.as_secs() / 86_400,
         trash::DAYS,
         caches::UNUSED_DAYS,
+        scratch::LINK_DAYS,
     );
     Ok(())
 }
@@ -788,7 +831,7 @@ fn clean(home: &Path, options: &Clean) -> Result<()> {
             ensure!(
                 select.only.len() == 1,
                 "--older-than sets the age for one category; add --only workspaces, builds, \
-                 trash or caches"
+                 trash, caches or scratch"
             );
             Ok(now
                 .duration_since(parse_age(text, now)?)
@@ -801,7 +844,7 @@ fn clean(home: &Path, options: &Clean) -> Result<()> {
         println!("Selecting what is forecast to go within {within}.");
     }
     let keeps = Keeps::load(&dir)?;
-    let rows = gather(home, select, &keeps, now, older)?;
+    let rows = gather(home, select, &keeps, now, older, true)?;
     let (due, excluded): (Vec<_>, Vec<_>) =
         sorted(&rows).into_iter().partition(|row| match deadline {
             Some(deadline) => forecast(row, now).is_some_and(|due| due <= deadline),
@@ -933,9 +976,31 @@ fn clean(home: &Path, options: &Clean) -> Result<()> {
         .iter()
         .any(|row| row.what.category() == Category::Caches)
     {
-        match caches::remove(home, caches::Keep(older), limit) {
+        match caches::remove(home, caches::Keep(older), &limit) {
             Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
             Err(error) => failures.push(format!("Caches: {error:#}")),
+        }
+    }
+    if due.iter().any(|row| row.what == What::NixLink) {
+        let limit = |checkout: &Path| limit(What::NixLink, checkout);
+        if let Err(error) = scratch::remove_links(home, &keeps, older, limit) {
+            failures.push(format!("Nix build links: {error:#}"));
+        }
+    }
+    let folders = due
+        .iter()
+        .filter(|row| row.what == What::Scratch)
+        .map(|row| {
+            Ok((
+                row.path.clone(),
+                row.identity.context("removable folder has no identity")?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if !folders.is_empty() {
+        let cutoff = idle_since(older.unwrap_or(scratch::IDLE))?;
+        if let Err(error) = scratch::clean(home, &keeps, cutoff, &folders) {
+            failures.push(format!("Checkout scratch: {error:#}"));
         }
     }
     if let (Some(before), Some(after)) = (available_before, available(home))
@@ -970,6 +1035,14 @@ fn summary(rows: &[&Row]) -> String {
         ),
         (count(Category::Trash) > 0).then(|| "old Trash entries".to_owned()),
         (count(Category::Caches) > 0).then(|| "package cache leftovers".to_owned()),
+        rows.iter()
+            .any(|row| row.what == What::NixLink)
+            .then(|| "old Nix build links".to_owned()),
+        counted(
+            rows.iter().filter(|row| row.what == What::Scratch).count(),
+            "checkout scratch folder",
+            "checkout scratch folders",
+        ),
     ]
     .into_iter()
     .flatten()
@@ -1013,11 +1086,26 @@ fn keep(home: &Path, path: Option<&Path>, duration: Option<&str>) -> Result<()> 
         }
         return Ok(());
     };
-    let path = input_paths(home, path)
+    let mut path = input_paths(home, path)
         .filter_map(|path| entry_path(&path).ok())
         .find(|path| path.symlink_metadata().is_ok())
         .with_context(|| format!("find {}", path.display()))?;
-    let (candidates, failures) = discover(home);
+    let (mut candidates, mut failures) = discover(home);
+    let mut widened = false;
+    if protection_root(&path, &candidates).is_none() {
+        match scratch::candidates(home, &candidates) {
+            Ok(found) => {
+                // Only scratch cleanup knows these folders. Holding the folder
+                // itself also covers the worktrees in it everywhere else.
+                if let Some(folder) = protection_root(&path, &found) {
+                    widened = folder != path;
+                    path = folder.to_owned();
+                }
+                candidates.extend(found);
+            }
+            Err(error) => failures.push(format!("checkout scratch: {error:#}")),
+        }
+    }
     let Some(root) = protection_root(&path, &candidates) else {
         ensure!(
             failures.is_empty(),
@@ -1038,6 +1126,11 @@ fn keep(home: &Path, path: Option<&Path>, duration: Option<&str>) -> Result<()> 
                 .context("hold duration too long")
         })
         .transpose()?;
+    let until = match keeps.0.get(&path) {
+        // Holds on several files in the folder share its entry: the longest wins.
+        Some(held) if widened => held.zip(until).map(|(held, until)| held.max(until)),
+        _ => until,
+    };
     keeps.0.insert(path.clone(), until);
     keeps.save(&dir, now)?;
     match until {
