@@ -9,14 +9,14 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "telegram-mcp";
-  version = "3.20.0-unstable-2026-12-31";
+  version = "3.21.0-unstable-2026-12-31";
   src = fetchFromGitHub {
     owner = "KiaroSama";
     repo = "Numera-Telegram-mcp";
-    rev = "a1197ccbcf89ac730358538826863b2c98abb6ec";
-    hash = "sha256-Kd/VsDZ48Lmuqrn2EMv1f0Yar0S+gyl/KPzN9CgmpVw=";
+    rev = "01266fadde817c928c049fa5f3b65a2179c5b224";
+    hash = "sha256-irYz4ZkVkbn0mdmWlkqrOgb2Iwyabvza6Q7jCcsiTUc=";
   };
-  cargoHash = "sha256-pQY7RalsdtgK6p2Cybd5Xbsh8axuxNgcClNQsLe9phY=";
+  cargoHash = "sha256-+a6zc/xZWYLEKF6v4YSHmjsRVlugpQIWGsiiwwO9X8U=";
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ aws-lc sqlite ];
   cargoBuildFlags = [ "--bin" "Numera-Telegram-mcp" ];

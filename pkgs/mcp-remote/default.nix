@@ -9,12 +9,12 @@
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "mcp-remote";
-  version = "0.21.1";
+  version = "0.21.4";
   src = fetchFromGitHub {
     owner = "geelen";
     repo = "mcp-remote";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-vkXS5da4cZbf46hzkPMCl3a3I0clpEDAHXVjkAl1jZ4=";
+    hash = "sha256-4kPPbj/ZZUYGLgeCOKMYMp/6MPtYjDD3/Xmxg6xD+DM=";
   };
   nativeBuildInputs = [ nodejs_22 pnpm_10 pnpmConfigHook ];
   pnpmDeps = fetchPnpmDeps {

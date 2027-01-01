@@ -1,14 +1,14 @@
 {
-  "version": "4.0.0-beta.38",
-  "rev": "1dd55170c61be4644f8d6ec08b9790af54552d43",
-  "bloodVersion": "0.0.26",
-  "bloodRev": "c816a996a088017dea12f3ccbfe1c4534d9037bd",
-  "compilerSha256": "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6",
+  "version": "4.0.0-beta.44",
+  "rev": "fbb09fd9dfa995590815c265a2477e9cc39866ee",
+  "bloodVersion": "0.0.30",
+  "bloodRev": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309",
+  "compilerSha256": "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
   "transcribeRev": "7e3eca579c05792b37a693c322866ef3a4f097a3",
   "wgpuVersion": "v29.0.1.1",
   "hashes": {
-    "src": "sha256-PkbjjLj4QFSxyt2qpp6cX6B72oRaMrK/a9dHngvFkl4=",
-    "bloodPackages": "sha256-sVrRa64fD9uMjcDh5YdG0gWlv0DqNeA7DozicWCVd2g=",
+    "src": "sha256-ZJOMoFTRAKU0NRPZYBgRWZTpxyBXHANNFCh8tlelhq8=",
+    "bloodPackages": "sha256-xoxU1YjVqpRQ99gM7dprZBLKA7RGf2KrTqkCvdl7oc8=",
     "transcribe": "sha256-ahUtERsA26QyR2MBcxlU5XB2GQI4Bk7/+HAnLqkwCMk=",
     "wgpu": "sha256-/EJ6yy1PETqcny5d2ZM2ZJ5VgVTDvqGaSSmIvqamcwM="
   }

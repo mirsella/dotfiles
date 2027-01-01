@@ -68,8 +68,7 @@ in
     lsd
     lspmux
     markdownlint-cli
-    # mergiraf 0.19.1's test suite aborts on the current nixpkgs; install without checks.
-    (mergiraf.overrideAttrs { doCheck = false; })
+    mergiraf
     mold
     neovim
     nodejs

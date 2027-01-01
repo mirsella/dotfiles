@@ -3,7 +3,7 @@
 
   inputs = {
     context7-account-broker = {
-      url = "github:mirsella/context7-account-broker/85bb767c22db4ac875aee9701146744fd5c9de88";
+      url = "github:mirsella/context7-account-broker/b71db82c24d88812595d15d6c86e3cabaf368a5e";
       flake = false;
     };
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -98,48 +98,6 @@
       overlays = [
         inputs.neovim-nightly-overlay.overlays.default
         inputs.rust-overlay.overlays.default
-        # Older nixos-unstable packages websockify with a test that newer
-        # jwcrypto rejects. Carry upstream's fix until the locked channel has it;
-        # newer channels already apply the same patch.
-        (final: prev: {
-          python3 = prev.python3.override {
-            packageOverrides = _: pyPrev: {
-              websockify = pyPrev.websockify.overridePythonAttrs (old: {
-                patches = (old.patches or []) ++ prev.lib.optionals (!prev.lib.any
-                  (patch: prev.lib.hasSuffix "replace-test-symmetric-key.patch" (toString patch))
-                  (old.patches or [])) [
-                  (prev.fetchpatch {
-                    name = "replace-test-symmetric-key.patch";
-                    url = "https://github.com/novnc/websockify/commit/f1e281d2c446380a0a8af7575a92b23ad65c6d4d.patch";
-                    hash = "sha256-l+j+baTDSEXhOajUKxaT21ET1iEnpiBHwysYnTt3ghk=";
-                  })
-                ];
-              });
-            };
-          };
-          python3Packages = final.python3.pkgs;
-        })
-        # Hermes gets Opus and Sonnet 5.6 from Claude Code 2.1.354. Use nixpkgs
-        # master's newer pin until the locked channel has it.
-        (_: prev: {
-          claude-code = if prev.lib.versionAtLeast prev.claude-code.version "2.1.354"
-            then prev.claude-code
-            else prev.claude-code.override {
-              manifest = {
-                version = "2.1.357";
-                platforms.linux-x64 = {
-                  binary = "claude.zst";
-                  checksum = "c81b613497998c45b2e87dfb0416a35aefbe0656a7401a05b98d4b108032d2df";
-                };
-              };
-            };
-        })
-        # nixpkgs renames this application after building it, which fails its own
-        # metadata check and breaks binwalk. Drop once the locked channel has
-        # nixpkgs 8b011927d.
-        (_: prev: {
-          uefi-firmware-parser = prev.python3Packages.toPythonApplication prev.python3Packages.uefi-firmware;
-        })
         (final: _: (import ./pkgs final) // inputPackages final)
         (_: _: workstationBuilt)
       ];
