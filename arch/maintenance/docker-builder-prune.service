@@ -1,8 +1,12 @@
 [Unit]
-Description=Discard old unused Docker build cache
+Description=Discard unused Docker build cache, images and volumes
 After=docker.service
 Wants=docker.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/docker builder prune --force --filter until=720h --max-used-space 10GB
+# Untagged images only. A day's grace leaves running builds alone.
+ExecStart=/usr/bin/docker image prune --force --filter until=24h
+# Unnamed volumes that no container uses, running or stopped.
+ExecStart=/usr/bin/docker volume prune --force

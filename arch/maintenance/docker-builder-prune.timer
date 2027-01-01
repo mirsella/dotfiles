@@ -1,5 +1,5 @@
 [Unit]
-Description=Monthly Docker build cache prune
+Description=Monthly Docker prune
 
 [Timer]
 OnCalendar=monthly
