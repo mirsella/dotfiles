@@ -34,6 +34,7 @@ use ratatui::{
     style::Stylize,
     text::Line,
 };
+use rustix::stdio::dup2_stdin;
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
@@ -113,7 +114,14 @@ fn main() -> Result<ExitCode> {
         outcome
     };
     if outcome == Outcome::Terminated {
+        // Reading a closed terminal returns at once, which would keep `watch_input`
+        // spinning until pacman is done. Nothing is ever written to this pipe.
+        let silence = io::pipe().and_then(|(reader, writer)| {
+            dup2_stdin(&reader)?;
+            Ok(writer)
+        });
         app.terminate(&events);
+        drop(silence);
     }
     let closing = closing(&app, &outcome, &left_out, pacman_log);
     let text: Vec<_> = closing.iter().map(Line::to_string).collect();
