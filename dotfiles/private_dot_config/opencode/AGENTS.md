@@ -10,6 +10,7 @@
 ## Tools and services
 
 - Prefer pnpm or bun.
+- When updating dependencies, review overrides, pins and patches too: update those that hold back a newer version and remove those no longer needed.
 - Use `nextcloud:` via rclone, never a mount. See `~/dev/dotfiles/docs/local-operations.md#nextcloud` for staging, upload and timeout rules. Keep credentials in rclone config; require authorization for `sync`, `move`, `delete` or `purge`.
 - Use the external browser MCP for third-party dashboards and account workflows; fix it at the source if it fails. Use T3 previews for local development. No computer-use fallback or T3 desktop `browser.*`.
 - Limit each Code Mode `execute` script to about 500 tool calls and stop it when calls start failing; split larger jobs into batches or use a local script.
