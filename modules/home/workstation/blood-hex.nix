@@ -73,8 +73,10 @@ in
         ];
         # On Wayland it reads shortcuts from /dev/input, which needs the input
         # group. The user manager lingers across logins, so it gains a new group
-        # only after a reboot; newgrp reads the group database instead.
-        ExecStart = "/usr/bin/newgrp input -c 'exec ${executable}'";
+        # only after a reboot. Don't use newgrp instead: the desktop portal cannot
+        # inspect a process with another primary group and denies it remote control,
+        # so pasting needs ydotoold.
+        ExecStart = executable;
         Restart = "on-failure";
         RestartSec = 3;
         TimeoutStartSec = 60;
