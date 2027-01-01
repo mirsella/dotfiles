@@ -86,7 +86,10 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   a settled T3 owner or none (including `~/dev/scratch`), T3 workspaces whose
   thread is gone, OpenCode worktrees, and linked worktrees under `~/dev`.
   Owner activity restarts the three days. Active owners and unreadable owner
-  state keep the workspace. `--older-than` overrides the idle period;
+  state keep the workspace. A thread handed to another machine counts as
+  settled on the old host from the move, even if it was never settled there;
+  a pin or snooze on the old copy still holds the workspace, and so does a
+  move in progress. `--older-than` overrides the idle period;
   ownership checks still apply.
   While T3's server is down, its threads cannot be checked, so every
   workspace a thread is bound to stays. `sweep clean --t3-offline` reads them

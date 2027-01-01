@@ -485,7 +485,43 @@ fn timestamp(thread: &Value, key: &str) -> Result<Option<DateTime<Utc>>> {
     }
 }
 
-/// Whether the thread runs, waits on something, or may still resume on its own.
+/// Where a thread stands in a handoff to another machine.
+#[derive(PartialEq)]
+enum Handoff {
+    /// Never handed off, not accepted yet, or failed: the thread still runs here.
+    Here,
+    /// T3 is copying the thread and its checkout.
+    Leaving,
+    /// The thread continues elsewhere. T3 refuses new runs on this copy and
+    /// leaves its status and settlement as they were.
+    Moved,
+}
+
+fn handoff(thread: &Value) -> Result<Handoff> {
+    // T3 leaves the field out of threads that were never handed off.
+    let Some(handoff) = thread.get("handoff").filter(|value| !value.is_null()) else {
+        return Ok(Handoff::Here);
+    };
+    match handoff["state"].as_str() {
+        Some("pending" | "failed") => Ok(Handoff::Here),
+        Some("departing") => Ok(Handoff::Leaving),
+        Some("departed") => Ok(Handoff::Moved),
+        _ => bail!("unknown handoff state {}", handoff["state"]),
+    }
+}
+
+/// When a moved thread left. T3 records no move time; a later edit of this
+/// copy also advances `updatedAt`, which only keeps the workspace longer.
+fn moved_at(thread: &Value) -> Result<Option<DateTime<Utc>>> {
+    if handoff(thread)? != Handoff::Moved {
+        return Ok(None);
+    }
+    let moved = timestamp(thread, "updatedAt")?.context("missing updatedAt")?;
+    Ok(Some(moved))
+}
+
+/// Whether the thread runs, waits on something, is being handed to another
+/// machine, or may still resume on its own.
 fn busy(thread: &Value, cutoff: DateTime<Utc>) -> Result<bool> {
     let status = field(thread, "status")?
         .as_str()
@@ -508,11 +544,14 @@ fn busy(thread: &Value, cutoff: DateTime<Utc>) -> Result<bool> {
     let guests = field(thread, "pendingGuestMessageCount")?
         .as_u64()
         .context("invalid pendingGuestMessageCount")?;
-    // A run stopped by a usage limit may resume once the limit resets.
-    let limited = field(thread, "lastErrorClass")?.as_str() == Some("usage_limit")
+    let handoff = handoff(thread)?;
+    // A run stopped by a usage limit may resume once the limit resets, but not
+    // on the copy a moved thread left behind.
+    let limited = handoff != Handoff::Moved
+        && field(thread, "lastErrorClass")?.as_str() == Some("usage_limit")
         && field(thread, "settledOverride")?.as_str() != Some("settled")
         && timestamp(thread, "usageLimitResetAt")?.is_some_and(|reset| reset >= cutoff);
-    Ok(!idle || limited || !tasks.is_empty() || guests > 0)
+    Ok(!idle || handoff == Handoff::Leaving || limited || !tasks.is_empty() || guests > 0)
 }
 
 fn side_chat(thread: &Value) -> bool {
@@ -531,6 +570,7 @@ fn shared_checkout(chat: &Value, parent: &Value) -> bool {
 
 /// Subagents and side chats can inherit an idle parent's settlement. T3
 /// represents side chats as forks, but ordinary forks own their work separately.
+/// A thread handed to another machine counts as settled since it moved.
 fn settled_at(
     threads: &BTreeMap<String, Value>,
     thread: &Value,
@@ -540,6 +580,9 @@ fn settled_at(
     let mut seen = BTreeSet::new();
     let mut reopened: Option<DateTime<Utc>> = None;
     loop {
+        if let Some(moved) = moved_at(current)? {
+            return Ok(reopened.is_none_or(|time| time < moved).then_some(moved));
+        }
         if let Some(settled) = timestamp(current, "settledAt")? {
             let latest = reopened.max(timestamp(current, "unsettledAt")?);
             return Ok(latest.is_none_or(|time| time < settled).then_some(settled));
@@ -659,7 +702,9 @@ fn check_idle_thread(
     match field(thread, "settledOverride")? {
         Value::Null => {}
         Value::String(value) if value == "settled" => {}
-        Value::String(value) if value == "active" => return Err(keep("is marked active")),
+        Value::String(value) if value == "active" => {
+            keep_unless!(handoff(thread)? == Handoff::Moved, "is marked active");
+        }
         other => bail!("unknown settledOverride {other}"),
     }
     keep_unless!(field(thread, "deletedAt")?.is_null(), "is being deleted");
@@ -696,6 +741,7 @@ impl State {
             let newest = ACTIVITY
                 .iter()
                 .filter_map(|key| timestamp(thread, key).ok().flatten())
+                .chain(moved_at(thread).ok().flatten())
                 .max();
             if let Some(newest) = newest {
                 for path in [&binding.raw, &binding.resolved] {
@@ -1293,6 +1339,54 @@ mod tests {
         assert!(kept(check(moved, chat.clone())));
         chat["lineage"]["sideChat"] = json!(false);
         assert!(kept(check(parent, chat)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_thread_releases_its_workspace() -> Result<()> {
+        let (base, folder) = fixture()?;
+        let mut moved = thread(&folder, "moved");
+        moved["settledAt"] = Value::Null;
+        moved["updatedAt"] = json!("2026-01-03T00:00:00Z");
+        moved["handoff"] = json!({"state": "departed", "label": "main"});
+        // What the old copy last recorded no longer applies to it.
+        moved["status"] = json!("failed");
+        moved["settledOverride"] = json!("active");
+        moved["lastErrorClass"] = json!("usage_limit");
+        moved["usageLimitResetAt"] = json!("2026-01-06T00:00:00Z");
+        let mut child = thread(&folder, "child");
+        child["settledAt"] = Value::Null;
+        child["lineage"] = json!({
+            "parentThreadId": "moved", "relationshipToParent": "subagent", "rootThreadId": "moved",
+        });
+        let check = |moved: &Value| {
+            let live = shell(vec![moved.clone(), child.clone()]);
+            State::new(base.path(), Some(vec![]), Some(live))?.check(
+                &folder,
+                cutoff(),
+                Kind::T3Worktree,
+            )
+        };
+        check(&moved)?;
+        for (key, value) in [
+            ("handoff", Value::Null),
+            ("handoff", json!({"state": "pending"})),
+            ("handoff", json!({"state": "failed"})),
+            ("handoff", json!({"state": "departing"})),
+            ("updatedAt", json!("2026-01-06T00:00:00Z")),
+            ("latestRunCompletedAt", json!("2026-01-06T00:00:00Z")),
+            ("pinnedAt", json!("2026-01-01T00:00:00Z")),
+        ] {
+            let mut changed = moved.clone();
+            changed[key] = value;
+            assert!(kept(check(&changed)), "removable with {key}");
+        }
+        // A move in progress needs the workspace even if the thread had settled.
+        let mut leaving = thread(&folder, "moved");
+        leaving["handoff"] = json!({"state": "departing"});
+        assert!(kept(check(&leaving)));
+        moved["handoff"] = json!({"state": "new-state"});
+        assert!(check(&moved).is_err_and(|error| error.downcast_ref::<Kept>().is_none()));
         Ok(())
     }
 
