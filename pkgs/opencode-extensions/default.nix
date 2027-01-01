@@ -31,7 +31,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     inherit (finalAttrs) pname version src;
     pnpm = pnpm_10;
     fetcherVersion = 4;
-    hash = "sha256-+bQ4/hBMsMbZiljR/f34ZS/O65awT7y1lii5/Wlk7Kc=";
+    hash = "sha256-/jHILISDv8vMrqVpCIwmwiQPELU7DQI2TxusVC0s8vo=";
   };
   buildPhase = ''
     runHook preBuild
