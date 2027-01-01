@@ -39,6 +39,7 @@ alias jdi = jj diff
 alias fd = fd -HL -E run -E media -E sys -E proc -E dosdevices
 alias fda = fd -I
 alias paruupdate = paru -Syu --noconfirm
+alias system_upgrade = system-upgrade
 alias chownm = sudo chown -R $"($env.USER):"
 alias cp = cp -r
 alias S = sudo systemctl

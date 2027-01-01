@@ -180,6 +180,7 @@
         "opencode-extensions"
         "slack-mcp"
         "sleev"
+        "system-upgrade"
       ];
       updateVersionFlag = name:
         if builtins.elem name stableVersionPackages then
@@ -263,6 +264,7 @@
           ++ [
             { name = "host-tools"; path = pkgs.host-tools; }
             { name = "slack-mcp"; path = pkgs.slack-mcp; }
+            { name = "system-upgrade"; path = pkgs.system-upgrade; }
             { name = "camofox-browser"; path = pkgs.camofox-browser; }
             { name = "leanrea"; path = pkgs.leanrea; }
             { name = "electron-fuses"; path = pkgs.electron-fuses; }
@@ -334,7 +336,7 @@
         rust-fmt = pkgs.runCommand "rust-fmt" {
           nativeBuildInputs = [ pkgs.rustfmt pkgs.findutils ];
         } ''
-          rustfmt --check --edition 2024 $(find ${./pkgs/host-tools/src} ${./pkgs/slack-mcp/src} -name '*.rs')
+          rustfmt --check --edition 2024 $(find ${./pkgs/host-tools/src} ${./pkgs/slack-mcp/src} ${./pkgs/system-upgrade/src} ${./pkgs/system-upgrade/tests} -name '*.rs')
           touch "$out"
         '';
         claude-managed-mcp = pkgs.runCommand "claude-managed-mcp-tests" { } ''
@@ -350,7 +352,7 @@
         name = "fmt";
         runtimeInputs = [ pkgs.rustfmt pkgs.findutils ];
         text = ''
-          find pkgs/host-tools/src pkgs/slack-mcp/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
+          find pkgs/host-tools/src pkgs/slack-mcp/src pkgs/system-upgrade/{src,tests} -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
         '';
       };
       devShells.x86_64-linux.default = pkgs.mkShell {

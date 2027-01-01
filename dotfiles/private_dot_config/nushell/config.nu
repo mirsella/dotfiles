@@ -4,7 +4,6 @@ const host_config = if ((sys host).hostname == "laptop") { "laptop.nu" } else { 
 source $host_config
 source alias.nu
 source plugins.nu
-source upgrade.nu
 source notif.nu
 source t3.nu
 # Only hosts with wtp have its generated init; Termux does not.

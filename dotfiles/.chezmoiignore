@@ -13,7 +13,6 @@
 !.config/nushell/notif.nu
 !.config/nushell/plugins.nu
 !.config/nushell/t3.nu
-!.config/nushell/upgrade.nu
 !.config/nushell/autoload
 !.config/nushell/autoload/*.nu
 !.config/starship.toml

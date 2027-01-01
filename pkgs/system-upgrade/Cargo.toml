@@ -1,0 +1,21 @@
+[package]
+name = "system-upgrade"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+jiff = "1"
+memchr = "2"
+ratatui = "0.30"
+rustix = { version = "1", features = ["event", "process", "pty", "stdio", "system", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

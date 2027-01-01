@@ -1,6 +1,6 @@
 # Every host's home: main and laptop through standalone Home Manager on Arch,
 # Predator through its NixOS configuration.
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   imports = [
     ./agent-tools.nix
@@ -14,6 +14,7 @@
     username = "mirsella";
     homeDirectory = "/home/mirsella";
     stateVersion = "26.05";
+    packages = [ pkgs.system-upgrade ];
     activation.rustupNightly = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       export CARGO_HOME="$HOME/.local/share/cargo" RUSTUP_HOME="$HOME/.local/share/rustup"
       if ! rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
