@@ -108,6 +108,12 @@ scratch. The mounted filesystem's Trash has its own retention policy.
   before removing the source. It saves ordinary repositories as Git bundles
   and shallow repositories as `.tar` archives of the verified bare repository,
   preserving the history boundaries that Git bundles cannot carry.
+  A bundle leaves out history that a primary checkout under `~/dev` also has
+  on its remote default branch (`origin/HEAD`), and `sweep wip` names that
+  checkout. Restoring copies the history back from it, so the result stands
+  alone; if the checkout is gone, fetch or clone its repository there first.
+  Sweep saves the full history when no complete checkout shares any. Shallow
+  and partial clones always get a full archive.
   For a partial clone, Sweep can archive the available history if Git
   identifies every missing object as a blob promised by a remote. It checks
   that the archive lacks exactly those blobs and contains every file on

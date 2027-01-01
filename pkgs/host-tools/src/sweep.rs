@@ -1082,7 +1082,15 @@ fn wip(home: &Path, restore: Option<(&str, Option<PathBuf>)>) -> Result<()> {
                 Place::Branch { repo, branch, .. } => {
                     println!("    {branch} in {}", relative(repo, home))
                 }
-                Place::Bundle { file, .. } => println!("    Bundle: {}", file.display()),
+                Place::Bundle { file, base, .. } => {
+                    println!("    Bundle: {}", file.display());
+                    if let Some(base) = base {
+                        println!(
+                            "    Needs the history in {} to restore",
+                            relative(base.checkout(), home)
+                        );
+                    }
+                }
                 Place::ShallowArchive { file } => {
                     println!("    Shallow history: {}", file.display())
                 }

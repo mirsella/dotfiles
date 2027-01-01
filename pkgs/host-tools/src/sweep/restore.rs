@@ -136,8 +136,16 @@ fn restore_git(place: &Place, root: &Path) -> Result<()> {
             ensure!(&tip == commit, "{branch} changed since cleanup");
             return checkout(repo, root, 0, commit, branch);
         }
-        Place::Bundle { file, links, stash } => {
-            salvage::clone_bundle(file, &repo)?;
+        Place::Bundle {
+            file,
+            links,
+            stash,
+            base,
+        } => {
+            match base {
+                Some(base) => salvage::restore_based(file, base, links, &repo)?,
+                None => salvage::clone_bundle(file, &repo)?,
+            }
             links.restore(&repo, stash)?;
         }
         Place::ShallowArchive { file } | Place::PartialArchive { file } => {

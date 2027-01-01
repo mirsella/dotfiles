@@ -75,6 +75,11 @@ pub(super) fn cleanup(
     let mut watched = Vec::new();
     let bundles = salvage::bundles(home);
     let index = state_dir(home).join("saved.json");
+    let checkouts = worktree_prune::dev_checkouts(&home.join("dev")).unwrap_or_else(|error| {
+        // Saves then carry their full history, which only costs space.
+        eprintln!("Saving full repositories: {error:#}");
+        Vec::new()
+    });
     worktree_prune::confirm(
         &candidates,
         first,
@@ -92,6 +97,7 @@ pub(super) fn cleanup(
             bundles: &bundles,
             note: sources.note(path),
             index: &index,
+            checkouts: &checkouts,
         },
         &mut watched,
     );

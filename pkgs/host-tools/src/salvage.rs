@@ -57,6 +57,8 @@ pub(crate) struct Store<'a> {
     pub(crate) bundles: &'a Path,
     pub(crate) note: String,
     pub(crate) index: &'a Path,
+    /// Primary checkouts whose history a saved repository can leave out.
+    pub(crate) checkouts: &'a [PathBuf],
 }
 
 impl Store<'_> {
@@ -88,6 +90,9 @@ pub(crate) enum Place {
         links: RefLinks,
         #[serde(default)]
         stash: Vec<StashEntry>,
+        /// Set when the bundle leaves out history a checkout has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<Base>,
     },
     ShallowArchive {
         file: PathBuf,
@@ -104,6 +109,22 @@ pub(crate) enum Place {
         checkout: PathBuf,
         sha256: String,
     },
+}
+
+/// History a bundle leaves out because a primary checkout's default branch
+/// has it. Git drops refs to that history from the bundle, so `tips` lists
+/// every ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Base {
+    checkout: PathBuf,
+    commit: String,
+    tips: BTreeMap<String, String>,
+}
+
+impl Base {
+    pub(crate) fn checkout(&self) -> &Path {
+        &self.checkout
+    }
 }
 
 /// Bundle headers store object IDs; these commands restore ref relationships.
@@ -899,6 +920,139 @@ pub(crate) fn clone_bundle(bundle: &Path, restored: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn common_dir(checkout: &Path) -> Result<PathBuf> {
+    let common = PathBuf::from(git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    Ok(common.canonicalize().unwrap_or(common))
+}
+
+/// The latest default-branch commit that `repo` and a primary checkout share.
+/// The checkout must hold all its history and keep the commit on its own
+/// remote default branch, so nothing there prunes it while the save lasts.
+fn shared_base(repo: &Path, refs: &Refs, checkouts: &[PathBuf]) -> Result<Option<Base>> {
+    let tip = |repo: &Path| {
+        let name = default_ref(repo)?;
+        let commit = format!("{name}^{{commit}}");
+        git(repo, &["rev-parse", "--verify", "--quiet", &commit]).ok()
+    };
+    let own = tip(repo);
+    let shared = checkouts.iter().find_map(|checkout| {
+        let theirs = tip(checkout)?;
+        let commit = match &own {
+            Some(own) if succeeds(checkout, &["merge-base", "--is-ancestor", own, &theirs]) => {
+                own.clone()
+            }
+            _ if succeeds(repo, &["cat-file", "-e", &format!("{theirs}^{{commit}}")]) => theirs,
+            _ => return None,
+        };
+        let admin = common_dir(checkout).ok()?;
+        let complete = !admin.join("shallow").exists()
+            && missing_blobs(&admin).is_ok_and(|missing| missing.is_empty());
+        complete.then(|| (checkout.clone(), commit))
+    });
+    let Some((checkout, commit)) = shared else {
+        return Ok(None);
+    };
+    // Git refuses a bundle in which every ref is left out.
+    let exclude = format!("^{commit}");
+    let own_commits =
+        run(repository_command(repo).args(["rev-list", "--count", "--all", &exclude]))?;
+    if own_commits == "0" {
+        return Ok(None);
+    }
+    // The index is JSON; a repository with other ref names is saved whole.
+    let tips: Option<BTreeMap<_, _>> = refs
+        .tips
+        .iter()
+        .map(|(name, oid)| Some((String::from_utf8(name.clone()).ok()?, oid.clone())))
+        .collect();
+    Ok(tips.map(|tips| Base {
+        checkout,
+        commit,
+        tips,
+    }))
+}
+
+/// Rebuild a repository from the history its checkout shares and the rest in
+/// the bundle. The result depends on neither afterwards.
+pub(crate) fn restore_based(
+    bundle: &Path,
+    base: &Base,
+    links: &RefLinks,
+    restored: &Path,
+) -> Result<()> {
+    const SHARED: &str = "refs/sweep-restore/base";
+    let Base {
+        checkout, commit, ..
+    } = base;
+    ensure!(
+        succeeds(
+            checkout,
+            &["cat-file", "-e", &format!("{commit}^{{commit}}")]
+        ),
+        "the save leaves out history up to {commit}, which {} no longer has; fetch or clone \
+         that repository there again, then restore with a new --into",
+        checkout.display()
+    );
+    init_archive(&common_dir(checkout)?, restored, None)?;
+    util::command_output(
+        repository_command(restored)
+            .args([
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--",
+            ])
+            .arg(checkout)
+            .arg(format!("{commit}:{SHARED}")),
+    )?;
+    util::command_output(
+        repository_command(restored)
+            .args(["bundle", "unbundle"])
+            .arg(bundle),
+    )?;
+    let tips = base
+        .tips
+        .iter()
+        .map(|(name, oid)| (name.as_bytes(), oid.as_str()));
+    create_refs(restored, tips, links)?;
+    git(restored, &["update-ref", "-d", SHARED])?;
+    Ok(())
+}
+
+/// Create every ref except `HEAD` and symbolic ones, which
+/// `RefLinks::restore` adds.
+fn create_refs<'a>(
+    restored: &Path,
+    tips: impl Iterator<Item = (&'a [u8], &'a str)>,
+    links: &RefLinks,
+) -> Result<()> {
+    use std::io::Seek;
+    let mut updates = tempfile::tempfile_in(restored)?;
+    for (name, oid) in tips {
+        if name != b"HEAD"
+            && !links
+                .symbolic
+                .iter()
+                .any(|(link, _)| link.as_bytes() == name)
+        {
+            updates.write_all(b"create ")?;
+            updates.write_all(name)?;
+            writeln!(updates, " {oid}")?;
+        }
+    }
+    updates.rewind()?;
+    util::command_output(
+        command(restored)
+            .args(["update-ref", "--stdin"])
+            .stdin(updates),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn tree_available(repo: &Path, revision: &str) -> Result<bool> {
     // Walk only the requested snapshot, not its potentially partial history.
     Ok(git(
@@ -955,27 +1109,14 @@ fn restore_shallow(bundle: &Path, restored: &Path, has_head: bool) -> Result<()>
 /// alternates, hooks or linked-worktree registrations into the archive.
 fn restore_partial(repo: &Path, restored: &Path, expected: &Refs) -> Result<()> {
     let mut revisions = tempfile::tempfile_in(restored)?;
-    let mut updates = tempfile::tempfile_in(restored)?;
-    for (name, oid) in &expected.tips {
+    for oid in expected.tips.values() {
         writeln!(revisions, "{oid}")?;
-        if name != b"HEAD"
-            && !expected
-                .links
-                .symbolic
-                .iter()
-                .any(|(link, _)| link.as_bytes() == name)
-        {
-            updates.write_all(b"create ")?;
-            updates.write_all(name)?;
-            writeln!(updates, " {oid}")?;
-        }
     }
     for entry in &expected.stash {
         writeln!(revisions, "{}", entry.commit)?;
     }
     use std::io::Seek;
     revisions.rewind()?;
-    updates.rewind()?;
     let pack = restored.join("objects/pack/pack");
     let hash = run(repository_command(repo)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -993,12 +1134,11 @@ fn restore_partial(repo: &Path, restored: &Path, expected: &Refs) -> Result<()> 
     );
     fs::write(pack.with_file_name(format!("pack-{hash}.promisor")), [])?;
     git(restored, &["config", "remote.origin.promisor", "true"])?;
-    util::command_output(
-        command(restored)
-            .args(["update-ref", "--stdin"])
-            .stdin(updates),
-    )?;
-    Ok(())
+    let tips = expected
+        .tips
+        .iter()
+        .map(|(name, oid)| (name.as_slice(), oid.as_str()));
+    create_refs(restored, tips, &expected.links)
 }
 
 struct PendingRepository {
@@ -1006,10 +1146,15 @@ struct PendingRepository {
     artifact: PathBuf,
     refs: Refs,
     partial: bool,
+    base: Option<Base>,
 }
 
 /// Prepare recoveries in private directories so verification can run in parallel.
-fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository> {
+fn prepare_repository(
+    repo: &Path,
+    directory: &Path,
+    checkouts: &[PathBuf],
+) -> Result<PendingRepository> {
     check_lfs_store(repo)?;
     let expected = verified_refs(repo)?;
     let pending = tempfile::tempdir_in(directory)?;
@@ -1017,6 +1162,11 @@ fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository
     let restored = pending.path().join("restored.git");
     let missing = missing_blobs(repo)?;
     let partial = !missing.is_empty();
+    let base = if partial || expected.shallow.is_some() {
+        None
+    } else {
+        shared_base(repo, &expected, checkouts)?
+    };
     if partial || expected.shallow.is_some() {
         init_archive(repo, &restored, expected.shallow.as_deref())?;
     }
@@ -1028,10 +1178,13 @@ fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository
             .arg(&bundle)
             .arg("--all")
             // Explicit commits add older stash objects without creating bundle refs.
-            .args(expected.stash.iter().map(|entry| &entry.commit));
+            .args(expected.stash.iter().map(|entry| &entry.commit))
+            .args(base.iter().map(|base| format!("^{}", base.commit)));
         util::command_output(&mut pack)?;
         if expected.shallow.is_some() {
             restore_shallow(&bundle, &restored, expected.has_head())?;
+        } else if let Some(base) = &base {
+            restore_based(&bundle, base, &expected.links, &restored)?;
         } else {
             clone_bundle(&bundle, &restored)?;
         }
@@ -1066,6 +1219,7 @@ fn prepare_repository(repo: &Path, directory: &Path) -> Result<PendingRepository
         artifact,
         refs: expected,
         partial,
+        base,
     })
 }
 
@@ -1105,6 +1259,7 @@ impl PendingRepository {
                 file,
                 links: self.refs.links.clone(),
                 stash: self.refs.stash.clone(),
+                base: self.base,
             }
         };
         Ok((self.refs, place))
@@ -1191,7 +1346,7 @@ pub(crate) fn apply(
             workspace.display()
         );
         let pending = crate::tree_scan::parallel(repos, |repo| {
-            prepare_repository(repo, store.bundles)
+            prepare_repository(repo, store.bundles, store.checkouts)
                 .with_context(|| format!("save Git repository {}", repo.display()))
         });
         for (&repo, recovery) in repos.iter().zip(pending) {
@@ -1216,6 +1371,16 @@ pub(crate) fn apply(
                 checkout.display(),
                 file.display()
             );
+            if let Place::Bundle {
+                base: Some(base), ..
+            } = &place
+            {
+                println!(
+                    "It leaves out the history up to {} that {} has",
+                    base.commit,
+                    base.checkout.display()
+                );
+            }
             record(place)?;
             saved_refs.insert(repo.to_owned(), refs);
         }
@@ -1476,7 +1641,7 @@ mod tests {
     use super::*;
 
     fn save_repository(repo: &Path, directory: &Path, stem: &str) -> Result<(Refs, Place)> {
-        prepare_repository(repo, directory)?.publish(stem)
+        prepare_repository(repo, directory, &[])?.publish(stem)
     }
 
     fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -1585,6 +1750,63 @@ mod tests {
                 "first"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_leaves_out_history_a_checkout_has() -> Result<()> {
+        let (_temp, primary) = clone()?;
+        let base = primary.parent().unwrap();
+        run_git(base, &["clone", "--quiet", "remote.git", "copy"])?;
+        let copy = base.join("copy");
+        // The primary checkout moves on; only the shared part may be left out.
+        fs::write(primary.join("file.txt"), "newer\n")?;
+        run_git(&primary, &["commit", "--quiet", "-am", "newer"])?;
+        run_git(&primary, &["push", "--quiet", "origin", "main"])?;
+        run_git(&copy, &["switch", "--quiet", "-c", "work"])?;
+        fs::write(copy.join("file.txt"), "two\n")?;
+        run_git(&copy, &["commit", "--quiet", "-am", "local work"])?;
+        for content in ["first", "second"] {
+            fs::write(copy.join("file.txt"), content)?;
+            run_git(&copy, &["stash", "push", "--quiet", "-m", content])?;
+        }
+        let repo = copy.join(".git");
+        let expected = verified_refs(&repo)?;
+        let shared = run_git(&repo, &["rev-parse", "origin/main"])?;
+        let (_, place) =
+            prepare_repository(&repo, base, std::slice::from_ref(&primary))?.publish("saved")?;
+        // The index round-trips, and indexes from before bases still load.
+        let place: Place = serde_json::from_value(serde_json::to_value(&place)?)?;
+        let old = serde_json::json!({"kind": "bundle", "file": "/old.bundle"});
+        assert!(matches!(
+            serde_json::from_value(old)?,
+            Place::Bundle { base: None, .. }
+        ));
+        let Place::Bundle {
+            file,
+            links,
+            stash,
+            base: Some(left_out),
+        } = place
+        else {
+            panic!("expected a bundle with a base, got {place:?}");
+        };
+        assert_eq!((&left_out.checkout, &left_out.commit), (&primary, &shared));
+        // On its own the bundle is incomplete: it needs the shared commit.
+        assert!(clone_bundle(&file, &base.join("alone.git")).is_err());
+        fs::remove_dir_all(&copy)?;
+        let restored = base.join("restored.git");
+        restore_based(&file, &left_out, &links, &restored)?;
+        links.restore(&restored, &stash)?;
+        // The restored repository stands alone once the checkout is gone.
+        fs::remove_dir_all(&primary)?;
+        assert_eq!(verified_refs(&restored)?, expected);
+        assert_eq!(
+            run_git(&restored, &["show", "stash@{1}:file.txt"])?,
+            "first"
+        );
+        let error = restore_based(&file, &left_out, &links, &base.join("late.git")).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer has"), "{error:#}");
         Ok(())
     }
 
@@ -1758,6 +1980,7 @@ mod tests {
             bundles: &checkout.with_file_name("bundles"),
             note: "T3 threads: none".into(),
             index: &checkout.with_file_name("saved.json"),
+            checkouts: &[],
         };
         apply(&checkout.with_file_name("workspace"), &saves, &store, false)?;
         let saved: Vec<Saved> = util::load_json(store.index)?;

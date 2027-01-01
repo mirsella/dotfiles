@@ -447,7 +447,7 @@ fn check_usage(folder: &Path, paths: &[tree_scan::ProcessPath]) -> Result<()> {
     Ok(())
 }
 
-use salvage::git;
+use salvage::{common_dir, git};
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     util::command_output(salvage::command(cwd).args(args))
@@ -528,14 +528,6 @@ fn head_is_referenced(checkout: &Path) -> Result<bool> {
     Ok(refs
         .split(|&byte| byte == b'\n')
         .any(|line| line.ends_with(b"\0")))
-}
-
-fn common_dir(checkout: &Path) -> Result<PathBuf> {
-    let common = PathBuf::from(git(
-        checkout,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    Ok(common.canonicalize().unwrap_or(common))
 }
 
 fn identity(path: &Path) -> Result<(u64, u64)> {
@@ -2849,19 +2841,36 @@ fn dev_worktrees(dev: &Path, mounts: &BTreeSet<PathBuf>) -> Result<BTreeMap<Path
     Ok(worktrees)
 }
 
-/// Linked worktrees under `dev`.
-pub(crate) fn dev_candidates(dev: &Path) -> Result<Vec<Candidate>> {
+/// `dev` resolved, and the mount points below it; `None` without a `dev`.
+fn dev_root(dev: &Path) -> Result<Option<(Arc<Path>, BTreeSet<PathBuf>)>> {
     let root = match dev.canonicalize() {
         Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("resolve {}", dev.display())),
     };
-    let root: Arc<Path> = root.into();
     // Btrfs subvolumes can have different device numbers without being mounts.
     let mounts = local_mounts()?
         .into_iter()
         .filter(|mount| mount_below(&root, mount))
         .collect();
+    Ok(Some((root.into(), mounts)))
+}
+
+/// Primary checkouts under `dev`, which sweep never removes.
+pub(crate) fn dev_checkouts(dev: &Path) -> Result<Vec<PathBuf>> {
+    let Some((root, mounts)) = dev_root(dev)? else {
+        return Ok(Vec::new());
+    };
+    let mut checkouts = dev_repositories(&root, &mounts)?;
+    checkouts.sort();
+    Ok(checkouts)
+}
+
+/// Linked worktrees under `dev`.
+pub(crate) fn dev_candidates(dev: &Path) -> Result<Vec<Candidate>> {
+    let Some((root, mounts)) = dev_root(dev)? else {
+        return Ok(Vec::new());
+    };
     dev_worktrees(&root, &mounts)?
         .into_iter()
         .map(|(path, common)| {
@@ -2968,6 +2977,7 @@ mod tests {
                 bundles: &bundles,
                 note: format!("test of {}", path.display()),
                 index: &index,
+                checkouts: &[],
             },
             &mut watched,
         );
@@ -3479,6 +3489,7 @@ mod tests {
             bundles: &base.join("bundles"),
             note: String::new(),
             index: &base.join("saved.json"),
+            checkouts: &[],
         };
 
         let checked = check()?;
@@ -3792,6 +3803,7 @@ mod tests {
             bundles: &base.join("bundles"),
             note: String::new(),
             index: &base.join("saved.json"),
+            checkouts: &[],
         };
         remove(&worktree, checked, &store, None)?;
         assert!(!worktree.exists());
@@ -3996,6 +4008,7 @@ mod tests {
             bundles: &base.join("bundles"),
             note: String::new(),
             index: &base.join("saved.json"),
+            checkouts: &[],
         };
         remove(&worktree, checked, &store, None)?;
         assert!(!worktree.exists());
@@ -4061,6 +4074,7 @@ mod tests {
             bundles: &base.join("bundles"),
             note: String::new(),
             index: &base.join("saved.json"),
+            checkouts: &[],
         };
         remove_folder(&workspace, checked, &store)?;
         assert!(!workspace.exists());
@@ -4313,7 +4327,10 @@ mod tests {
         let saved: Vec<salvage::Saved> = util::load_json(&bundles.join("saved.json"))?;
         let [
             salvage::Saved {
-                place: salvage::Place::Bundle { file, links, stash },
+                place:
+                    salvage::Place::Bundle {
+                        file, links, stash, ..
+                    },
                 ..
             },
         ] = saved.as_slice()
@@ -4434,6 +4451,7 @@ mod tests {
             bundles: &base.join("bundles"),
             note: String::new(),
             index: &base.join("saved.json"),
+            checkouts: &[],
         };
         let error = remove(&stale, checked, &store, None).unwrap_err();
         assert!(
