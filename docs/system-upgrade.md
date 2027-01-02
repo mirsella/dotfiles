@@ -25,7 +25,10 @@ other hosts too if they name one, or if this host has none.
 `system-upgrade` needs a terminal and stays open when a step fails. To run a step
 without one, use its command from `STEPS` in
 [`steps.rs`](../pkgs/system-upgrade/src/steps.rs), or
-`system-upgrade --inside <step>` for `cargo`, `bun` and `npm`.
+`system-upgrade --inside <step>` for `cargo`, `bun` and `npm`. Over SSH, first set
+`XDG_DATA_HOME=~/.local/share` and `XDG_CACHE_HOME=~/.cache`, or npm, pnpm and bun
+can miss the global packages. For `cargo`, `git error:` in the output is a failure
+even with exit code 0.
 
 | Reported | What to do |
 | --- | --- |
