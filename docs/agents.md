@@ -295,9 +295,9 @@ Claude Platform promotional credit. Its key is the SOPS secret
 the grant rejects Claude Code traffic, so Claude Code must stay on the
 subscription. Select `anthropic-grant` explicitly to use Opus or Sonnet
 (5.6 or 5.5) or Haiku 5.5. We exclude Fable because of its cost.
-T3 writes titles and commit messages with
-`anthropic-grant/claude-haiku-5-5`. The built-in `anthropic` provider stays
-denied because it exposes the whole model catalog.
+Nothing uses the grant by default: reviews run on it only when asked, and T3
+writes titles and commit messages with `claude-agent/haiku`. The built-in
+`anthropic` provider stays denied because it exposes the whole model catalog.
 The `anthropic-grant-fallback` plugin moves grant sessions to the matching
 `claude-agent` model when the promotional credit in Claude Console can't
 cover a turn or the grant refuses a request for lack of credit. It notifies once

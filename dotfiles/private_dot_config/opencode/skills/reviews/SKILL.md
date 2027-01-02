@@ -14,10 +14,14 @@ Use one read-only reviewer for the first review and its rechecks. Honor
 model and effort overrides.
 By default, the reviewer matches your own model's vendor:
 
-- Claude: `anthropic-grant/claude-opus-5-6` at `xhigh`. If it fails, report
-  why and rerun the round on `claude-agent/opus` at `xhigh`.
+- Claude: your own subagent on the Claude subscription, `claude-agent/opus`
+  at `xhigh` in OpenCode.
 - OpenAI: `openai/gpt-6.3-astra` at `medium`.
 - Others: your own model and effort.
+
+Use `anthropic-grant` only when the user asks for the grant in this session:
+`anthropic-grant/claude-opus-5-6` at `xhigh`. If it fails, report why and
+rerun the round on the Claude default.
 
 A wait timeout alone doesn't mean the delegate failed.
 
