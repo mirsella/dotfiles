@@ -35,5 +35,5 @@ even with exit code 0.
 | Pacman was stopped while installing | Run the `paru -Su <packages>` command from the log before anything else, and before any reboot: the skipped hooks may include the boot image. |
 | Config files to merge | Merge each `.pacnew` into its file and keep local settings. Back up both first, check the result with the program's own test, such as `sshd -t`, then delete the `.pacnew`. Update copies in `arch/` and `dotfiles/etc/`. |
 | Reboot soon | Tell the user. Don't reboot for them. |
-| `local (...) is newer than ...` | Usually harmless: the package was built locally or the mirror is behind. |
-| Packages not in the AUR, orphaned or out of date | List them with a replacement if there is one. Ask before removing any. |
+| `local (...) is newer than ...` | Compare the versions. If the mirror is only behind, it is harmless. If repositories number the package differently, it never updates again: check that the offered build isn't older code, then switch to it with `pacman -S <package>`. |
+| Packages not in the AUR, orphaned or out of date | List them with a replacement if there is one. Ask before removing any. Hide the warning for one that stays with `NoWarn` in `/etc/paru.conf`. |
