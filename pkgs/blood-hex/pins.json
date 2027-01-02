@@ -1,13 +1,13 @@
 {
-  "version": "4.0.0-beta.44",
-  "rev": "fbb09fd9dfa995590815c265a2477e9cc39866ee",
+  "version": "4.0.0-beta.45",
+  "rev": "47a06fa6c42874e68e044fc0fa14aacce4c092a0",
   "bloodVersion": "0.0.30",
   "bloodRev": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309",
   "compilerSha256": "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
   "transcribeRev": "7e3eca579c05792b37a693c322866ef3a4f097a3",
   "wgpuVersion": "v29.0.1.1",
   "hashes": {
-    "src": "sha256-ZJOMoFTRAKU0NRPZYBgRWZTpxyBXHANNFCh8tlelhq8=",
+    "src": "sha256-kT5tWUfR06+vBb0rMsfBhKcZ+ZI/sFevyZIaum+zp0I=",
     "bloodPackages": "sha256-xoxU1YjVqpRQ99gM7dprZBLKA7RGf2KrTqkCvdl7oc8=",
     "transcribe": "sha256-ahUtERsA26QyR2MBcxlU5XB2GQI4Bk7/+HAnLqkwCMk=",
     "wgpu": "sha256-/EJ6yy1PETqcny5d2ZM2ZJ5VgVTDvqGaSSmIvqamcwM="

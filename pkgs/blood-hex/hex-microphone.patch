@@ -369,10 +369,10 @@ index 39e45f0..1704bde 100644
 +
 +uint64_t hex_mac_virtual_mic_set(uint64_t enabled, uint64_t muted) { (void)enabled; (void)muted; return 1u; }
 diff --git a/libs/hex/host/package.blood b/libs/hex/host/package.blood
-index f03f0f2..3999cd9 100644
+index e3d126b..2d6f049 100644
 --- a/libs/hex/host/package.blood
 +++ b/libs/hex/host/package.blood
-@@ -224,6 +224,7 @@ Package {
+@@ -229,6 +229,7 @@ Package {
                  "linux/updater_linux.c",
                  "linux/audio_linux.c",
                  "linux/audio_playback_linux.c",
@@ -477,7 +477,7 @@ index a493a8a..90969ff 100644
      fp_push_kw(mut out, q_low, 3u64, "app.dashed", "App icon", "Appearance", .OpenAppIcon, if p is .Mac { "dock menu bar" } else { "taskbar system tray" })
      fp_push_kw(mut out, q_low, 3u64, "number", "Spoken symbols", "Labs", .SwitchTab { tab: .Labs }, "speech text punctuation")
 diff --git a/src/host/ext_mac.blood b/src/host/ext_mac.blood
-index e03ffb6..b497b34 100644
+index eccb654..e8e00c0 100644
 --- a/src/host/ext_mac.blood
 +++ b/src/host/ext_mac.blood
 @@ -74,6 +74,11 @@ priv fn host_muffle_teardown() needs { hex.host.AudioHost } {
@@ -673,57 +673,8 @@ index 1bc2a78..beb799d 100644
  
      // Section 2: Speech & text
      let n2 = (lay.c2.h / lv_row_h).to_u64()
-diff --git a/src/live/app.blood b/src/live/app.blood
-index c923765..a2785b8 100644
---- a/src/live/app.blood
-+++ b/src/live/app.blood
-@@ -277,8 +277,8 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-     let audio = AudioPipeline.new()
-     load_live_mic_settings(mut audio, mut db)
-     audio.avoid_bt_hfp = ls.avoid_bt_hfp
--    audio.keep_mic_open = ls.keep_mic_open
--    if ls.keep_mic_open { let _ = audio_ensure_open(mut audio) }
-+    audio.keep_mic_open = live_keeps_mic_open(ls)
-+    if audio.keep_mic_open { let _ = audio_ensure_open(mut audio) }
- 
-     ls.login_available = host_login_item_available()
-     ls.login_enabled = host_login_item_enabled()
-@@ -455,7 +455,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-                 has_ui_wake: true,
-             })
-             if app.audio.handle != 0 && app.audio.sample_rate > 192_000u32 && wait_ms > 250 { wait_ms = 250 }
--            if app.audio.handle == 0 && app.settings.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
-+            if app.audio.handle == 0 && app.audio.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
-                 wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, .Some(app.audio.reopen_after_ns))
-             }
-             wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, app.machine.next_deadline_ns())
-@@ -548,7 +548,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-         let mtg_rec = app.meetings.menu_state is .Recording
-         let annot_rec = app.annot.phase is .Recording
-         let rec_mic_guard = live_mic_active(app)
--        let want_mic = app.settings.keep_mic_open || rec_mic_guard
-+        let want_mic = app.audio.keep_mic_open || rec_mic_guard
-         let mic_auth = if want_mic {
-             audio_ensure_open_at(mut app.audio, rec_mic_guard, now_ns)
-         } else {
-@@ -684,6 +684,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-             live_step_events(mut app, move events, mic_auth, now_ns, mut db)
-             live_poll_backup_notice(mut app, now_ns)
-         }
-+        live_sync_hex_microphone(mut app)
-         live_step_post_paste(mut app, mut loop_st.corr_watch, now_ns, mut db)
-         if std.os.linux() && app.hud.layer_shell {
-             let wl_preview = now_ns < app.hud.preview_until_ns && app.hud.mode is .Hidden
-@@ -747,6 +748,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-     if dead_draft != 0 { host_asr_free(dead_draft) }
-     media_guard_on_stop(mut app.media, app.settings.silent_gate, host_now_ns())
-     host_muffle_teardown()
-+    let _ = host_virtual_mic_set(false, false)
-     host_play_stop()
-     app.hotkey_handle = 0
-     host_hotkey_stop(hk)
 diff --git a/src/live/companion.blood b/src/live/companion.blood
-index 16f17e3..d315569 100644
+index cdcf6c7..5143933 100644
 --- a/src/live/companion.blood
 +++ b/src/live/companion.blood
 @@ -169,6 +169,7 @@ priv fn companion_snap(hs: LiveHudState, ls: LiveSettings, models: WarmModelPool
@@ -735,10 +686,10 @@ index 16f17e3..d315569 100644
          live_preview: ls.live_preview,
          hud_visible: ls.hud_visible,
 diff --git a/src/live/dispatch.blood b/src/live/dispatch.blood
-index 4d539b8..59630e1 100644
+index 4b76164..cb2f8f7 100644
 --- a/src/live/dispatch.blood
 +++ b/src/live/dispatch.blood
-@@ -606,6 +606,8 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut
+@@ -421,6 +421,8 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut
          onboarding_observe_live_command(mut app, cmd)
          match cmd {
              Command.StartCapture { gen, pre_roll_ms } => {
@@ -748,10 +699,10 @@ index 4d539b8..59630e1 100644
                      asr = app.models.active_handle
                      stream_asr = app.models.stream_handle()
 diff --git a/src/live/settings.blood b/src/live/settings.blood
-index bef5650..bb07add 100644
+index d1edb4c..1025cdc 100644
 --- a/src/live/settings.blood
 +++ b/src/live/settings.blood
-@@ -100,6 +100,8 @@ priv struct LiveSettings {
+@@ -128,6 +128,8 @@ priv struct LiveSettings {
      save_audio_enabled: bool = false
      avoid_bt_hfp: bool = true
      keep_mic_open: bool = true
@@ -760,7 +711,7 @@ index bef5650..bb07add 100644
      hex_import_available: bool = false
      screen_vocab_enabled: bool = true
      app_modes_enabled: bool = true
-@@ -477,12 +479,40 @@ priv fn apply_live_avoid_bt_hfp(mut app: LiveRuntime, enabled: bool) needs { hex
+@@ -504,12 +506,40 @@ priv fn apply_live_avoid_bt_hfp(mut app: LiveRuntime, enabled: bool) needs { hex
      audio_on_avoid_bt_changed(mut app.audio, app.machine.is_active() || live_mic_active(app))
  }
  
@@ -803,6 +754,59 @@ index bef5650..bb07add 100644
          audio_close_idle(mut app.audio)
      }
  }
+diff --git a/src/live/startup.blood b/src/live/startup.blood
+index d79da03..bccc87d 100644
+--- a/src/live/startup.blood
++++ b/src/live/startup.blood
+@@ -141,8 +141,8 @@ priv fn build_live_runtime(launch: LiveLaunchOptions, move hud: ui.Window, hud_i
+     let audio = AudioPipeline.new()
+     load_live_mic_settings(mut audio, mut db)
+     audio.avoid_bt_hfp = ls.avoid_bt_hfp
+-    audio.keep_mic_open = ls.keep_mic_open
+-    if ls.keep_mic_open { let _ = audio_ensure_open(mut audio) }
++    audio.keep_mic_open = live_keeps_mic_open(ls)
++    if audio.keep_mic_open { let _ = audio_ensure_open(mut audio) }
+ 
+     ls.login_available = host_login_item_available()
+     ls.login_enabled = host_login_item_enabled()
+@@ -271,6 +271,7 @@ priv fn teardown_live_app(mut app: LiveRuntime, hk: u64, move upd_child: Option<
+     if dead_draft != 0 { host_asr_free(dead_draft) }
+     media_guard_on_stop(mut app.media, app.settings.silent_gate, host_now_ns())
+     host_muffle_teardown()
++    let _ = host_virtual_mic_set(false, false)
+     host_play_stop()
+     app.hotkey_handle = 0
+     host_hotkey_stop(hk)
+diff --git a/src/live/tick.blood b/src/live/tick.blood
+index 733035c..5e41475 100644
+--- a/src/live/tick.blood
++++ b/src/live/tick.blood
+@@ -119,7 +119,7 @@ priv fn live_tick_compute_wait_ms(app: LiveRuntime, loop_st: LiveLoopState, ctl:
+         has_ui_wake: true,
+     })
+     if app.audio.handle != 0 && app.audio.sample_rate > 192_000u32 && wait_ms > 250 { wait_ms = 250 }
+-    if app.audio.handle == 0 && app.settings.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
++    if app.audio.handle == 0 && app.audio.keep_mic_open && app.audio.reopen_after_ns > pre_ns {
+         wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, .Some(app.audio.reopen_after_ns))
+     }
+     wait_ms = clamp_wait_deadline_ms(wait_ms, pre_ns, app.machine.next_deadline_ns())
+@@ -234,7 +234,7 @@ priv fn live_tick_drain_audio(mut app: LiveRuntime, now_ns: u64, mut events: Vec
+     let mtg_rec = app.meetings.menu_state is .Recording
+     let annot_rec = app.annot.phase is .Recording
+     let rec_mic_guard = live_mic_active(app)
+-    let want_mic = app.settings.keep_mic_open || rec_mic_guard
++    let want_mic = app.audio.keep_mic_open || rec_mic_guard
+     let mic_auth = if want_mic {
+         audio_ensure_open_at(mut app.audio, rec_mic_guard, now_ns)
+     } else {
+@@ -429,6 +429,7 @@ priv fn live_tick_step_dictation_and_hud(
+         live_step_events(mut app, move events, mic_auth, now_ns, mut db)
+         live_poll_backup_notice(mut app, now_ns)
+     }
++    live_sync_hex_microphone(mut app)
+     live_step_post_paste(mut app, mut loop_st.corr_watch, now_ns, mut db)
+     if std.os.linux() && app.hud.layer_shell {
+         let wl_preview = now_ns < app.hud.preview_until_ns && app.hud.mode is .Hidden
 diff --git a/src/settings/view.blood b/src/settings/view.blood
 index f67b23a..fb42e57 100644
 --- a/src/settings/view.blood
