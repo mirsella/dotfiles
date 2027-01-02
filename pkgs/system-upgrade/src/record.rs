@@ -1,14 +1,16 @@
-//! Keeps the logs of the last runs, for when the terminal no longer shows them.
+//! Keeps the logs of recent runs, for when the terminal no longer shows them and
+//! for agents asked to fix what an upgrade reported (docs/system-upgrade.md).
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use jiff::ZonedDateTime;
 
-const KEPT: usize = 10;
+const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub struct Record {
     pub path: PathBuf,
@@ -18,20 +20,20 @@ pub struct Record {
 }
 
 impl Record {
-    /// Start the log of a new run, and delete the oldest ones.
+    /// Start the log of a new run, and delete those older than `KEPT`.
     pub fn create(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         let name = ZonedDateTime::now()
             .strftime("%Y-%m-%d_%H-%M-%S.log")
             .to_string();
         let record = Self::open(directory.join(name))?;
-        let mut logs = fs::read_dir(directory)?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<io::Result<Vec<_>>>()?;
-        logs.retain(|path| path.extension().is_some_and(|extension| extension == "log"));
-        logs.sort();
-        for old in logs.iter().rev().skip(KEPT) {
-            fs::remove_file(old)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+            if path.extension().is_some_and(|extension| extension == "log") && age > KEPT {
+                fs::remove_file(path)?;
+            }
         }
         Ok(record)
     }
@@ -54,17 +56,20 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
     #[test]
-    fn only_the_last_runs_are_kept() {
+    fn only_old_logs_are_deleted() {
         let directory =
             std::env::temp_dir().join(format!("system-upgrade-logs-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        for day in 1..=12 {
-            File::create(directory.join(format!("2020-01-{day:02}_00-00-00.log"))).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (name, age) in [("old.log", 31), ("recent.log", 29), ("old.txt", 31)] {
+            let file = File::create(directory.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - day * age).unwrap();
         }
-        File::create(directory.join("notes.txt")).unwrap();
         let record = Record::create(&directory).unwrap();
         let mut left: Vec<_> = fs::read_dir(&directory)
             .unwrap()
@@ -72,8 +77,11 @@ mod tests {
             .collect();
         left.sort();
         fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(left.len(), KEPT + 1);
-        assert_eq!(left[0], directory.join("2020-01-04_00-00-00.log"));
-        assert!(left.contains(&record.path) && left.contains(&directory.join("notes.txt")));
+        let kept = [
+            record.path,
+            directory.join("old.txt"),
+            directory.join("recent.log"),
+        ];
+        assert_eq!(left, kept);
     }
 }

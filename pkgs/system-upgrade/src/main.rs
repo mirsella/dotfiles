@@ -53,7 +53,7 @@ use crate::{
 /// failed step doesn't stop the others. Ctrl+C cancels all of them, but lets
 /// pacman finish what it is installing unless it is pressed again.
 ///
-/// The logs of the last runs are in ~/.local/state/system-upgrade.
+/// The logs of the last 30 days are in ~/.local/state/system-upgrade.
 #[derive(Parser)]
 struct Args {
     /// Run only these steps
