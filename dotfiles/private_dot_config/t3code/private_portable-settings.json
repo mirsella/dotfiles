@@ -576,7 +576,7 @@
     },
     "opencode": {
       "config": {
-        "binaryPath": "~/.opencode/bin/opencode"
+        "binaryPath": "~/.opencode/bin/opencode2"
       },
       "displayName": "OpenCode",
       "driver": "opencode",

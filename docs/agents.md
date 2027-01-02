@@ -258,8 +258,14 @@ Haiku, on the same login.
 
 ## OpenCode extensions
 
-The bootstrap seeds the latest OpenCode v2 on first install. T3 and the CLI
-updater own subsequent releases.
+The bootstrap seeds the latest OpenCode v2 on first install. Keep main and
+laptop on 2.6.7 because 2.7.0 [leaks memory outside Git repositories](https://github.com/anomalyco/opencode/issues/77513),
+including in T3 scratch threads. The [portable settings](../dotfiles/private_dot_config/t3code/private_portable-settings.json)
+use the installer's `~/.opencode/bin/opencode2` wrapper so T3 skips OpenCode
+in **Update all**. A manual `opencode upgrade` still replaces the same binary.
+Once a stable release includes the fix, set `providers.opencode.config.binaryPath`
+back to `~/.opencode/bin/opencode` and apply the bundle on both machines.
+
 When enabled, the native service records its runtime URL, PID and generated password in
 `~/.local/state/opencode/service.json` and uses the fixed Basic username
 `opencode`; `~/.config/opencode/service.json` remains a fallback.
