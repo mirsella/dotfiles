@@ -51,7 +51,7 @@
       flake = false;
     };
     hermes-agent = {
-      url = "github:NousResearch/hermes-agent/v1.1.2";
+      url = "github:NousResearch/hermes-agent/v1.1.3";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
