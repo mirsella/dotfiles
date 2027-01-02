@@ -8,6 +8,11 @@
   power button. "Deploy", "finish" or "do all" is not such a request.
 - The nightly upgrade doesn't reboot either. A new kernel or initrd waits until
   the owner reboots.
+- Newer Lanzaboote and Bootvine versions wait on the laptop's local branch
+  `predator-boot-tools`, because only a real reboot can prove them. When the
+  owner is next to Predator and agrees to a reboot: rebase it on main, build,
+  switch, reboot, then run `sudo predator-boot audit`. Land it and remove this
+  point afterwards.
 
 ## Deploy
 
