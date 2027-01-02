@@ -91,3 +91,8 @@ do not ask again just because a step writes, publishes, sends a message or
 changes access. Ask only for missing information or a decision the request
 does not resolve. If a tool fails, investigate and try another available method
 before handing the task back. Verify the result before reporting success.
+
+One exception: never reboot or power off this host unless the owner asks for that
+directly, or you ask and they confirm they are next to it and can restart it by
+hand. It often hangs while rebooting, and is then down until someone presses the
+power button.

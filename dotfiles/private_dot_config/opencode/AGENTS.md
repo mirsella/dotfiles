@@ -9,6 +9,7 @@
 
 ## Tools and services
 
+- Never reboot or power off Predator unless I ask for that directly, or you ask and I confirm I'm next to it and can restart it by hand. It often hangs while rebooting. "Deploy", "finish" or "do all" is not such a request. See `~/dev/dotfiles/hosts/predator/AGENTS.md`.
 - Prefer pnpm or bun.
 - When updating dependencies, review overrides, pins and patches too: update those that hold back a newer version and remove those no longer needed.
 - Use `nextcloud:` via rclone, never a mount. See `~/dev/dotfiles/docs/local-operations.md#nextcloud` for staging, upload and timeout rules. Keep credentials in rclone config; require authorization for `sync`, `move`, `delete` or `purge`.

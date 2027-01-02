@@ -42,8 +42,6 @@ const MAINTENANCE: &[&str] = &[
     "fstrim.service",
     "nix-gc.service",
     "podman-retire-images.service",
-    // Sent by this upgrade just before it may reboot.
-    "healthchecks-ping@nixos-upgrade.service",
 ];
 
 /// Flake inputs the nightly upgrade keeps at their locked revisions.
@@ -269,10 +267,6 @@ const ACTIVATION: Window = Window {
     phase: "activation",
     start: 4,
     end: 8,
-};
-const REBOOT: Window = Window {
-    phase: "reboot",
-    ..ACTIVATION
 };
 
 impl Window {
@@ -548,19 +542,9 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     collect_unused()?;
     notices::upgraded()?;
     ping()?;
-    reboot_for_new_boot_files(&system, user)
-}
-
-/// Reboots an idle host once its new system boots another kernel or initrd. A
-/// night that stays busy leaves this to the next one. Comparing with the booted
-/// system also covers manual deploys.
-fn reboot_for_new_boot_files(system: &Path, user: &str) -> Result<()> {
-    if !boots_differently(Path::new("/run/booted-system"), system)? {
-        return Ok(());
-    }
-    eprintln!("The new system has another kernel or initrd; rebooting once Predator is idle");
-    if let Slot::Idle = wait_until_idle(user, REBOOT)? {
-        util::run("systemctl", &["reboot"])?;
+    // Predator often hangs while rebooting, so its owner does that next to it.
+    if boots_differently(Path::new("/run/booted-system"), &system)? {
+        eprintln!("The new system has another kernel or initrd, which wait for a manual reboot");
     }
     Ok(())
 }

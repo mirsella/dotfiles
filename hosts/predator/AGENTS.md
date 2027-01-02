@@ -1,5 +1,14 @@
 # Predator
 
+## Reboots
+
+- Never reboot or power off Predator unless the owner asks for that directly,
+  or you ask and they confirm they are next to it and can restart it by hand.
+  It often hangs while rebooting and then stays down until someone presses the
+  power button. "Deploy", "finish" or "do all" is not such a request.
+- The nightly upgrade doesn't reboot either. A new kernel or initrd waits until
+  the owner reboots.
+
 ## Deploy
 
 - Stop `nixos-upgrade.timer`, wait for any queued or running
@@ -15,10 +24,8 @@
   `HELD_INPUTS` in `pkgs/host-tools/src/predator_upgrade.rs`
   and selects only eligible stable patches for Hermes and Immich
   without writing `flake.lock`. It rechecks idleness after building and after
-  each backup. If the activated system has another kernel or initrd than the
-  booted one, it reboots in an idle slot before 08:00, or on a later night.
-  A changed Hermes revision or Immich version requires a verified backup
-  before activation. Check the running `/etc/hermes-release-tag` and
+  each backup. A changed Hermes revision or Immich version requires a verified
+  backup before activation. Check the running `/etc/hermes-release-tag` and
   `/etc/immich-images.json` before deploying: the checkout can be behind.
 - Activation does not run Chezmoi. Apply relevant files and check
   `chezmoi status` for drift. Hermes workspace instructions are re-seeded
