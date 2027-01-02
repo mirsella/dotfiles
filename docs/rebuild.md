@@ -105,8 +105,9 @@ until the restart step when its unit or executable changes.
 input refresh does not advance this source pin. Check for active streams before
 manual switches too. Caddy can wait for a new listener, but cannot resume a
 partially delivered response. The upgrade never reboots Predator. A new kernel
-or initrd waits for a [manual reboot](../hosts/predator/AGENTS.md#reboots), and
-the upgrade says so in `journalctl -u nixos-upgrade`.
+or initrd waits for a [manual reboot](../hosts/predator/AGENTS.md#reboots). The
+upgrade says so in `journalctl -u nixos-upgrade`, and emails once per new kernel
+version.
 The upgrade pings its own Healthchecks.io check after a successful switch and
 after a skipped night, so that check covers nights when it failed or never ran.
 Until the dedicated ping URL is installed from the `nixos-upgrade`

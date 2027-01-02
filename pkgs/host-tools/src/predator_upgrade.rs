@@ -541,12 +541,24 @@ pub fn upgrade(flake: &str, user: &str) -> Result<()> {
     fs::remove_file(CANDIDATE).with_context(|| format!("remove {CANDIDATE}"))?;
     collect_unused()?;
     notices::upgraded()?;
-    ping()?;
     // Predator often hangs while rebooting, so its owner does that next to it.
-    if boots_differently(Path::new("/run/booted-system"), &system)? {
+    let booted = Path::new("/run/booted-system");
+    if boots_differently(booted, &system)? {
         eprintln!("The new system has another kernel or initrd, which wait for a manual reboot");
+        notices::kernel_waiting(&kernel(booted)?, &kernel(&system)?)?;
     }
-    Ok(())
+    ping()
+}
+
+/// The package name of a system's kernel, such as `linux-6.18.71`.
+fn kernel(system: &Path) -> Result<String> {
+    let image = system.join("kernel").canonicalize()?;
+    // /nix/store/<hash>-<name>/bzImage
+    image
+        .parent()
+        .and_then(|package| package.file_name()?.to_str()?.split_once('-'))
+        .map(|(_, name)| name.to_owned())
+        .with_context(|| format!("unexpected kernel path {}", image.display()))
 }
 
 fn boots_differently(booted: &Path, system: &Path) -> Result<bool> {

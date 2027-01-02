@@ -77,6 +77,32 @@ fn record_skip(
     util::store_json(path, &nights)
 }
 
+/// Emails once per kernel version that waits for a manual reboot.
+pub(super) fn kernel_waiting(booted: &str, installed: &str) -> Result<()> {
+    record_kernel(&state("kernel.json")?, booted, installed, mail)
+}
+
+fn record_kernel(
+    path: &Path,
+    booted: &str,
+    installed: &str,
+    send: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
+    if installed == booted || util::load_json::<String>(path)? == installed {
+        return Ok(());
+    }
+    send(
+        &format!("Predator: reboot for {installed}"),
+        &format!(
+            "Predator runs {booted}. {installed} is installed and starts with the next \
+             reboot.\n\n\
+             Predator often hangs while rebooting, so only reboot it when you can press its \
+             power button."
+        ),
+    )?;
+    util::store_json(path, &installed)
+}
+
 fn record<T>(
     path: &Path,
     App { name: app, repo }: App,
@@ -247,6 +273,39 @@ mod tests {
         util::store_json(&path, &0)?;
         skip()?;
         assert_eq!(sent.borrow().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn each_waiting_kernel_is_emailed_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kernel.json");
+        let sent = RefCell::new(Vec::new());
+        let night = |installed: &str| {
+            record_kernel(&path, "linux-6.18.71", installed, |subject, _| {
+                sent.borrow_mut().push(subject.to_owned());
+                Ok(())
+            })
+        };
+        // The same version, rebuilt or with another initrd.
+        night("linux-6.18.71")?;
+        // An undelivered email is retried the next night.
+        assert!(
+            record_kernel(&path, "linux-6.18.71", "linux-6.18.72", |_, _| bail!(
+                "offline"
+            ))
+            .is_err()
+        );
+        for installed in ["linux-6.18.72", "linux-6.18.72", "linux-6.18.73"] {
+            night(installed)?;
+        }
+        assert_eq!(
+            *sent.borrow(),
+            [
+                "Predator: reboot for linux-6.18.72",
+                "Predator: reboot for linux-6.18.73"
+            ]
+        );
         Ok(())
     }
 
